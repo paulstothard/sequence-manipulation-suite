@@ -1,3 +1,4 @@
+import { installViewerGestureHint } from "./viewer-gesture-hint.js";
 import { viewerViewportHeight, allocateViewerLanes, viewerDensityDecision } from '../core/viewer-viewport-layout.js';
 import { VIEWER_VISIBILITY_FOOTER_HEIGHT } from '../core/viewer-feature-visibility.js';
 import { drawViewerFeatureVisibility } from './viewer-feature-visibility.js';
@@ -2751,7 +2752,7 @@ function installCircularViewer(panel, record, options = {}) {
   canvas.className = "dna-viewer-canvas dna-circular-viewer-canvas";
   canvas.dataset.sms3InspectionReady = "false";
   canvas.setAttribute("aria-busy", "true");
-  canvas.setAttribute("aria-description", "Scroll to zoom. Drag the ring to rotate, or drag the empty center to move the map. Fit full sequence restores the overview.");
+  canvas.setAttribute("aria-description", "Fit full sequence restores the overview.");
   const ctx = canvas.getContext("2d");
   const stage = document.createElement("div");
   stage.className = "dna-viewer-circular-stage";
@@ -3587,6 +3588,7 @@ function installCircularViewer(panel, record, options = {}) {
   } else {
     panel.append(toolbar, searchControls.element, stage);
   }
+  const cleanupGestureHint = installViewerGestureHint(canvas, "circular", searchControls.element);
   options.onCoordinateSelectionReady?.((start, end) => {
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > record.length) return false;
     cancelInertia();
@@ -3602,6 +3604,7 @@ function installCircularViewer(panel, record, options = {}) {
     cleanup: () => {
       cancelInertia();
       resetZoomAnchors();
+      cleanupGestureHint();
       cleanupPinch();
       inspection.cleanup();
       window.removeEventListener("mousemove", onWindowMouseMove);

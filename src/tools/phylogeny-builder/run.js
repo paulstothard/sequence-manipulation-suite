@@ -1,114 +1,82 @@
-import { makeAlignmentTreeViewerResult } from "../../core/alignment-tree-viewer.js";
-import { buildNeighborJoiningTree } from "../../core/multiple-sequence-alignment.js";
-import { parseTreeDocument } from "../../../packages/tree-viewer/src/core/index.js";
-import { makeTreeDocumentStream } from "../../core/tree-document-stream.js";
+import { materializeAlignmentTreeViewers } from "../../core/alignment-tree-viewer.js";
 import {
-  PHYLOGENY_OUTPUT_FORMATS,
-  alignPhylogenyInput,
-  makePhylogenyArtifacts,
-  phylogenyDistanceTableColumns
+  buildNeighborJoiningTreeAsync, makeMultipleAlignmentDistanceRows,
+  makeMultipleAlignmentFasta, makeMultipleAlignmentReport, makeMultipleAlignmentTreeSvg
+} from "../../core/multiple-sequence-alignment.js";
+import {
+  PHYLOGENY_STREAM_FORMATS, normalizePhylogenyOptions, alignPhylogenyInput,
+  makePhylogenySummaryReport, phylogenyDistanceTableColumns
 } from "../../core/phylogeny-builder.js";
+import { exportDelimitedTable } from "../../core/table.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
+import { TREE_DOCUMENT_MEDIA_TYPE } from "../../core/tree-document-stream.js";
 
-const OUTPUT_FORMATS = new Set(Object.values(PHYLOGENY_OUTPUT_FORMATS));
+const filenames = {
+  treeDocument: "alignment-tree.json", fastTree: "fasttree-tree.json", plot: "phylogeny-tree.svg",
+  tree: "phylogeny-tree-report.txt", distanceTable: "phylogeny-distance-table.tsv",
+  alignedFasta: "phylogeny-aligned-sequences.fasta", alignmentReport: "phylogeny-alignment-report.txt",
+  newick: "phylogeny-tree.nwk"
+};
 
-function normalizeOutputFormat(value) {
-  return OUTPUT_FORMATS.has(value) ? value : PHYLOGENY_OUTPUT_FORMATS.treePlot;
-}
-
-function selectedOutput(artifacts, outputFormat) {
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.treeReport) return artifacts.treeReport;
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.distanceTable) return artifacts.distanceTsv;
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.alignedFasta) return artifacts.alignedFasta;
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.alignmentReport) return artifacts.alignmentReport;
-  return artifacts.treeSvg;
-}
-
-function downloadMetadata(outputFormat) {
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.treeReport) {
-    return {
-      filename: "phylogeny-tree-report.txt",
-      mimeType: "text/plain;charset=utf-8"
-    };
-  }
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.distanceTable) {
-    return {
-      filename: "phylogeny-distance-table.tsv",
-      mimeType: "text/tab-separated-values;charset=utf-8"
-    };
-  }
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.alignedFasta) {
-    return {
-      filename: "phylogeny-aligned-sequences.fasta",
-      mimeType: "text/plain;charset=utf-8"
-    };
-  }
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.alignmentReport) {
-    return {
-      filename: "phylogeny-alignment-report.txt",
-      mimeType: "text/plain;charset=utf-8"
-    };
-  }
-  return {
-    filename: "phylogeny-tree.svg",
-    mimeType: "image/svg+xml;charset=utf-8"
-  };
-}
-
-export async function runPhylogenyBuilder(input, options = {}, context = {}) {
+export async function runPhylogenyBuilder(input, rawOptions = {}, context = {}) {
   context.reportProgress?.({ phase: "parsing-input", progress: 0.05 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
+  const options = normalizePhylogenyOptions(rawOptions);
+  const selected = Object.keys(PHYLOGENY_STREAM_FORMATS).find(id => PHYLOGENY_STREAM_FORMATS[id] === options.outputFormat);
+  const requested = new Set([selected, ...options.requestedPhylogenyOutputs]);
+  const prepared = await alignPhylogenyInput(input, options, context);
+  const { requestedAlignmentOutputs, materializeAlignmentRows, ...effectiveOptions } = prepared.options;
+  const optionsUsed = {
+    ...effectiveOptions, sequenceType: options.sequenceType, outputFormat: options.outputFormat,
+    alignmentEngine: prepared.alignment?.engine ?? options.alignmentEngine
+  };
+  const warnings = [...prepared.warnings];
+  const base = {
+    warnings, notes: prepared.notes, optionsUsed,
+    processedUnitLabel: options.sequenceType === "protein"
+      ? (prepared.records.some(record => record.sequence.includes("*")) ? "character" : "residue") : "base",
+    recordsProcessed: prepared.records.length, basesProcessed: prepared.totalSymbols,
+    charactersRemoved: prepared.charactersRemoved
+  };
+  if (!prepared.alignment) return makeToolResult({ ...base, output: "" });
 
-  const outputFormat = normalizeOutputFormat(options.outputFormat);
-  const prepared = await alignPhylogenyInput(input, { ...options, outputFormat }, context);
-  if (!prepared.alignment) {
-    return makeToolResult({
-      output: "",
-      warnings: prepared.warnings,
-      notes: prepared.notes,
-      processedUnitLabel: prepared.options.alphabet === "protein" ? "residue" : "base",
-      recordsProcessed: prepared.records.length,
-      basesProcessed: prepared.totalSymbols,
-      charactersRemoved: prepared.charactersRemoved
-    });
+  let treeData, distanceRows;
+  const streams = {};
+  if ([...requested].some(id => ["treeDocument", "newick", "plot", "tree"].includes(id))) {
+    context.throwIfCancelled?.();
+    treeData = { newick: await buildNeighborJoiningTreeAsync(prepared.alignment, { warnings }, context) };
+    optionsUsed.treeMethod = "neighbor-joining";
+    streams.newick = makeTextStream(treeData.newick, "text/x-newick");
   }
-
-  if (outputFormat === PHYLOGENY_OUTPUT_FORMATS.treeViewer) {
-    return makeAlignmentTreeViewerResult(prepared, "Phylogeny Builder", context);
+  const getTree = () => treeData;
+  const getDistances = () => distanceRows ??= makeMultipleAlignmentDistanceRows(prepared.alignment);
+  const primaryViewer = await materializeAlignmentTreeViewers(prepared, "Phylogeny Builder", context, {
+    selected, requested, newick: treeData?.newick, streams, optionsUsed, warnings
+  });
+  const materializers = {
+    newick: () => makeTextStream(getTree().newick, "text/x-newick"),
+    plot: () => makeTextStream(makeMultipleAlignmentTreeSvg(prepared.alignment, getTree().newick), "image/svg+xml"),
+    tree: () => makeTextStream(makePhylogenySummaryReport(prepared, { ...getTree(), distanceRows: getDistances() })),
+    distanceTable: () => makeTableStream(phylogenyDistanceTableColumns, getDistances(), "phylogeny-distance-table"),
+    alignedFasta: () => makeTextStream(makeMultipleAlignmentFasta(prepared.alignment, options.lineWidth), "text/x-fasta", { format: "fasta", alphabet: options.sequenceType }),
+    alignmentReport: () => makeTextStream(makeMultipleAlignmentReport(prepared))
+  };
+  for (const id of requested) {
+    context.throwIfCancelled?.();
+    await context.yieldIfNeeded?.();
+    if (!streams[id]) streams[id] = await materializers[id]();
   }
-
-  context.reportProgress?.({ phase: "building-tree", progress: 0.85 });
-  context.throwIfCancelled?.();
-  const artifacts = makePhylogenyArtifacts(prepared);
-  const newick = buildNeighborJoiningTree(prepared.alignment, { warnings: prepared.warnings });
-  const { document } = await parseTreeDocument(newick, { sourceName: "Phylogeny Builder" }, context);
-  const treeDocument = makeTreeDocumentStream(document);
+  const primary = streams[selected];
+  const output = primary.kind === "table"
+    ? exportDelimitedTable(primary.columns.map(column => ({ ...column, label: column.id })), primary.rows)
+    : primaryViewer ? primary.items[0].text : primary.text;
+  const mediaType = primary.kind === "table" ? "text/tab-separated-values"
+    : primaryViewer ? TREE_DOCUMENT_MEDIA_TYPE : primary.mediaType;
   context.reportProgress?.({ phase: "finished", progress: 1 });
-
   return makeToolResult({
-    output: selectedOutput(artifacts, outputFormat),
-    download: downloadMetadata(outputFormat),
-    warnings: prepared.warnings,
-    notes: prepared.notes,
-    processedUnitLabel: prepared.alignment.alphabet === "protein" ? "residue" : "base",
-    recordsProcessed: prepared.records.length,
-    basesProcessed: prepared.totalSymbols,
-    charactersRemoved: prepared.charactersRemoved,
-    streams: {
-      treeDocument,
-      newick: makeTextStream(newick, "text/x-newick"),
-      plot: makeTextStream(artifacts.treeSvg, "image/svg+xml"),
-      tree: makeTextStream(artifacts.treeReport, "text/plain"),
-      distanceTable: makeTableStream(phylogenyDistanceTableColumns, artifacts.distanceRows, "phylogeny-distance-table"),
-      alignedFasta: makeTextStream(artifacts.alignedFasta, "text/x-fasta"),
-      alignmentReport: makeTextStream(artifacts.alignmentReport, "text/plain")
-    },
-    visual: outputFormat === PHYLOGENY_OUTPUT_FORMATS.treePlot ? { svg: artifacts.treeSvg } : undefined,
-    optionsUsed: {
-      sequenceType: prepared.alignment.alphabet,
-      alignmentEngine: prepared.alignment.engine,
-      treeMethod: "neighbor-joining"
-    }
+    ...base, output, streams, sequenceSearch: primary.sequenceSearch,
+    download: { filename: filenames[selected], mimeType: `${mediaType};charset=utf-8` },
+    visual: primaryViewer ? primaryViewer.visual : selected === "plot" ? { svg: output } : undefined
   });
 }

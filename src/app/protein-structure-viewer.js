@@ -1,3 +1,4 @@
+import { installViewerGestureHint } from "./viewer-gesture-hint.js";
 import { addTimestampToFilename, makeSafeFileStem } from "./canvas-export.js";
 import { installCanvasVisualInspection } from "./visual-inspection.js";
 import { copyTextWithFeedback } from "./copy-feedback.js";
@@ -1459,9 +1460,9 @@ export function renderProteinStructureViewer(container, payload = {}) {
     viewerHost.querySelector(":scope > .visual-inspection-canvas-tooltip")
       ?.classList.add("protein-structure-tooltip");
     viewer.setHoverable(withModelSelection(interactionSelection(settings), viewerModels.primaryModel), true, (atom, _viewer, event) => {
-      structureInspection.inspect(entryForAtom(atom), event);
+      structureInspection.inspect(entryForAtom(atom), event, { preserveKeyboard: true });
     }, () => {
-      structureInspection.hide();
+      structureInspection.hide({ preserveKeyboard: true });
     });
     let pointerStart = null;
     let suppressResiduePickUntil = 0;
@@ -1487,10 +1488,11 @@ export function renderProteinStructureViewer(container, payload = {}) {
       }
       pointerStart = null;
     };
-    const cancelPointerPick = () => {
+    const cancelPointerPick = event => {
       pointerStart = null;
       suppressResiduePick();
-      structureInspection.hide();
+      const pointerLeft = event?.type === "pointerleave" || event?.type === "mouseleave";
+      structureInspection.hide({ preserveKeyboard: pointerLeft });
     };
     let lastAtomClickAt = 0;
     viewer.setClickable(withModelSelection(interactionSelection(settings), viewerModels.primaryModel), true, (atom) => {
@@ -1549,6 +1551,7 @@ export function renderProteinStructureViewer(container, payload = {}) {
     return;
   }
 
+  const cleanupGestureHint = installViewerGestureHint(viewerHost, "structure");
   const syncOpacityControls = () => {
     let visibleCount = 0;
     for (const [control, enabled] of [
@@ -1633,13 +1636,14 @@ export function renderProteinStructureViewer(container, payload = {}) {
   let initialResize = true;
   const resizeObserver = new ResizeObserver(() => {
     if (disposed || !viewerHost.isConnected) return;
-    structureInspection.hide();
+    structureInspection.hide({ preserveKeyboard: true });
     viewer.resize();
     // The output shell can still be hidden or changing size during initial
     // rendering. Fit once at its measured size, preserving exported cameras.
     if (initialResize && !Array.isArray(payload.initialView)) fitStructure(viewer);
     initialResize = false;
     viewer.render();
+    structureInspection.refresh();
   });
   resizeObserver.observe(viewerHost);
   container._sms3PortableViewerSnapshot = () => ({
@@ -1659,6 +1663,7 @@ export function renderProteinStructureViewer(container, payload = {}) {
   });
   container._sms3VisualCleanup = () => {
     disposed = true;
+    cleanupGestureHint();
     cleanupZoomInput();
     structureInspection.cleanup();
     resizeObserver.disconnect();

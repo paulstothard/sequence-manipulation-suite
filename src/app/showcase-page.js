@@ -470,6 +470,8 @@ function applyShowcaseFilters(filterControls, cards) {
 }
 
 const SHOWCASE_ZOOM_HINT_SELECTOR = [
+  ".tti-viewport",
+  ".asv-viewport",
   ".orf-explorer-map",
   ".dna-viewer-canvas",
   ".sanger-trace-canvas",

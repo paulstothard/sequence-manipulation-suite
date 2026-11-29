@@ -914,6 +914,9 @@ export function installVisualInspection(container, {
     const anchor = keyboardPointerAnchor ?? lastPointerPosition;
     lastPointerPosition = position;
     if (activeSource !== "keyboard") return;
+    // WebKit can send a stationary pointermove after keyboard focus scrolls a
+    // newly rendered plot under the mouse, before this plot has an anchor.
+    if (!anchor && event.movementX === 0 && event.movementY === 0) return;
     if (anchor && Math.hypot(position.clientX - anchor.clientX, position.clientY - anchor.clientY) <= 0.5) return;
     activeSource = null;
     keyboardPointerAnchor = null;
@@ -1082,6 +1085,8 @@ export function installCanvasVisualInspection(container, {
   let pendingPointer = null;
   let lastPointer = null;
   let dismissedPointer = null;
+  let keyboardInspecting = false;
+  let keyboardPointerAnchor = null;
   let hideTimer = 0;
 
   function cancelHide() {
@@ -1147,7 +1152,8 @@ export function installCanvasVisualInspection(container, {
     requestAnimationFrame(() => { liveStatus.textContent = text; });
   }
 
-  function show(target, position, { shouldAnnounce = false } = {}) {
+  function show(target, position, { shouldAnnounce = false, preserveKeyboard = false } = {}) {
+    if (preserveKeyboard && keyboardInspecting) return;
     cancelHide();
     const text = normalizedText(getText(target));
     if (!target || !text) return hide();
@@ -1161,7 +1167,9 @@ export function installCanvasVisualInspection(container, {
     if (shouldAnnounce) announce(text);
   }
 
-  function hide() {
+  function hide({ preserveKeyboard = false } = {}) {
+    if (preserveKeyboard && keyboardInspecting) return;
+    keyboardInspecting = false;
     cancelHide();
     setActive(null);
     tooltip.hidden = true;
@@ -1184,7 +1192,22 @@ export function installCanvasVisualInspection(container, {
     return !moved;
   }
 
+  // Focus can scroll the canvas under a stationary mouse. Keep keyboard
+  // inspection until the user actually moves the pointer or dismisses it.
+  document.addEventListener("pointermove", event => {
+    if (!keyboardInspecting) return;
+    const previous = keyboardPointerAnchor;
+    if (!previous) keyboardPointerAnchor = { clientX: event.clientX, clientY: event.clientY };
+    const moved = previous
+      ? Math.hypot(event.clientX - previous.clientX, event.clientY - previous.clientY) > 0.5
+      : Boolean(event.movementX || event.movementY);
+    if (!moved) return;
+    keyboardInspecting = false;
+    if (!container.contains(event.target)) hide();
+  }, { ...listenerOptions, capture: true });
+
   canvas.addEventListener("pointermove", (event) => {
+    if (keyboardInspecting) return;
     const pointer = { clientX: event.clientX, clientY: event.clientY };
     lastPointer = pointer;
     if (pointerRemainsDismissed(pointer)) {
@@ -1216,6 +1239,7 @@ export function installCanvasVisualInspection(container, {
     lastPointer = null;
     dismissedPointer = null;
     canvas.style.cursor = "";
+    if (keyboardInspecting) return;
     if (tooltip.contains(event.relatedTarget)) cancelHide();
     else if (tooltip.classList.contains("has-feature-details")) scheduleHide();
     else hide();
@@ -1225,7 +1249,7 @@ export function installCanvasVisualInspection(container, {
   }, listenerOptions);
   tooltip.addEventListener("pointerenter", cancelHide, listenerOptions);
   tooltip.addEventListener("pointerleave", () => {
-    if (!tooltip.contains(document.activeElement)) scheduleHide();
+    if (!keyboardInspecting && !tooltip.contains(document.activeElement)) scheduleHide();
   }, listenerOptions);
   tooltip.addEventListener("focus", cancelHide, listenerOptions);
   tooltip.addEventListener("blur", hide, listenerOptions);
@@ -1268,6 +1292,9 @@ export function installCanvasVisualInspection(container, {
       const direction = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
       keyboardIndex = (keyboardIndex + direction + targets.length) % targets.length;
     }
+    if (!keyboardInspecting) keyboardPointerAnchor = lastPointer;
+    keyboardInspecting = true;
+    pendingPointer = null;
     show(targets[keyboardIndex], targetPosition(targets[keyboardIndex]), { shouldAnnounce: true });
   }, listenerOptions);
 

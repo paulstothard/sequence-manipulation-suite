@@ -70,7 +70,8 @@ export function installOrfExplorerNavigation(svg, {
       // Cancel selection on the real mouse event, preserving pointer events and
       // any unrelated native selection outside this figure.
       event.preventDefault();
-      (event.target.closest?.('[data-orf-id]') ?? svg).focus({ preventScroll: true });
+      const mark = event.target.closest?.('[data-orf-id]');
+      if (mark || !svg.contains(document.activeElement)) (mark ?? svg).focus({ preventScroll: true });
     }
     suppressClick = false;
     drag = { x: event.clientX, y: event.clientY, view: getView(), pixels: point(event.clientX, event.clientY).pixels, distance: 0 };

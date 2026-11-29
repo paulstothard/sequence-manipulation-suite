@@ -1,15 +1,13 @@
 import { exportDelimitedTable } from "./table.js";
 import { MUSCLE_RUNTIME } from "../vendor/biowasm/muscle-runtime.js";
+import { MSA_DEFAULTS, normalizeMultipleAlignmentOptions } from "./multiple-alignment-options.js";
 import {
   MULTIPLE_ALIGNMENT_ENGINES,
   alignMultipleCodingDna,
   alignMultipleSequences,
   buildNeighborJoiningTree,
-  makeMultipleAlignmentDistanceRows,
-  makeMultipleAlignmentFasta,
   makeMultipleAlignmentReport,
   makeMultipleAlignmentTreeReport,
-  makeMultipleAlignmentTreeSvg,
   multipleAlignmentDistanceTableColumns
 } from "./multiple-sequence-alignment.js";
 
@@ -21,6 +19,7 @@ export const PHYLOGENY_SEQUENCE_TYPES = {
 
 export const PHYLOGENY_OUTPUT_FORMATS = {
   treeViewer: "tree-viewer",
+  fastTree: "fasttree-tree",
   treePlot: "tree-plot",
   treeReport: "tree-report",
   distanceTable: "distance-table",
@@ -28,23 +27,39 @@ export const PHYLOGENY_OUTPUT_FORMATS = {
   alignmentReport: "alignment-report"
 };
 
+export const PHYLOGENY_STREAM_FORMATS = Object.freeze({
+  treeDocument: PHYLOGENY_OUTPUT_FORMATS.treeViewer,
+  fastTree: PHYLOGENY_OUTPUT_FORMATS.fastTree,
+  plot: PHYLOGENY_OUTPUT_FORMATS.treePlot,
+  tree: PHYLOGENY_OUTPUT_FORMATS.treeReport,
+  distanceTable: PHYLOGENY_OUTPUT_FORMATS.distanceTable,
+  alignedFasta: PHYLOGENY_OUTPUT_FORMATS.alignedFasta,
+  alignmentReport: PHYLOGENY_OUTPUT_FORMATS.alignmentReport,
+  newick: "newick"
+});
+
 export const phylogenyDistanceTableColumns = multipleAlignmentDistanceTableColumns;
+
+export const PHYLOGENY_DEFAULTS = Object.freeze({
+  ...MSA_DEFAULTS,
+  sequenceType: PHYLOGENY_SEQUENCE_TYPES.dnaRna,
+  outputFormat: PHYLOGENY_OUTPUT_FORMATS.treePlot
+});
 
 export function normalizePhylogenyOptions(options = {}) {
   const sequenceType = Object.values(PHYLOGENY_SEQUENCE_TYPES).includes(options.sequenceType)
     ? options.sequenceType
-    : PHYLOGENY_SEQUENCE_TYPES.dnaRna;
-  const outputFormat = Object.values(PHYLOGENY_OUTPUT_FORMATS).includes(options.outputFormat)
+    : PHYLOGENY_DEFAULTS.sequenceType;
+  const outputFormat = Object.values(PHYLOGENY_STREAM_FORMATS).includes(options.outputFormat)
     ? options.outputFormat
-    : PHYLOGENY_OUTPUT_FORMATS.treePlot;
+    : PHYLOGENY_DEFAULTS.outputFormat;
   return {
-    ...options,
+    ...normalizeMultipleAlignmentOptions({ ...options, outputFormat: undefined }, sequenceType),
     sequenceType,
     outputFormat,
-    alignmentEngine: options.alignmentEngine === MULTIPLE_ALIGNMENT_ENGINES.sms3
-      ? MULTIPLE_ALIGNMENT_ENGINES.sms3
-      : MULTIPLE_ALIGNMENT_ENGINES.muscle,
-    geneticCode: options.geneticCode ?? "1"
+    materializeAlignmentRows: false,
+    requestedPhylogenyOutputs: Array.isArray(options.requestedPhylogenyOutputs)
+      ? [...new Set(options.requestedPhylogenyOutputs.filter(id => Object.hasOwn(PHYLOGENY_STREAM_FORMATS, id)))] : []
   };
 }
 
@@ -63,14 +78,14 @@ export function makePhylogenyDistanceTsv(distanceRows) {
   return exportDelimitedTable(phylogenyDistanceTableColumns.map(column => ({ ...column, label: column.id })), distanceRows);
 }
 
-export function makePhylogenySummaryReport(prepared) {
+export function makePhylogenySummaryReport(prepared, tree = {}) {
   if (!prepared?.alignment) {
     return "";
   }
-  const { alignment, options } = prepared;
-  const treeReport = makeMultipleAlignmentTreeReport(alignment);
+  const { alignment } = prepared;
+  const newick = tree.newick ?? buildNeighborJoiningTree(alignment);
+  const treeReport = makeMultipleAlignmentTreeReport(alignment, { ...tree, newick });
   const alignmentReport = makeMultipleAlignmentReport(prepared);
-  const newick = buildNeighborJoiningTree(alignment);
   const alphabetLabel = alignment.alphabet === PHYLOGENY_SEQUENCE_TYPES.codingDna
     ? "coding DNA/RNA"
     : alignment.alphabet === PHYLOGENY_SEQUENCE_TYPES.protein
@@ -84,7 +99,7 @@ export function makePhylogenySummaryReport(prepared) {
     `Alignment engine: ${alignment.engine === MULTIPLE_ALIGNMENT_ENGINES.muscle ? `MUSCLE ${alignment.engineVersion || MUSCLE_RUNTIME.versionLabel}` : "SMS3 progressive"}`,
     `Tree method: neighbor joining from alignment-derived p-distance values`,
     ...(alignment.alphabet === PHYLOGENY_SEQUENCE_TYPES.codingDna
-      ? [`Genetic code: ${alignment.geneticCode?.id ?? options?.geneticCode ?? "1"}. ${alignment.geneticCode?.name ?? "Standard"}`]
+      ? [`Genetic code: ${alignment.geneticCode.id}. ${alignment.geneticCode.name}`]
       : []),
     "",
     "Newick:",
@@ -96,27 +111,4 @@ export function makePhylogenySummaryReport(prepared) {
     "Tree details:",
     treeReport
   ].join("\n");
-}
-
-export function makePhylogenyArtifacts(prepared) {
-  if (!prepared?.alignment) {
-    return {
-      treeSvg: "",
-      treeReport: "",
-      alignmentReport: "",
-      distanceRows: [],
-      distanceTsv: "",
-      alignedFasta: ""
-    };
-  }
-  const alignment = prepared.alignment;
-  const distanceRows = makeMultipleAlignmentDistanceRows(alignment);
-  return {
-    treeSvg: makeMultipleAlignmentTreeSvg(alignment),
-    treeReport: makePhylogenySummaryReport(prepared),
-    alignmentReport: makeMultipleAlignmentReport(prepared),
-    distanceRows,
-    distanceTsv: makePhylogenyDistanceTsv(distanceRows),
-    alignedFasta: makeMultipleAlignmentFasta(alignment)
-  };
 }

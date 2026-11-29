@@ -1,3 +1,4 @@
+import { installViewerGestureHint } from "./viewer-gesture-hint.js";
 import { createEditorSession } from './editor-session.js';
 import { createEditorPanelTabs } from './editor-panel-tabs.js';
 import { installControlHelp } from './control-help.js';
@@ -1033,6 +1034,7 @@ function renderSingleSangerTraceViewer(container, data, documentActions) {
 
   panel.append(toolbar, searchGroup, navigation, controls, canvas, retainedRange, status);
   container.append(panel);
+  const cleanupGestureHint = installViewerGestureHint(canvas, "trace");
   installControlHelp(panel, { signal: cleanupController.signal });
 
   const state = {
@@ -1447,6 +1449,7 @@ function renderSingleSangerTraceViewer(container, data, documentActions) {
     stopActiveInertia();
     cleanupPinch();
     cleanupController.abort();
+    cleanupGestureHint();
   };
   container._sms3TraceState = {
     read:() => ({bases:state.calls.map(c=>c.base).join(''),clipStart:state.clipStart,clipEnd:state.clipEnd,excludeClippedBases:state.excludeClippedBases,lowQualityThreshold:state.lowQualityThreshold,geneticCode:state.geneticCode,showForwardTranslations:state.showForwardTranslations,showReverseTranslations:state.showReverseTranslations}),

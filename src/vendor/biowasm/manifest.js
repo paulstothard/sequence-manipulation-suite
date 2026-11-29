@@ -37,6 +37,20 @@ export const biowasmToolManifest = [
     sms3Tools: ["t-SNE Plot"]
   },
   {
+    id: "fasttree",
+    tool: "fasttree",
+    program: "fasttree",
+    biowasmVersion: "2.2.0",
+    upstreamVersion: "2.2.0",
+    assetPaths: ["src/vendor/biowasm/fasttree/2.2.0/fasttree.js", "src/vendor/biowasm/fasttree/2.2.0/fasttree.wasm"],
+    license: "GPL-2.0-or-later (upstream FastTree.c)",
+    licensePath: "src/vendor/biowasm/licenses/FastTree-2.2.0-LICENSE",
+    sourceUrl: "https://biowasm.com/cdn/v3/fasttree/2.2.0",
+    accessDate: "2026-11-28",
+    commandSyntax: "fasttree [-nt] -nopr -out tree.nwk alignment.fa",
+    sms3Tools: ["Multiple Align DNA/RNA", "Multiple Align Protein", "Multiple Align Coding DNA", "Phylogeny Builder"]
+  },
+  {
     id: "muscle",
     tool: "muscle",
     program: "muscle",

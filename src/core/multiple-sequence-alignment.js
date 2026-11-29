@@ -854,7 +854,8 @@ export function makeMultipleCodingDnaProteinFasta(alignment, lineWidth = 60) {
 
 function formatBranchLength(value) {
   const number = Math.max(0, Number.isFinite(value) ? value : 0);
-  return number.toFixed(6).replace(/0+$/u, "").replace(/\.$/u, ".0");
+  // Keep the computed value round-trippable; display rounding must not change tree data.
+  return Number.isInteger(number) ? number.toFixed(1) : String(number);
 }
 
 function escapeNewickLabel(value) {
@@ -906,17 +907,6 @@ export function makeMultipleAlignmentDistanceRows(alignment) {
   return rows;
 }
 
-function makeDistanceLookup(alignment) {
-  const lookup = new Map();
-  for (let i = 0; i < alignment.titles.length; i += 1) {
-    setClusterDistance(lookup, i, i, 0);
-    for (let j = i + 1; j < alignment.titles.length; j += 1) {
-      setClusterDistance(lookup, i, j, pairDistance(alignment.aligned[i], alignment.aligned[j]).p_distance);
-    }
-  }
-  return lookup;
-}
-
 function getClusterDistance(distances, left, right) {
   return distances.get(`${left}\t${right}`) ?? distances.get(`${right}\t${left}`) ?? 0;
 }
@@ -926,7 +916,7 @@ function setClusterDistance(distances, left, right, value) {
   distances.set(`${right}\t${left}`, value);
 }
 
-export function buildNeighborJoiningTree(alignment, { warnings = [] } = {}) {
+function* neighborJoiningSteps(alignment, { warnings = [] } = {}) {
   let negativeBranches = 0;
   const nonnegativeLimb = value => {
     // Ignore numerical noise, but disclose genuine negative inferred limbs.
@@ -938,12 +928,16 @@ export function buildNeighborJoiningTree(alignment, { warnings = [] } = {}) {
     return "";
   }
 
-  const distanceRows = makeMultipleAlignmentDistanceRows(alignment);
-  const undefinedPair = distanceRows.find((row) => row.p_distance === null);
-  if (undefinedPair) {
-    throw new Error(`Cannot build a neighbor-joining tree: "${undefinedPair.sequence_a}" and "${undefinedPair.sequence_b}" have no compared ungapped columns; their distance is undefined.`);
+  const distances = new Map();
+  for (let i = 0; i < titles.length; i += 1) {
+    setClusterDistance(distances, i, i, 0);
+    for (let j = i + 1; j < titles.length; j += 1) {
+      const distance = pairDistance(alignment.aligned[i], alignment.aligned[j]).p_distance;
+      if (distance === null) throw new Error(`Cannot build a neighbor-joining tree: "${titles[i]}" and "${titles[j]}" have no compared ungapped columns; their distance is undefined.`);
+      setClusterDistance(distances, i, j, distance);
+    }
+    yield { phase: "building-tree", progress: 0.85 + 0.05 * (i + 1) / titles.length };
   }
-  const distances = makeDistanceLookup(alignment);
   const clusters = new Map(titles.map((title, index) => [index, {
     id: index,
     size: 1,
@@ -959,10 +953,12 @@ export function buildNeighborJoiningTree(alignment, { warnings = [] } = {}) {
 
   while (active.length > 3) {
     const n = active.length;
-    const totals = new Map(active.map((id) => [
-      id,
-      active.reduce((sum, other) => sum + (other === id ? 0 : getClusterDistance(distances, id, other)), 0)
-    ]));
+    const totals = new Map();
+    for (let i = 0; i < active.length; i += 1) {
+      const id = active[i];
+      totals.set(id, active.reduce((sum, other) => sum + (other === id ? 0 : getClusterDistance(distances, id, other)), 0));
+      if (i % 32 === 0) yield { phase: "building-tree", progress: 0.9 + 0.09 * (titles.length - n) / titles.length };
+    }
     let best = null;
     for (let i = 0; i < active.length; i += 1) {
       for (let j = i + 1; j < active.length; j += 1) {
@@ -973,6 +969,7 @@ export function buildNeighborJoiningTree(alignment, { warnings = [] } = {}) {
           best = { left, right, q };
         }
       }
+      if (i % 32 === 0) yield { phase: "building-tree", progress: 0.9 + 0.09 * (titles.length - n) / titles.length };
     }
 
     const left = best.left;
@@ -1012,6 +1009,31 @@ export function buildNeighborJoiningTree(alignment, { warnings = [] } = {}) {
   const thirdLength = nonnegativeLimb((firstThird + secondThird - firstSecond) / 2);
   if (negativeBranches) warnings.push(`${negativeBranches} negative neighbor-joining branch length(s) were set to zero. Tree path lengths can differ from the pairwise p-distance matrix; review alignment coverage and the distance table.`);
   return `[&U](${clusters.get(first).newick}:${formatBranchLength(firstLength)},${clusters.get(second).newick}:${formatBranchLength(secondLength)},${clusters.get(third).newick}:${formatBranchLength(thirdLength)});`;
+}
+
+// Synchronous core callers and cooperative production runners share one algorithm.
+export function buildNeighborJoiningTree(alignment, options = {}) {
+  const steps = neighborJoiningSteps(alignment, options);
+  let next = steps.next();
+  while (!next.done) next = steps.next();
+  return next.value;
+}
+
+export async function buildNeighborJoiningTreeAsync(alignment, options = {}, context = {}) {
+  const paced = makeMultipleAlignmentContext(context);
+  const check = () => {
+    context.throwIfCancelled?.();
+    if (context.signal?.aborted) throw new DOMException("Tree construction cancelled.", "AbortError");
+  };
+  const steps = neighborJoiningSteps(alignment, options);
+  while (true) {
+    check();
+    const next = steps.next();
+    if (next.done) return next.value;
+    paced.reportProgress(next.value);
+    await paced.yieldIfNeeded();
+    check();
+  }
 }
 
 function makeDistanceTsv(distanceRows) {
@@ -1080,7 +1102,7 @@ export function makeMultipleAlignmentTreeReport(alignment, tree = {}) {
       ? "Distance policy: distances are calculated in nucleotide space from the projected codon alignment. Columns with a gap in either sequence are ignored; p-distance is mismatches divided by compared ungapped nucleotide columns."
       : "Distance policy: columns with a gap in either sequence are ignored; p-distance is mismatches divided by compared ungapped columns.",
     "Negative inferred branch lengths are set to zero; tree path lengths can differ from the pairwise distance matrix.",
-    "Use this as a quick teaching/review tree, not a replacement for a model-based phylogenetic workflow.",
+    "Neighbor joining estimates an unrooted distance tree; no substitution model or bootstrap support is calculated.",
     "",
     "Newick:",
     newick,

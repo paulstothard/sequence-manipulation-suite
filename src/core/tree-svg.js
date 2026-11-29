@@ -289,7 +289,7 @@ function renderPhylogramSvgUnscoped(newick, {
   let maxDepth = Math.max(...depths.values(), 0);
   const unavailableMetric = collectNodes(root).some(node => node !== root && (node.length == null || !Number.isFinite(node.length) || node.length < 0));
   let usedUnitBranches = false;
-  if (maxDepth <= 0 || unavailableMetric) {
+  if (unavailableMetric) {
     usedUnitBranches = true;
     function unitDepths(node, depth = 0) {
       depths.set(node, depth);
@@ -326,7 +326,7 @@ function renderPhylogramSvgUnscoped(newick, {
   const positions = new Map();
 
   function setPositions(node) {
-    const x = leftMargin + (depths.get(node) / maxDepth) * branchAreaWidth;
+    const x = leftMargin + (depths.get(node) / (maxDepth || 1)) * branchAreaWidth;
     let y;
     if (!node.children?.length) {
       y = tipY.get(node);
@@ -376,7 +376,7 @@ function renderPhylogramSvgUnscoped(newick, {
 
   for (const leaf of leaves) {
     const position = positions.get(leaf);
-    if (showLabelConnectors) {
+    if (showLabelConnectors || maxDepth === 0) {
       parts.push(`<line class="tip-link" x1="${position.x.toFixed(2)}" y1="${position.y.toFixed(2)}" x2="${(labelX - 8).toFixed(2)}" y2="${position.y.toFixed(2)}"/>`);
     }
     const leafLabel = labelMap.get(leaf);
@@ -384,20 +384,23 @@ function renderPhylogramSvgUnscoped(newick, {
     parts.push(`<text class="tip" x="${labelX.toFixed(2)}" y="${position.y.toFixed(2)}"><title>${escapeXml(`${leafLabel}; tip; ${rootDistance}`)}</title>${escapeXml(leafLabel)}</text>`);
   }
 
-  const rawScaleTarget = maxDepth / 5;
-  const magnitude = 10 ** Math.floor(Math.log10(rawScaleTarget || 1));
-  const scaled = rawScaleTarget / magnitude;
-  const niceScale = (scaled >= 5 ? 5 : scaled >= 2 ? 2 : 1) * magnitude;
-  const scalePx = (niceScale / maxDepth) * branchAreaWidth;
-  const scaleX = leftMargin;
-  const scaleY = height - 22;
-  line(scaleX, scaleY, scaleX + scalePx, scaleY);
-  line(scaleX, scaleY - 4, scaleX, scaleY + 4);
-  line(scaleX + scalePx, scaleY - 4, scaleX + scalePx, scaleY + 4);
-  const scaleText = usedUnitBranches
-    ? `${Number(niceScale.toPrecision(3))} branch steps`
-    : `${Number(niceScale.toPrecision(3))} ${scaleLabel}`;
-  parts.push(`<text class="scale" x="${(scaleX + scalePx / 2).toFixed(2)}" y="${(scaleY - 8).toFixed(2)}" text-anchor="middle">${escapeXml(scaleText)}</text>`);
+  // A zero-distance tree has no positive length interval to calibrate.
+  if (maxDepth > 0) {
+    const rawScaleTarget = maxDepth / 5;
+    const magnitude = 10 ** Math.floor(Math.log10(rawScaleTarget || 1));
+    const scaled = rawScaleTarget / magnitude;
+    const niceScale = (scaled >= 5 ? 5 : scaled >= 2 ? 2 : 1) * magnitude;
+    const scalePx = (niceScale / maxDepth) * branchAreaWidth;
+    const scaleX = leftMargin;
+    const scaleY = height - 22;
+    line(scaleX, scaleY, scaleX + scalePx, scaleY);
+    line(scaleX, scaleY - 4, scaleX, scaleY + 4);
+    line(scaleX + scalePx, scaleY - 4, scaleX + scalePx, scaleY + 4);
+    const scaleText = usedUnitBranches
+      ? `${Number(niceScale.toPrecision(3))} branch steps`
+      : `${Number(niceScale.toPrecision(3))} ${scaleLabel}`;
+    parts.push(`<text class="scale" x="${(scaleX + scalePx / 2).toFixed(2)}" y="${(scaleY - 8).toFixed(2)}" text-anchor="middle">${escapeXml(scaleText)}</text>`);
+  }
   parts.push("</svg>");
   return parts.join("\n");
 }

@@ -1404,6 +1404,7 @@ function renderTableStream(scope, stream, query = "") {
   thead.append(headerRow);
   table.append(thead);
 
+  let matchingCells = 0;
   const tbody = document.createElement("tbody");
   for (const row of displayedRows) {
     const tr = document.createElement("tr");
@@ -1411,11 +1412,16 @@ function renderTableStream(scope, stream, query = "") {
       const td = document.createElement("td");
       const matched = appendHighlightedCellText(td, formatTableCellValue(row[column.id], column), query);
       if (matched) {
+        matchingCells++;
         td.classList.add("output-table-match");
       }
       tr.append(td);
     }
     tbody.append(tr);
+  }
+  if (query) {
+    // Finish sizing the summary before restoring the table's scroll position.
+    summary.textContent += `; ${pluralize(matchingCells, "matching cell")}`;
   }
   table.append(tbody);
   content.append(table);
@@ -1446,10 +1452,6 @@ function renderTableOutputSearch(scope, { scrollToMatch = true } = {}) {
   const matches = [...parts.table.querySelectorAll(".output-table-match")];
   search.matches = matches;
   search.currentIndex = query && matches.length > 0 ? 0 : -1;
-  const summary = parts.table.querySelector(".table-output-summary");
-  if (summary && query) {
-    summary.textContent += `; ${pluralize(matches.length, "matching cell")}`;
-  }
   updateOutputSearchControls(parts, matches, search.currentIndex, { scopeLabel: isPreview ? "preview" : "" });
   selectTableOutputMatch(scope, scrollToMatch);
 }

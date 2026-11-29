@@ -1,3 +1,4 @@
+import { installViewerGestureHint } from "./viewer-gesture-hint.js";
 import { createEditorSession } from './editor-session.js';
 import { parseDelimitedTable } from "../core/table.js";
 import { readWorkbookFileAsDelimitedText } from "./input-file-readers.js";
@@ -148,12 +149,13 @@ export function renderTreeViewer(host, payload, editorDocument, { preview = fals
   container.className = "sms3-tree-viewer";
   host.append(container);
   const controller = new AbortController();
-  let viewer, session;
+  let viewer, session, cleanupGestureHint;
   const themeObserver = new MutationObserver(() => {
     viewer?.setTheme(document.documentElement.dataset.theme === "dark" ? "dark" : "light");
   });
   themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
   host._sms3VisualCleanup = () => {
+    cleanupGestureHint?.();
     controller.abort();
     themeObserver.disconnect();
     session?.dispose();
@@ -173,6 +175,8 @@ export function renderTreeViewer(host, payload, editorDocument, { preview = fals
         theme:
           document.documentElement.dataset.theme === "dark" ? "dark" : "light",
         strings: {
+          zoomInHelp: "Zoom in (+ or = with the tree focused).",
+          zoomOutHelp: "Zoom out (− or _ with the tree focused).",
           metadata: "Import metadata table",
           metadataHelp: "Import CSV, TSV or XLSX with a header row and one row per tip or node, or a metadata JSON table. Choose a key column that exactly matches original tip labels or stable node IDs; edited display names are not used. Set numeric columns to Number for bars and heatmaps. Preview matches before applying. Import replaces this tree’s metadata table and removes incompatible tracks. Undo restores the previous table and tracks.",
         },
@@ -181,6 +185,7 @@ export function renderTreeViewer(host, payload, editorDocument, { preview = fals
       });
       await viewer.ready;
       if (controller.signal.aborted) return;
+      cleanupGestureHint = installViewerGestureHint(container, 'tree');
       const recoveryBar = document.createElement('div');
       recoveryBar.className = 'tree-viewer-recovery';
       recoveryBar.slot = 'status';

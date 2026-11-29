@@ -6386,6 +6386,10 @@ select[name="featureTargetMode"] {
   min-width: 8rem;
 }
 
+.citation-import-links {
+  margin: 0;
+}
+
 .citation-format-output {
   min-height: 6.5rem;
   margin-top: 0;
@@ -7070,6 +7074,7 @@ select[name="featureTargetMode"] {
   line-height: 1.45;
 }
 
+.citation-import-links a,
 .reference-citations a {
   color: var(--accent-strong);
 }
@@ -11180,7 +11185,11 @@ select[name="featureTargetMode"] {
 .sanger-trace-navigation,
 .sanger-trace-search { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; padding: 0.55rem 0.7rem; background: var(--trace-surface-soft); }
 .sanger-trace-navigation { justify-content: space-between; padding-top: 0; }
-.sanger-trace-navigation .sanger-trace-view-info { white-space: normal; }
+/* Reserve the same navigation space as the visible base numbers change on zoom. */
+.sanger-trace-navigation .sanger-trace-view-info {
+  flex: 0 1 17rem;
+  white-space: normal;
+}
 .sanger-trace-search .sanger-trace-field { display: flex; flex-wrap: wrap; align-items: center; flex: 1 1 16rem; min-width: 0; }
 .sanger-trace-search .sanger-trace-field input { flex: 1 1 8rem; width: 100%; min-width: 0; }
 .sanger-trace-navigation button,
@@ -11192,7 +11201,8 @@ select[name="featureTargetMode"] {
 .sanger-trace-controls .sanger-trace-tab-panel { padding: 0 0.7rem; }
 .sanger-trace-controls .sanger-trace-tab-panel > .sanger-trace-control-group + .sanger-trace-control-group { border-top: 1px solid var(--trace-border); }
 .sanger-trace-controls .sanger-trace-details { flex: 1 1 18rem; display: grid; gap: 0.25rem; padding: 0; border: 0; background: transparent; }
-.sanger-trace-details > span { color: var(--trace-muted); font-size: 0.76rem; }
+/* A different trace coordinate can wrap the selected base details to a second line. */
+.sanger-trace-details > span { color: var(--trace-muted); font-size: 0.76rem; min-block-size: 2lh; }
 .sanger-trace-base-actions { display: flex; align-items: end; flex-wrap: wrap; gap: 0.5rem; }
 .sanger-trace-base-navigation { display: flex; gap: 0.35rem; }
 .sanger-trace-base-navigation button { min-width: 2rem; }
@@ -16043,7 +16053,7 @@ details[open] > .sequence-extractor-section-header .sequence-extractor-section-h
 :root[data-theme='dark'] .orf-explorer-mark-label { fill: #101b20; }
 .orf-explorer-map-footer { display: flex; flex-wrap: wrap; align-items: baseline; gap: .3rem .85rem; padding: .35rem .65rem; }
 .orf-explorer-map-caption { margin: 0; font-size: .75rem; color: var(--app-output-muted); }
-.orf-explorer-map-help { margin: 0; padding: 0 .85rem .55rem; font-size: .75rem; line-height: 1.5; color: var(--app-output-muted); }
+.viewer-gesture-hint { margin: 0; padding: .35rem .75rem; font-size: .8rem; line-height: 1.5; color: var(--app-output-muted); }
 .orf-explorer-body { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); align-items: start; gap: .75rem; min-width: 0; }
 .orf-explorer-table-panel { background: var(--viewer-surface); overflow: hidden; }
 .orf-explorer-table-scroll { max-height: 560px; overflow: auto; }

@@ -1,3 +1,4 @@
+import { fastTreeMethodNote, fastTreeOutputChoice } from "./fasttree-output.js";
 import { ALIGNED_SEQUENCE_LIMITS } from "../../core/aligned-sequences.js";
 import { MAX_HEATMAP_CELLS } from "../../core/plot-renderer.js";
 import { DEFAULT_ALIGNMENT_SVG_CELL_LIMIT } from "../../core/alignment-svg.js";
@@ -17,7 +18,7 @@ import { pairwiseAlignmentDefaultLimits } from "../../core/pairwise-alignment.js
 import { geneticCodes } from "../../core/genetic-code.js";
 
 const identityOutputFormats = ["identity-matrix", "identity-heatmap"];
-const alignmentOutputFormats = ["clustal", "aligned-fasta", "translated-protein-fasta", "report", "tsv", "svg-color", "aligned-sequence-viewer", "sequence-logo", "tree-viewer", "nj-tree", "nj-tree-svg"];
+const alignmentOutputFormats = ["clustal", "aligned-fasta", "translated-protein-fasta", "report", "tsv", "svg-color", "aligned-sequence-viewer", "sequence-logo", "tree-viewer", "fasttree-tree", "nj-tree", "nj-tree-svg"];
 const pairwiseScoringVisibleWhen = {
   any: [
     { option: "alignmentEngine", value: MULTIPLE_ALIGNMENT_ENGINES.sms3 },
@@ -34,15 +35,15 @@ function buildMetadata(alphabet) {
     category: "Sequence Alignment & Assembly",
     tags: [isProtein ? "protein" : "DNA", "FASTA", "alignment", ...(isCodingDna ? ["codon", "translation"] : [])],
     summary: isCodingDna
-      ? "Align coding DNA/RNA through translated proteins, project the alignment back to codons, and report nucleotide identities or build neighbor-joining trees."
+      ? "Align coding DNA/RNA through translated proteins, project the alignment back to codons, and report nucleotide identities or infer neighbor-joining or FastTree trees."
       : `Align multiple ${isProtein ? "protein" : "DNA/RNA"} sequences supplied as FASTA or retrieved by ${isProtein ? "UniProt or NCBI protein" : "NCBI nucleotide"} accession, using MUSCLE or the SMS3 progressive aligner.`,
     whenToUse: isCodingDna
       ? "Compare homologous coding sequences supplied in the same orientation and reading frame while preserving whole codons."
       : `Compare homologous ${isProtein ? "protein" : "DNA/RNA"} sequences by aligned positions, pairwise identity or an exploratory neighbor-joining tree.`,
     inputType: `${isCodingDna ? "Coding DNA/RNA" : isProtein ? "Protein" : "DNA/RNA"} FASTA records`,
     outputType: isCodingDna
-      ? "Multiple alignment report, aligned codon FASTA, aligned translated protein FASTA, CLUSTAL-format text, table, colored alignment, coding-DNA sequence logo, or neighbor-joining tree in Tree Viewer"
-      : "Multiple alignment report, aligned FASTA, CLUSTAL-format text, table, colored alignment, sequence logo, or neighbor-joining tree in Tree Viewer",
+      ? "Multiple alignment report, aligned codon FASTA, aligned translated protein FASTA, CLUSTAL-format text, table, colored alignment, coding-DNA sequence logo, or an editable neighbor-joining or FastTree tree"
+      : "Multiple alignment report, aligned FASTA, CLUSTAL-format text, table, colored alignment, sequence logo, or an editable neighbor-joining or FastTree tree",
     workflow: {
       requestedOutputStreamsOption: "requestedAlignmentOutputs",
       inputs: [
@@ -51,6 +52,7 @@ function buildMetadata(alphabet) {
       ],
       outputs: [
         treeDocumentContract,
+        { ...treeDocumentContract, id: "fastTree", label: "FastTree tree" },
         { id: "newick", kind: "text", mediaType: "text/x-newick" },
         { id: "primary", kind: "text", mediaType: "text/plain" },
         { id: "report", kind: "text", mediaType: "text/plain" },
@@ -126,7 +128,8 @@ function buildMetadata(alphabet) {
           { showcase: "colored-alignment", value: "svg-color", label: "Colored alignment" },
           { showcase: "aligned-sequence-viewer", value: "aligned-sequence-viewer", label: "Aligned sequence viewer" },
           { showcase: "sequence-logo", value: "sequence-logo", label: isCodingDna ? "Aligned coding-DNA sequence logo" : "Sequence logo" },
-          { showcase: "tree-viewer", value: "tree-viewer", label: "Tree Viewer" },
+          { showcase: "tree-viewer", value: "tree-viewer", label: "Tree Viewer (neighbor joining)" },
+          fastTreeOutputChoice,
           { showcase: false, value: "nj-tree", label: "Neighbor-joining tree report" },
           { showcase: "tree-figure", value: "nj-tree-svg", label: "Midpoint-rooted NJ tree" },
           { showcase: false, value: "identity-matrix", label: "Identity matrix table", resultView: { kind: "table", streamId: "identityMatrixTable" } },
@@ -170,12 +173,13 @@ function buildMetadata(alphabet) {
           }
         ]
       },
+      fastTreeMethodNote,
       {
         id: "methodNote",
         type: "note",
         visibleWhen: { option: "outputFormat", value: alignmentOutputFormats },
         text: isCodingDna
-          ? "Supply homologous coding sequences in the same orientation and frame, starting at the first codon base. Complete codons are translated with the selected genetic code, aligned, and projected back to nucleotides; frameshifts are not inferred. Uracil becomes thymine and existing gaps are removed. Stop and ambiguous codons use X in the aligned protein output. Trees use nucleotide p-distance with pairwise gap deletion."
+          ? "Supply homologous coding sequences in the same orientation and frame, starting at the first codon base. Complete codons are translated with the selected genetic code, aligned, and projected back to nucleotides; frameshifts are not inferred. Uracil becomes thymine and existing gaps are removed. Stop and ambiguous codons use X in the aligned protein output. Neighbor-joining trees use nucleotide p-distance with pairwise gap deletion."
           : `With the MUSCLE engine, SMS3 uses MUSCLE ${MUSCLE_RUNTIME.versionLabel}. The SMS3 progressive engine chooses a center sequence from pairwise global alignments, then merges center-to-sequence alignments. ${isProtein ? "SMS3 progressive protein scoring uses BLOSUM62." : "SMS3 progressive DNA/RNA scoring uses identity plus ambiguous IUPAC overlap."} Neighbor-joining tree output is built from an alignment-derived p-distance matrix and is intended for quick review. Identity matrix outputs use all-vs-all optimal pairwise alignments.`
       },
       {

@@ -14,6 +14,7 @@ import { downloadSvgAsPng } from './svg-export.js';
 import { copyTextWithFeedback } from './copy-feedback.js';
 import { loadImageFonts, embedImageFonts } from './image-fonts.js';
 import { createColorPicker } from './color-picker.js';
+import { setUiText } from './set-ui-text.js';
 
 // Small, consistent drawing controls; keep source content out of icon markup.
 const ICONS = {
@@ -32,6 +33,9 @@ let measurementContext;
 export function measureImageText(text, font, size, bold) {
   measurementContext ??= document.createElement('canvas').getContext('2d');
   measurementContext.font = `${bold ? '700' : '400'} ${size}px ${IMAGE_FONTS[font].family}`;
+  // Use the same unhinted glyph advances as the scalable SVG, including
+  // when Linux would otherwise round each advance to a screen pixel.
+  measurementContext.textRendering = 'geometricPrecision';
   measurementContext.fontKerning = 'none';
   return measurementContext.measureText(text);
 }
@@ -148,7 +152,6 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
   const pngButton = iconButton('Download PNG', 'download', 'PNG', () => downloadSvgAsPng(embedImageFonts(exportedSvg, layout), `${imageToolId(state.mode)}.png`, { background: null }), exports);
   const svgButton = iconButton('Download SVG', 'download', 'SVG', () => downloadText(embedImageFonts(exportedSvg, layout), `${imageToolId(state.mode)}.svg`, 'image/svg+xml'), exports);
   const zoom = field('Preview size', viewbar, 'fit', [['fit','Fit width'],['1','100%'],['1.5','150%'],['2','200%']]); zoom.addEventListener('change', draw);
-  zoom.title = 'Pinch or Ctrl/Command-scroll to zoom. Drag empty canvas space to pan.';
   const navigation = createImageEditorNavigation(viewport, {
     image: () => picture.querySelector('svg'), width: () => layout.width, zoom, redraw: draw,
     editable: event => event.composedPath().some(node => node instanceof Element && node.hasAttribute('data-hit')),
@@ -410,7 +413,7 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
       }
     }
     appendSnapGuide(overlay, snapGuide, scale);
-    status.textContent = `${layout.width} × ${layout.height} px · ${state.mode === 'text' ? layout.source.lines.length + ' lines' : layout.source.rows.length + ' rows × ' + layout.source.rows[0].length + ' columns'}`;
+    setUiText(status, `${layout.width} × ${layout.height} px · ${state.mode === 'text' ? layout.source.lines.length + ' lines' : layout.source.rows.length + ' rows × ' + layout.source.rows[0].length + ' columns'}`);
     svgButton.disabled = pngButton.disabled = false;
     labelEditor.refresh();
   }

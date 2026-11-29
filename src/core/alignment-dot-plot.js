@@ -137,6 +137,9 @@ function escapeXml(value) {
 }
 
 function formatPosition(value) {
+  // Tiny explicit bounds need a compact, round-trippable label rather than
+  // hundreds of leading zeroes. Ordinary sequence coordinates stay exact.
+  if (value !== 0 && Math.abs(value) < 0.0001) return value.toExponential();
   return value.toLocaleString("en-US", { maximumSignificantDigits: 21 });
 }
 
@@ -187,12 +190,29 @@ function renderAlignmentDotPlotSvgUnscoped({ records, matches, omittedMatches, w
   const width = 900;
   const height = 800;
   const publicationStyle = makePublicationPlotStyle(width, height);
-  const margin = { top: 82, right: 70, bottom: 128, left: 112 };
-  const plotWidth = width - margin.left - margin.right;
-  const plotHeight = height - margin.top - margin.bottom;
-  const d3 = getD3();
   xDomain ??= sequenceA.sequence.length === 1 ? [0.5,1.5] : [1, sequenceA.sequence.length];
   yDomain ??= sequenceB.sequence.length === 1 ? [0.5,1.5] : [1, sequenceB.sequence.length];
+  // Reserve separate regions for numeric ticks and the vertical sequence title.
+  // Numeric labels use only narrow ASCII glyphs; this conservative width also
+  // bounds spacing in the DOM-independent SVG and its downloaded counterpart.
+  const tickWidth = tick => formatPosition(tick).length * publicationStyle.bodyFontSize * 0.65;
+  const yTicks = axisTicks(yDomain, 6);
+  let xTicks = axisTicks(xDomain, 6);
+  const margin = {
+    top: 82, bottom: 128,
+    left: Math.max(112, Math.ceil(46 + publicationStyle.axisLabelFontSize / 2 + publicationStyle.tickLength + 7 + Math.max(...yTicks.map(tickWidth)))),
+    right: Math.max(70, Math.ceil(Math.max(...xTicks.map(tickWidth)) / 2 + 12))
+  };
+  const plotWidth = width - margin.left - margin.right;
+  const plotHeight = height - margin.top - margin.bottom;
+  for (let count = 5; count >= 1; count -= 1) {
+    const hasCollision = xTicks.some((tick, index) => index > 0 &&
+      (tick - xTicks[index - 1]) / (xDomain[1] - xDomain[0]) * plotWidth <
+        (tickWidth(tick) + tickWidth(xTicks[index - 1])) / 2 + 12);
+    if (!hasCollision) break;
+    xTicks = axisTicks(xDomain, count);
+  }
+  const d3 = getD3();
   const d3XScale = d3?.scaleLinear?.().domain(xDomain).range([margin.left, margin.left + plotWidth]);
   const d3YScale = d3?.scaleLinear?.().domain(yDomain).range([margin.top + plotHeight, margin.top]);
   const xScale = (value) => d3XScale ? d3XScale(value) : margin.left + ((value - xDomain[0]) / (xDomain[1] - xDomain[0])) * plotWidth;
@@ -218,8 +238,6 @@ function renderAlignmentDotPlotSvgUnscoped({ records, matches, omittedMatches, w
   };
   const pointRadius = points.length > 8000 ? 1.1 : points.length > 2000 ? 1.4 : 1.9;
   const opacity = points.length > 8000 ? 0.38 : points.length > 2000 ? 0.55 : 0.78;
-  const xTicks = axisTicks(xDomain, 6);
-  const yTicks = axisTicks(yDomain, 6);
   const coordinateUnit = alphabet === "protein" ? (hasStops ? "positions" : "aa") : "bp";
 
   const pointElements = (items, color) => items.map((point) => {

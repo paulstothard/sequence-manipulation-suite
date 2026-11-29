@@ -1,3 +1,4 @@
+import { installViewerGestureHint } from "./viewer-gesture-hint.js";
 import { sequenceCoordinateUnit } from "../core/sequence-coordinate-unit.js";
 import { viewerViewportHeight, allocateViewerLanes, viewerDensityDecision } from '../core/viewer-viewport-layout.js';
 import { VIEWER_VISIBILITY_FOOTER_HEIGHT } from '../core/viewer-feature-visibility.js';
@@ -2558,6 +2559,7 @@ function installViewer(panel, record, options = {}) {
   } else {
     panel.append(toolbar, searchControls.element, stage);
   }
+  const cleanupGestureHint = installViewerGestureHint(canvas, "linear", searchControls.element);
   options.onCoordinateSelectionReady?.((start, end) => {
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end > record.length) return false;
     cancelInertia();
@@ -2572,6 +2574,7 @@ function installViewer(panel, record, options = {}) {
   return {
     cleanup: () => {
       cancelInertia();
+      cleanupGestureHint();
       cleanupPinch();
       inspection.cleanup();
       window.removeEventListener("mousemove", onWindowMouseMove);

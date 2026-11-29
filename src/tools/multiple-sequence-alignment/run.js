@@ -2,9 +2,9 @@ import { multipleAlignedSequenceModel } from "../../core/aligned-sequence-adapte
 import { alignedSequenceViewerStream } from "../aligned-sequence-viewer/run.js";
 import { normalizeMultipleAlignmentOptions, MSA_STREAM_FORMATS } from "../../core/multiple-alignment-options.js";
 import { clustalIdentifierNotes } from "../../core/alignment-identifiers.js";
-import { makeAlignmentTreeViewerResult } from "../../core/alignment-tree-viewer.js";
+import { materializeAlignmentTreeViewers } from "../../core/alignment-tree-viewer.js";
 import {
-  alignMultipleCodingDna, alignMultipleSequences, buildNeighborJoiningTree,
+  alignMultipleCodingDna, alignMultipleSequences, buildNeighborJoiningTreeAsync,
   makeIdentityHeatmapSvg, makeIdentityMatrixTable,
   makeMultipleCodingDnaProteinFasta, makeMultipleAlignmentClustal,
   makeMultipleAlignmentDistanceRows, makeMultipleAlignmentFasta,
@@ -56,11 +56,16 @@ async function runMultipleAlignment(input, rawOptions = {}, alphabet, context = 
   let treeData;
   let matrix;
   let distanceRows;
-  let treeViewer;
-  const getTree = () => treeData ??= { newick: buildNeighborJoiningTree(prepared.alignment, { warnings }) };
+  if ([...requested].some(id => ['treeDocument', 'newick', 'tree', 'treeSvg'].includes(id))) {
+    treeData = { newick: await buildNeighborJoiningTreeAsync(prepared.alignment, { warnings }, context) };
+  }
+  const getTree = () => treeData;
   const getDistances = () => distanceRows ??= makeMultipleAlignmentDistanceRows(prepared.alignment);
   const getMatrix = () => matrix ??= makeIdentityMatrixTable(identityResult.identity);
   const table = (columns, rows, suffix = '') => makeTableStream(columns, rows, `multiple-alignment-${alphabet}${suffix}`);
+  const primaryViewer = await materializeAlignmentTreeViewers(prepared, `Multiple Align ${alphabet}`, context, {
+    selected, requested, newick: treeData?.newick, streams, optionsUsed, warnings
+  });
   const materializers = {
     report: () => makeTextStream(makeMultipleAlignmentReport(prepared)),
     fasta: () => makeTextStream(makeMultipleAlignmentFasta(prepared.alignment, options.lineWidth), 'text/x-fasta', { format: 'fasta', alphabet }),
@@ -78,11 +83,6 @@ async function runMultipleAlignment(input, rawOptions = {}, alphabet, context = 
       warnings.push(...calculation.warnings.filter(warning => !warnings.includes(warning)));
       return { kind: 'figure', figureType: 'sequence-logo', label: 'Sequence logo', figure: calculation.logo };
     },
-    treeDocument: async () => {
-      treeViewer = await makeAlignmentTreeViewerResult(prepared, `Multiple Align ${alphabet}`, context, getTree().newick);
-      warnings.push(...treeViewer.warnings.filter(warning => !warnings.includes(warning)));
-      return treeViewer.streams.treeDocument;
-    },
     newick: () => makeTextStream(getTree().newick, 'text/x-newick'),
     tree: () => makeTextStream(makeMultipleAlignmentTreeReport(prepared.alignment, { ...getTree(), distanceRows: getDistances() })),
     treeSvg: () => makeTextStream(makeMultipleAlignmentTreeSvg(prepared.alignment, getTree().newick), 'image/svg+xml'),
@@ -98,20 +98,20 @@ async function runMultipleAlignment(input, rawOptions = {}, alphabet, context = 
   for (const id of requested) {
     context.throwIfCancelled?.();
     await context.yieldIfNeeded?.();
-    streams[id] = await materializers[id]();
+    if (!streams[id]) streams[id] = await materializers[id]();
   }
   const primary = streams[selected];
   const output = primary.kind === 'table' ? exportDelimitedTable(primary.columns.map(column => ({ ...column, label: column.id })), primary.rows)
-    : selected === 'treeDocument' ? primary.items[0].text
+    : primaryViewer ? primary.items[0].text
     : selected === 'sequenceLogo' ? `Sequence logo\nAlphabet: ${primary.figure.alphabet}\nColumns: ${primary.figure.alignmentLength}\nSequences: ${primary.figure.sequenceCount}`
     : primary.text;
-  const mediaType = primary.kind === 'table' ? 'text/tab-separated-values' : selected === 'treeDocument' ? primary.items[0].mediaType : primary.mediaType ?? 'text/plain';
+  const mediaType = primary.kind === 'table' ? 'text/tab-separated-values' : primaryViewer ? primary.items[0].mediaType : primary.mediaType ?? 'text/plain';
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({
     ...resultBase, output, streams, sequenceSearch: primary.sequenceSearch,
     notes: [...notes, ...(requested.has('clustal') ? clustalIdentifierNotes(prepared.alignment.titles) : [])],
-    download: { filename: selected === 'treeDocument' ? 'alignment-tree.json' : selected.startsWith('identity') ? `${alphabet}-${extensions[selected]}` : `${alphabet}-multiple-alignment.${extensions[selected]}`, mimeType: `${mediaType};charset=utf-8` },
-    visual: selected === 'alignmentDocument' ? {alignedSequence:JSON.parse(output).source} : selected === 'treeDocument' ? treeViewer.visual
+    download: { filename: primaryViewer ? primaryViewer.download.filename : selected.startsWith('identity') ? `${alphabet}-${extensions[selected]}` : `${alphabet}-multiple-alignment.${extensions[selected]}`, mimeType: `${mediaType};charset=utf-8` },
+    visual: selected === 'alignmentDocument' ? {alignedSequence:JSON.parse(output).source} : primaryViewer ? primaryViewer.visual
       : selected === 'sequenceLogo' ? { sequenceLogo: primary.figure }
       : mediaType === 'image/svg+xml' ? { svg: output } : undefined
   });

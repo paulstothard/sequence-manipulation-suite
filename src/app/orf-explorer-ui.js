@@ -1,3 +1,4 @@
+import { installViewerGestureHint } from "./viewer-gesture-hint.js";
 import { ORF_EXPLORER_PAGE_SIZE, ORF_FRAMES, getOrfExplorerRows, orfSequencePage, packOrfOverviewMarks } from '../core/orf-explorer.js';
 import { createSearchableViewerChoiceCombobox } from './searchable-viewer-choice-ui.js';
 import { formatTableCellValue } from './table-output-view-model.js';
@@ -202,10 +203,9 @@ export function renderOrfExplorer(container, data) {
   const sequenceMap = createOrfSequenceMap(svg, `${glowId}-sequence-clip`, id => { const orf = rows.find(item => item.id === id); if (orf) selectOrf(orf); });
   let mapLayout = { width: 760, plotLeft: 60, plotRight: 742, regions: [] };
   const rangeText = node('p', 'orf-explorer-map-caption');
-  const mapHelp = node('p', 'orf-explorer-map-help', 'Drag to pan · Pinch or Ctrl/⌘ + scroll to zoom.');
-  mapHelp.id = `${glowId}-help`; svg.setAttribute('aria-describedby', mapHelp.id);
   const mapCaption = node('div', 'orf-explorer-map-footer'); mapCaption.append(legend, rangeText);
-  mapPanel.append(mapTools, map, mapCaption, mapHelp); root.append(mapPanel);
+  mapPanel.append(mapTools, map, mapCaption); root.append(mapPanel);
+  const cleanupGestureHint = installViewerGestureHint(svg, "linear", map);
 
   const body = node('div', 'orf-explorer-body');
   const tablePanel = node('div', 'orf-explorer-table-panel');
@@ -646,6 +646,6 @@ export function renderOrfExplorer(container, data) {
   window.addEventListener('sms3-theme-change', themeChanged);
   const existingCleanup = container._sms3VisualCleanup;
   container._sms3VisualCleanup = () => {
-    disposed = true; clearExportStatus(); resize.disconnect(); window.removeEventListener('sms3-theme-change', themeChanged); cancelAnimationFrame(resizeFrame); cancelAnimationFrame(idleFrame); navigation.cleanup(); inspectionCleanup(); worker.terminate(); existingCleanup?.();
+    disposed = true; clearExportStatus(); resize.disconnect(); window.removeEventListener('sms3-theme-change', themeChanged); cancelAnimationFrame(resizeFrame); cancelAnimationFrame(idleFrame); navigation.cleanup(); inspectionCleanup(); cleanupGestureHint(); worker.terminate(); existingCleanup?.();
   };
 }

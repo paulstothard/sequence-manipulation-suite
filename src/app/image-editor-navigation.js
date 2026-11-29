@@ -1,6 +1,8 @@
+import { installViewerGestureHint } from "./viewer-gesture-hint.js";
 // Navigation changes only the preview. A second touch cancels an in-progress
 // artwork edit before taking ownership of the remaining contacts.
 export function createImageEditorNavigation(viewport, { image, width, zoom, redraw, editable, clearSelection, cancelEdit }) {
+  const cleanupGestureHint = installViewerGestureHint(viewport, "image");
   const controller = new AbortController(), contacts = new Map();
   const listen = (target, type, fn, options = {}) => target.addEventListener(type, fn, { ...options, signal: controller.signal });
   let navigation = null, safari = null, pointer = null;
@@ -113,7 +115,7 @@ export function createImageEditorNavigation(viewport, { image, width, zoom, redr
   }, { passive: false });
   listen(viewport.ownerDocument, 'gestureend', e => { if (safari) e.preventDefault(); safari = null; }, { passive: false });
   listen(zoom, 'change', cancel);
-  return { dispose() { cancel(); controller.abort(); } };
+  return { dispose() { cleanupGestureHint(); cancel(); controller.abort(); } };
 }
 
 export const imageEditorHandleSize = () => matchMedia('(any-pointer: coarse)').matches ? 44 : 24;

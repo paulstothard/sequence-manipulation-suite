@@ -347,7 +347,6 @@ function mount(container, source, initial, parsed, { preview }) {
     sizePicture();
     drawSelection();
   });
-  zoom.title = "Pinch or Ctrl/Command-scroll to zoom. Drag empty canvas space to pan.";
   const navigation = createImageEditorNavigation(viewport, {
     image: () => svg, width: () => source.width, zoom,
     redraw: () => { sizePicture(); drawSelection(); labelEditor.refresh(); },

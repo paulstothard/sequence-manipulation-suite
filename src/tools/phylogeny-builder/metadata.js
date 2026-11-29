@@ -1,3 +1,4 @@
+import { fastTreeMethodNote, fastTreeOutputChoice } from "../multiple-sequence-alignment/fasttree-output.js";
 import { treeDocumentContract } from "../../core/tree-document-stream.js";
 import {
   MULTIPLE_ALIGNMENT_ENGINES,
@@ -7,6 +8,8 @@ import {
 import { pairwiseAlignmentDefaultLimits } from "../../core/pairwise-alignment.js";
 import {
   PHYLOGENY_OUTPUT_FORMATS,
+  PHYLOGENY_DEFAULTS,
+  PHYLOGENY_STREAM_FORMATS,
   PHYLOGENY_SEQUENCE_TYPES,
   phylogenyDistanceTableColumns
 } from "../../core/phylogeny-builder.js";
@@ -17,7 +20,8 @@ export const phylogenyBuilderMetadata = {
   name: "Phylogeny Builder",
   category: "Sequence Alignment & Assembly",
   tags: ["DNA", "RNA", "protein", "FASTA", "alignment", "phylogeny", "plot"],
-  summary: "Build a neighbor-joining phylogeny from FASTA records or sequences retrieved by accession, aligning unaligned input with MUSCLE by default.",
+  summary: "Align DNA/RNA, protein or coding sequences and infer a neighbor-joining or approximate maximum-likelihood tree.",
+  whenToUse: "Compare a set of homologous sequences with an alignment, pairwise distance table and editable phylogenetic tree.",
   inputType: "DNA/RNA, protein, or coding DNA/RNA FASTA records",
   outputType: "Tree Viewer, phylogeny tree plot, tree report, distance table, aligned FASTA, or alignment report",
   fileInput: {
@@ -25,25 +29,28 @@ export const phylogenyBuilderMetadata = {
     dropLabel: "Drop DNA/RNA or protein FASTA records here"
   },
   workflow: {
+    requestedOutputStreamsOption: "requestedPhylogenyOutputs",
     inputs: [
       { id: "input", kind: "text", mediaType: "text/plain" },
       { id: "sequenceRecords", kind: "sequence-records", minRecords: 2 }
     ],
     outputs: [
-      treeDocumentContract,
-      { id: "newick", kind: "text", mediaType: "text/x-newick", label: "Newick tree" },
+      { ...treeDocumentContract, outputFormat: PHYLOGENY_STREAM_FORMATS.treeDocument },
+      { ...treeDocumentContract, id: "fastTree", label: "FastTree tree", outputFormat: PHYLOGENY_STREAM_FORMATS.fastTree },
+      { id: "newick", kind: "text", mediaType: "text/x-newick", label: "Newick tree", outputFormat: PHYLOGENY_STREAM_FORMATS.newick },
       { id: "primary", kind: "text", mediaType: "image/svg+xml" },
-      { id: "plot", kind: "text", mediaType: "image/svg+xml", label: "Phylogeny tree plot" },
-      { id: "tree", kind: "text", mediaType: "text/plain", label: "Tree report" },
+      { id: "plot", kind: "text", mediaType: "image/svg+xml", label: "Phylogeny tree plot", outputFormat: PHYLOGENY_STREAM_FORMATS.plot },
+      { id: "tree", kind: "text", mediaType: "text/plain", label: "Tree report", outputFormat: PHYLOGENY_STREAM_FORMATS.tree },
       {
         id: "distanceTable",
         kind: "table",
         schema: "phylogeny-distance-table",
         label: "Distance table",
+        outputFormat: PHYLOGENY_STREAM_FORMATS.distanceTable,
         columns: phylogenyDistanceTableColumns
       },
-      { id: "alignedFasta", kind: "text", mediaType: "text/x-fasta", label: "Aligned FASTA" },
-      { id: "alignmentReport", kind: "text", mediaType: "text/plain", label: "Alignment report" },
+      { id: "alignedFasta", kind: "text", mediaType: "text/x-fasta", label: "Aligned FASTA", outputFormat: PHYLOGENY_STREAM_FORMATS.alignedFasta },
+      { id: "alignmentReport", kind: "text", mediaType: "text/plain", label: "Alignment report", outputFormat: PHYLOGENY_STREAM_FORMATS.alignmentReport },
       { id: "warnings", kind: "warnings" }
     ]
   },
@@ -60,22 +67,22 @@ export const phylogenyBuilderMetadata = {
           id: "sequenceType",
           type: "radio",
           label: "Sequence type",
-          defaultValue: PHYLOGENY_SEQUENCE_TYPES.dnaRna,
+          defaultValue: PHYLOGENY_DEFAULTS.sequenceType,
           choices: [
             { value: PHYLOGENY_SEQUENCE_TYPES.dnaRna, label: "DNA/RNA" },
             { value: PHYLOGENY_SEQUENCE_TYPES.protein, label: "Protein" },
             { value: PHYLOGENY_SEQUENCE_TYPES.codingDna, label: "Coding DNA/RNA" }
           ],
-          help: "Coding DNA/RNA is translated, aligned in protein space, and projected back to codons before the tree is built."
+          help: "Coding DNA/RNA is read from the first cleaned base, translated, aligned in protein space and projected back to codons. Distances use the projected nucleotides. Supply homologous regions in the same orientation; existing gaps are removed before realignment."
         },
         {
           id: "geneticCode",
           type: "select",
           label: "Genetic code",
-          defaultValue: "1",
+          defaultValue: PHYLOGENY_DEFAULTS.geneticCode,
           choices: geneticCodes.map((code) => ({ value: code.id, label: `${code.id}. ${code.name}` })),
           visibleWhen: { option: "sequenceType", value: PHYLOGENY_SEQUENCE_TYPES.codingDna },
-          help: "Used only for coding DNA/RNA input."
+          help: "Used for coding DNA/RNA translation. Incomplete trailing codons are excluded; ambiguous and stop codons are scored as X during protein alignment."
         }
       ]
     },
@@ -88,12 +95,12 @@ export const phylogenyBuilderMetadata = {
           id: "alignmentEngine",
           type: "radio",
           label: "Alignment engine",
-          defaultValue: MULTIPLE_ALIGNMENT_ENGINES.muscle,
+          defaultValue: PHYLOGENY_DEFAULTS.alignmentEngine,
           choices: [
             { value: MULTIPLE_ALIGNMENT_ENGINES.muscle, label: "MUSCLE" },
             { value: MULTIPLE_ALIGNMENT_ENGINES.sms3, label: "SMS3 progressive" }
           ],
-          help: "Browser runs use bundled local MUSCLE files for the MUSCLE engine. Select SMS3 progressive when you want the smaller deterministic teaching/review aligner."
+          help: "MUSCLE runs locally with its nucleotide or protein model selected explicitly. SMS3 progressive uses center-star global affine alignments, IUPAC-overlap nucleotide scores or BLOSUM62 protein scores. Engine choice can change gap placement."
         }
       ]
     },
@@ -105,16 +112,17 @@ export const phylogenyBuilderMetadata = {
           id: "outputFormat",
           type: "radio",
           label: "Output format",
-          defaultValue: PHYLOGENY_OUTPUT_FORMATS.treePlot,
+          defaultValue: PHYLOGENY_DEFAULTS.outputFormat,
           choices: [
-            { showcase: "tree-viewer", value: PHYLOGENY_OUTPUT_FORMATS.treeViewer, label: "Tree Viewer" },
+            { showcase: "tree-viewer", value: PHYLOGENY_OUTPUT_FORMATS.treeViewer, label: "Tree Viewer (neighbor joining)" },
+            fastTreeOutputChoice,
             { showcase: "tree-figure", value: PHYLOGENY_OUTPUT_FORMATS.treePlot, label: "Phylogeny tree plot" },
             { showcase: false, value: PHYLOGENY_OUTPUT_FORMATS.treeReport, label: "Tree report" },
             { showcase: false, value: PHYLOGENY_OUTPUT_FORMATS.distanceTable, label: "Distance table" },
             { showcase: false, value: PHYLOGENY_OUTPUT_FORMATS.alignedFasta, label: "Aligned FASTA" },
             { showcase: false, value: PHYLOGENY_OUTPUT_FORMATS.alignmentReport, label: "Alignment report" }
           ],
-          help: "The tree uses neighbor joining from alignment-derived p-distance values. The distance table and aligned FASTA are useful for checking the tree input."
+          help: "p-distance is unequal literal symbols divided by compared columns, excluding a column when either sequence has a gap. U/T and different ambiguity symbols count as mismatches. Tree Viewer starts unrooted; the static plot is midpoint-rooted for display."
         }
       ]
     },
@@ -149,10 +157,11 @@ export const phylogenyBuilderMetadata = {
         }
       ]
     },
+    fastTreeMethodNote,
     {
       id: "methodsAndCitations",
       type: "note",
-      text: "References:\n\nMUSCLE v5: Edgar 2022.\n\nSMS3 progressive alignment: Needleman and Wunsch 1970; Gotoh 1982; Feng and Doolittle 1987.\n\nNeighbor joining: Saitou and Nei 1987 using alignment-derived p-distance values. Use the tree as a quick local review or teaching phylogeny; full phylogenetic inference may need model selection, bootstrapping, and external validation."
+      text: "References:\n\nMUSCLE v5: Edgar 2022.\n\nSMS3 progressive alignment: Needleman and Wunsch 1970; Gotoh 1982; Feng and Doolittle 1987.\n\nNeighbor joining: Saitou and Nei 1987. The inferred tree is unrooted, uses uncorrected p-distances and has no bootstrap support estimates. Negative inferred branches are set to zero; tree path lengths can then differ from the distance table."
     }
   ]
 };

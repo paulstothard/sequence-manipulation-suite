@@ -44,14 +44,14 @@ export function createColorPicker(name, value, { sampleColor } = {}) {
   const grayscale = make('div', null, 'sms3-color-presets');
   const grayPalette = make('div', null, 'sms3-color-palette');
   grayPalette.setAttribute('role','group'); grayPalette.setAttribute('aria-label','Grayscale');
-  grayscale.append(make('span','Grayscale','sms3-color-help'),grayPalette);
+  grayscale.append(grayPalette);
   const opacitySummary = make('output', null, 'sms3-color-opacity');
   const recent = make('div', null, 'sms3-color-recent');
   const recentPalette = make('div', null, 'sms3-color-palette');
   recentPalette.setAttribute('role','group'); recentPalette.setAttribute('aria-label','Recent colors');
   recent.append(make('span','Recent colors','sms3-color-help'), recentPalette);
   const help = make('p',null,'sms3-color-help'); help.setAttribute('role', 'status');
-  let picker, listeners, sampling, openedColor;
+  let picker, listeners, sampling, openedColor, anchor;
   const swatches = [];
   function refresh() {
     trigger.style.setProperty('--swatch-color', input.value);
@@ -68,6 +68,9 @@ export function createColorPicker(name, value, { sampleColor } = {}) {
     if (input.value.toLowerCase() === color.toLowerCase()) return;
     input.value = color; refresh();
     input.dispatchEvent(new CustomEvent('input', {bubbles:true, detail:{coalesce}}));
+    // Applying the color can redraw the editor and shift its scroll position.
+    // Keep the slider under the pointer and dismiss on subsequent ancestor scrolls.
+    if (panel.matches(':popover-open')) anchor = trigger.getBoundingClientRect();
   }
   function refreshRecent() {
     recentPalette.replaceChildren();
@@ -97,7 +100,8 @@ export function createColorPicker(name, value, { sampleColor } = {}) {
     if (!element.isConnected) return;
     refresh(); refreshRecent(); openedColor = input.value;
     panel.showPopover(); trigger.setAttribute('aria-expanded','true');
-    const anchor = trigger.getBoundingClientRect(), bounds = panel.getBoundingClientRect();
+    anchor = trigger.getBoundingClientRect();
+    const bounds = panel.getBoundingClientRect();
     const width = document.documentElement.clientWidth, height = document.documentElement.clientHeight;
     panel.style.left = `${Math.max(8,Math.min(anchor.right - bounds.width,width - bounds.width - 8))}px`;
     panel.style.top = `${Math.max(8,Math.min(anchor.bottom + 6 + bounds.height <= height - 8 ? anchor.bottom + 6 : anchor.top - bounds.height - 6,height - bounds.height - 8))}px`;

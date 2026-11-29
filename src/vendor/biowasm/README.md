@@ -13,6 +13,19 @@ See [source, patches and reproducible build instructions](../../../scripts/vendo
 The package path is retained, but MUSCLE's files are locally rebuilt rather than
 unmodified CDN copies. The alignment algorithm and ambiguity parameters are unchanged.
 
+FastTree 2.2.0 uses the unmodified portable, double-precision BioWasm build
+from <https://biowasm.com/cdn/v3/fasttree/2.2.0/>. SMS3 instantiates it once
+per inference in a dedicated classic worker and sets `simd: false` on the
+upstream loader. The [tagged source](https://github.com/morgannprice/fasttree/tree/v2.2.0)
+credits Morgan N. Price and includes the GPL-2.0-or-later grant in
+`FastTree.c`. Copyright © 2008–2015 The Regents of the University of California.
+The bundled license file is the GPLv3 copy supplied with the release.
+
+| FastTree asset | SHA-256 |
+| --- | --- |
+| fasttree.js | 71b17674e9bc5af3a945115065388755f99a1db8121c80863605ca6bc9df063a |
+| fasttree.wasm | 238b311b2aa690a9c1dae9c6b8412cefdda6bbcbc560683dac987912d8e1ca48 |
+
 Fetched files:
 
 - `aioli/3.2.1/aioli.js` from `https://biowasm.com/cdn/v3/aioli.js`

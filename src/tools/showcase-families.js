@@ -1,7 +1,8 @@
 // Stable scientific output families. Membership is declared beside each output choice.
+// Labels name one output type regardless of how many tools produce it.
 // Preferred tools choose a representative only; producer lists always come from metadata.
 export const showcaseFamilies = Object.freeze({
-  "aligned-sequence-viewer": { "label": "Aligned sequence viewers", "preferredToolId": "aligned-sequence-viewer" },
+  "aligned-sequence-viewer": { "label": "Aligned sequence viewer", "preferredToolId": "aligned-sequence-viewer" },
   "assembly-trace-map": {
     "label": "Assembly trace map"
   },
@@ -21,7 +22,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Chromatogram plot"
   },
   "circular-dna-viewer": {
-    "label": "Circular DNA sequence viewers",
+    "label": "Circular DNA sequence viewer",
     "preferredToolId": "circular-dna-sequence-viewer"
   },
   "circular-feature-map": {
@@ -31,7 +32,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Circular genome comparison plot"
   },
   "circular-genome-figure": {
-    "label": "Circular genome figures",
+    "label": "Circular genome figure",
     "preferredToolId": "circular-genome-figure"
   },
   "codon-base-probability-plot": {
@@ -41,7 +42,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Codon usage plot"
   },
   "colored-alignment": {
-    "label": "Colored alignments",
+    "label": "Colored alignment",
     "preferredToolId": "multiple-align-dna-rna"
   },
   "compact-heat-map": {
@@ -54,7 +55,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Conservation protein structure viewer"
   },
   "correlation-heatmap": {
-    "label": "Correlation heatmaps"
+    "label": "Correlation heatmap"
   },
   "covariance-heatmap": {
     "label": "Covariance heatmap"
@@ -63,7 +64,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Coverage viewer"
   },
   "dna-gel": {
-    "label": "Simulated DNA gels",
+    "label": "Simulated DNA gel",
     "preferredToolId": "restriction-digest"
   },
   "editable-plate-map": {
@@ -100,7 +101,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Linear contamination map"
   },
   "linear-dna-viewer": {
-    "label": "Linear DNA sequence viewers",
+    "label": "Linear DNA sequence viewer",
     "preferredToolId": "dna-sequence-viewer"
   },
   "linear-feature-map": {
@@ -111,17 +112,17 @@ export const showcaseFamilies = Object.freeze({
     "label": "Linear genome comparison plot"
   },
   "linear-genome-figure": {
-    "label": "Linear genome figures",
+    "label": "Linear genome figure",
     "preferredToolId": "linear-genome-figure"
   },
   "linear-guide-map": {
     "label": "Linear guide map"
   },
   "linear-motif-map": {
-    "label": "Linear motif maps"
+    "label": "Linear motif map"
   },
   "linear-pattern-map": {
-    "label": "Linear pattern maps"
+    "label": "Linear pattern map"
   },
   "linear-protein-feature-map": {
     "label": "Linear protein feature map"
@@ -139,7 +140,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Manhattan plot"
   },
   "mapped-read-viewer": {
-    "label": "Mapped read alignment viewers",
+    "label": "Mapped read alignment viewer",
     "preferredToolId": "alignment-viewer"
   },
   "null-distribution-plot": {
@@ -173,7 +174,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Protein sequence figure"
   },
   "protein-sequence-viewer": {
-    "label": "Protein sequence viewers",
+    "label": "Protein sequence viewer",
     "preferredToolId": "protein-sequence-viewer"
   },
   "protein-structure-viewer": {
@@ -183,7 +184,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Q-Q plot"
   },
   "read-coverage-plot": {
-    "label": "Read coverage plots"
+    "label": "Read coverage plot"
   },
   "read-gc-plot": {
     "label": "Read GC plot"
@@ -210,10 +211,10 @@ export const showcaseFamilies = Object.freeze({
     "label": "Restriction site map"
   },
   "sanger-coverage-plot": {
-    "label": "Sanger coverage plots"
+    "label": "Sanger coverage plot"
   },
   "sanger-trace-editor": {
-    "label": "Sanger trace editors",
+    "label": "Sanger trace editor",
     "preferredToolId": "sanger-trace-viewer"
   },
   "sankey-plot": {
@@ -223,7 +224,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Scatter plot"
   },
   "sequence-dot-plot": {
-    "label": "Sequence dot plots",
+    "label": "Sequence dot plot",
     "preferredToolId": "alignment-dot-plot-dna-rna"
   },
   "sequence-editor": {
@@ -233,11 +234,11 @@ export const showcaseFamilies = Object.freeze({
     "label": "Interactive sequence extraction"
   },
   "sequence-identity-heatmap": {
-    "label": "Sequence identity heatmaps",
+    "label": "Sequence identity heatmap",
     "preferredToolId": "multiple-align-dna-rna"
   },
   "sequence-logo": {
-    "label": "Sequence logos",
+    "label": "Sequence logo",
     "preferredToolId": "sequence-logo"
   },
   "single-line-site-map": {
@@ -247,7 +248,7 @@ export const showcaseFamilies = Object.freeze({
     "label": "Spiral genome comparison plot"
   },
   "svg-editor": {
-    "label": "Editable SVG figures"
+    "label": "Editable SVG figure"
   },
   "t-sne-plot": {
     "label": "t-SNE plot"
@@ -256,11 +257,11 @@ export const showcaseFamilies = Object.freeze({
     "label": "Trace/reference alignment map"
   },
   "tree-figure": {
-    "label": "Phylogenetic tree figures",
+    "label": "Phylogenetic tree figure",
     "preferredToolId": "phylogeny-builder"
   },
   "tree-viewer": {
-    "label": "Interactive phylogenetic trees",
+    "label": "Interactive phylogenetic tree",
     "preferredToolId": "tree-viewer"
   },
   "upset-plot": {

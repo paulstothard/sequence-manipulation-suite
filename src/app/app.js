@@ -5517,6 +5517,7 @@ function describeWorkerProgress(tool, message = {}) {
   if (message.phase === "parsing-input") {
     return `Parsing input for ${tool.metadata.name}...`;
   }
+  if (message.phase === "running-fasttree") return "Inferring the FastTree tree from the alignment…";
   if (message.phase === "loading-reference-data") {
     return `Loading reference data for ${tool.metadata.name}...`;
   }

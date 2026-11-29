@@ -377,6 +377,16 @@ export const softwareLicenseAttributions = [
   },
   {
     category: "Vendored runtime",
+    name: "BioWasm FastTree",
+    version: "2.2.0",
+    license: "GPL-2.0-or-later (upstream FastTree.c)",
+    sourceUrl: "https://github.com/morgannprice/fasttree/tree/v2.2.0",
+    bundledPath: "src/vendor/biowasm/fasttree/2.2.0/; src/vendor/biowasm/licenses/FastTree-2.2.0-LICENSE",
+    notes: "Infers approximate maximum-likelihood trees from completed nucleotide and protein alignments.",
+    packageNames: []
+  },
+  {
+    category: "Vendored runtime",
     name: "BioWasm MUSCLE",
     version: MUSCLE_RUNTIME.versionLabel,
     license: "GPL-3.0 via upstream MUSCLE v5",

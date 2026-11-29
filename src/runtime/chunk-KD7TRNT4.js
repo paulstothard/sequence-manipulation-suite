@@ -1,0 +1,1 @@
+import{f as a,g as b,h as c,i as d,j as e,k as f}from"./chunk-WC76FM5S.js";import"./chunk-B6JNHY6R.js";export{a as DEFAULT_PRESENTATION,e as descendants,b as makeTreeDocument,f as scientificSnapshot,c as treeIndex,d as validateTreeDocument};

@@ -215,7 +215,7 @@ export function layoutImage(state, measure) {
 
 export function renderImageSvg(state, layout = layoutImage(state)) {
   const { width, height, style: s, cells, items, annotations } = layout;
-  const text = (value, x, y, size, bold = false, anchor = 'start', fill = s.foreground, font = s.font) => `<text x="${x}" y="${y}" font-family="${xml(IMAGE_FONTS[font].family)}" font-size="${size}" font-weight="${bold ? 700 : 400}" text-anchor="${anchor}" fill="${fill}" xml:space="preserve" style="white-space:pre;font-variant-ligatures:none;font-kerning:none">${xml(value)}</text>`;
+  const text = (value, x, y, size, bold = false, anchor = 'start', fill = s.foreground, font = s.font) => `<text x="${x}" y="${y}" font-family="${xml(IMAGE_FONTS[font].family)}" font-size="${size}" font-weight="${bold ? 700 : 400}" text-anchor="${anchor}" fill="${fill}" xml:space="preserve" style="white-space:pre;font-variant-ligatures:none;font-kerning:none;text-rendering:geometricPrecision">${xml(value)}</text>`;
   const shape = a => {
     const { x, y, w, h } = a;
     if (a.type === 'label') return text(a.text, x, y + a.fontSize, a.fontSize, false, 'start', annotationColor(a, 'color'), a.font ?? s.font);

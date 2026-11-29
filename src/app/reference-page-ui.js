@@ -11,6 +11,10 @@ import { copyTextWithFeedback } from "./copy-feedback.js";
 const CODON_BASE_ORDER = ["T", "C", "A", "G"];
 
 export const smsCitationGuidance = {
+  publicationLinks: [
+    { label: "PubMed", url: "https://pubmed.ncbi.nlm.nih.gov/10868275/" },
+    { label: "Original publication", url: "https://doi.org/10.2144/00286ir01" }
+  ],
   citationText:
     "Stothard P. The sequence manipulation suite: JavaScript programs for analyzing and formatting protein and DNA sequences. Biotechniques. 2000 Jun;28(6):1102, 1104. doi: 10.2144/00286ir01.",
   citationFormats: [
@@ -1162,6 +1166,18 @@ export function createReferencePageController({
     formatTools.append(formatControls);
     formatHeader.append(formatHeading, formatTools);
 
+    const importLinks = document.createElement("p");
+    importLinks.className = "citation-import-links";
+    smsCitationGuidance.publicationLinks.forEach((publication, index) => {
+      if (index > 0) importLinks.append(" · ");
+      const link = document.createElement("a");
+      link.href = publication.url;
+      link.target = "_blank";
+      link.rel = "noreferrer";
+      link.textContent = publication.label;
+      importLinks.append(link);
+    });
+
     const formattedCitation = document.createElement("textarea");
     formattedCitation.className = "citation-format-output";
     formattedCitation.readOnly = true;
@@ -1204,7 +1220,7 @@ export function createReferencePageController({
     });
 
     updateFormat();
-    formatCard.append(formatHeader, formattedCitation, outputActions);
+    formatCard.append(formatHeader, importLinks, formattedCitation, outputActions);
     elements.selectedReferenceBody.append(formatCard);
   }
 
