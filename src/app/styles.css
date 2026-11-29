@@ -568,6 +568,7 @@ button:hover {
 .tool-nav-scroll {
   max-height: calc(var(--sidebar-available-height, calc(100vh - 7rem)) - 2px);
   overflow: auto;
+  overscroll-behavior-y: contain;
   padding: 0.85rem;
   padding-right: 0.95rem;
   border-radius: inherit;
@@ -11937,7 +11938,7 @@ select[name="featureTargetMode"] {
   }
 
   .tool-nav-scroll {
-    max-height: none;
+    max-height: calc(100dvh - 2rem);
   }
 
   .sidebar-resize {

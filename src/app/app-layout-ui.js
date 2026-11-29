@@ -205,6 +205,13 @@ export function createAppLayoutController({ elements }) {
     elements.themeToggle.addEventListener("change", handleThemeToggleChange);
     elements.sidebarToggle.addEventListener("click", toggleSidebar);
     elements.sidebarResize.addEventListener("pointerdown", startSidebarResize);
+    const navigationScroll = elements.toolNav.querySelector(".tool-nav-scroll");
+    navigationScroll.addEventListener("touchstart", (event) => {
+      if (event.touches.length === 1 && navigationScroll.scrollHeight > navigationScroll.clientHeight) {
+        // A fresh touch in the list takes over from any page scroll still in motion.
+        window.scrollTo({ left: window.scrollX, top: window.scrollY, behavior: "instant" });
+      }
+    }, { passive: true });
     elements.editorResize.addEventListener("pointerdown", startEditorResize);
     mobileNavigationQuery.addEventListener("change", handleNavigationModeChange);
     window.addEventListener("resize", handleWindowResize);
