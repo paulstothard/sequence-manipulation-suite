@@ -2,7 +2,8 @@ import { isolateSvgStyles } from "./svg-style-scope.js";
 import "../vendor/d3/d3.min.js";
 import { escapeXml } from "./plot-renderer.js";
 import { annotatePointCrowding, pointCrowdingFact } from "./point-plot-inspection.js";
-import { findColumn, parseDelimitedTable } from "./table.js";
+import { exportDelimitedTable, findColumnByLabel, parseDelimitedTable } from "./table.js";
+import { applyAxisLimits } from "./plot-tools.js";
 import {
   makePlotAxisLabel,
   makePublicationPlotStyle,
@@ -11,6 +12,7 @@ import {
   SMS3_PLOT_THEME
 } from "./publication-plot-style.js";
 import {
+  explicitStatisticsColumn,
   isNumericStatisticsColumn,
   parseStatisticsNumber
 } from "./statistics-utils.js";
@@ -54,8 +56,8 @@ function getD3() {
   return globalThis.d3 ?? null;
 }
 
-function round(value, digits = 6) {
-  return Number.isFinite(value) ? Number(value.toFixed(digits)) : "";
+function numericValue(value) {
+  return Number.isFinite(value) ? value : "";
 }
 
 function mean(values) {
@@ -74,7 +76,10 @@ function quantile(sorted, probability) {
   const lower = Math.floor(index);
   const upper = Math.ceil(index);
   if (lower === upper) return sorted[lower];
-  return sorted[lower] + (sorted[upper] - sorted[lower]) * (index - lower);
+  const weight = index - lower;
+  return sorted[lower] < 0 && sorted[upper] > 0
+    ? sorted[lower] * (1 - weight) + sorted[upper] * weight
+    : sorted[lower] + (sorted[upper] - sorted[lower]) * weight;
 }
 
 function groupColor(group, groups) {
@@ -85,11 +90,14 @@ function asYesNo(value) {
   return value ? "yes" : "no";
 }
 
+function outlierThreshold(value, fallback) {
+  if (value === null || value === undefined || String(value).trim() === "") return fallback;
+  const number = Number(value);
+  return Math.max(0, Number.isNaN(number) ? fallback : number);
+}
+
 function tableRowsToTsv(columns, rows) {
-  return [
-    columns.map((column) => column.id).join("\t"),
-    ...rows.map((row) => columns.map((column) => String(row[column.id] ?? "").replace(/\t/g, " ")).join("\t"))
-  ].join("\n");
+  return exportDelimitedTable(columns.map((column) => ({ ...column, label: column.id })), rows, "\t");
 }
 
 export function outlierRowsToTsv(columns, rows) {
@@ -102,20 +110,21 @@ export function calculateOutlierDiagnostics(input, options = {}) {
     hasHeader: options.hasHeader !== false
   });
   const numericColumns = table.columns.filter((column) => isNumericStatisticsColumn(table.rows, column.id));
-  const valueColumn = findColumn(table.columns, options.valueColumn) ?? numericColumns[0];
-  const groupColumn =
-    findColumn(table.columns, options.groupColumn) ??
-    findColumn(table.columns, "condition") ??
-    findColumn(table.columns, "treatment") ??
-    findColumn(table.columns, "group");
+  const valueColumn = explicitStatisticsColumn(table.columns, options.valueColumn, "Value") ?? numericColumns[0];
+  const groupColumn = typeof options.groupColumn === "string" && options.groupColumn.trim() === ""
+    ? undefined
+    : explicitStatisticsColumn(table.columns, options.groupColumn, "Group") ??
+    findColumnByLabel(table.columns, "condition") ??
+    findColumnByLabel(table.columns, "treatment") ??
+    findColumnByLabel(table.columns, "group");
   const labelColumn =
-    findColumn(table.columns, options.labelColumn) ??
-    findColumn(table.columns, "sample_id") ??
-    findColumn(table.columns, "sample") ??
+    explicitStatisticsColumn(table.columns, options.labelColumn, "Label") ??
+    findColumnByLabel(table.columns, "sample_id") ??
+    findColumnByLabel(table.columns, "sample") ??
     table.columns[0];
-  const iqrMultiplier = Math.max(0, Number(options.iqrMultiplier) || 1.5);
-  const zCutoff = Math.max(0, Number(options.zCutoff) || 3);
-  const modifiedZCutoff = Math.max(0, Number(options.modifiedZCutoff) || 3.5);
+  const iqrMultiplier = outlierThreshold(options.iqrMultiplier, 1.5);
+  const zCutoff = outlierThreshold(options.zCutoff, 3);
+  const modifiedZCutoff = outlierThreshold(options.modifiedZCutoff, 3.5);
   const warnings = [...table.warnings];
   if (!valueColumn) {
     warnings.push("A numeric value column is required for outlier diagnostics.");
@@ -172,8 +181,13 @@ export function calculateOutlierDiagnostics(input, options = {}) {
       });
       continue;
     }
-    const valueMean = mean(sorted);
-    const sd = sampleSd(sorted, valueMean);
+    const maximum = Math.max(Math.abs(sorted[0]), Math.abs(sorted.at(-1)));
+    const scale = maximum ? 2 ** Math.min(1023, Math.floor(Math.log2(maximum))) : 1;
+    const scaledValues = sorted.map(value => value / scale);
+    const scaledMean = mean(scaledValues);
+    const scaledSd = sampleSd(scaledValues, scaledMean);
+    const valueMean = scaledMean * scale;
+    const sd = scaledSd * scale;
     const median = quantile(sorted, 0.5);
     const absoluteDeviations = sorted.map((value) => Math.abs(value - median)).sort((a, b) => a - b);
     const mad = quantile(absoluteDeviations, 0.5);
@@ -189,14 +203,14 @@ export function calculateOutlierDiagnostics(input, options = {}) {
     if (sorted.length < 3) {
       warnings.push(`${group}: fewer than 3 numeric values; outlier diagnostics are shown but may not be reliable.`);
     }
-    if (!Number.isFinite(sd) || sd === 0) {
+    if (!Number.isFinite(scaledSd) || scaledSd === 0) {
       warnings.push(`${group}: zero or undefined sample SD; z-score outlier flags are reported as no for this group.`);
     }
     if (!Number.isFinite(mad) || mad === 0) {
       warnings.push(`${group}: zero or undefined MAD; modified Z-score outlier flags are reported as no for this group.`);
     }
     for (const entry of groupData.entries) {
-      const zScore = sd > 0 ? (entry.value - valueMean) / sd : Number.NaN;
+      const zScore = scaledSd > 0 ? (entry.value / scale - scaledMean) / scaledSd : Number.NaN;
       // Iglewicz and Hoaglin's modified Z-score uses 0.6745 * (x - median) / MAD.
       const modifiedZScore = mad > 0 ? 0.6745 * (entry.value - median) / mad : Number.NaN;
       const iqrOutlier = entry.value < lowerFence || entry.value > upperFence;
@@ -214,11 +228,11 @@ export function calculateOutlierDiagnostics(input, options = {}) {
       rows.push({
         label: entry.label,
         group,
-        value: round(entry.value),
-        z_score: round(zScore),
-        modified_z_score: round(modifiedZScore),
-        lower_fence: round(lowerFence),
-        upper_fence: round(upperFence),
+        value: numericValue(entry.value),
+        z_score: numericValue(zScore),
+        modified_z_score: numericValue(modifiedZScore),
+        lower_fence: numericValue(lowerFence),
+        upper_fence: numericValue(upperFence),
         iqr_outlier: asYesNo(iqrOutlier),
         z_outlier: asYesNo(zOutlier),
         modified_z_outlier: asYesNo(modifiedZOutlier),
@@ -229,15 +243,15 @@ export function calculateOutlierDiagnostics(input, options = {}) {
       group,
       count: sorted.length,
       missing: groupData.missing,
-      mean: round(valueMean),
-      sd: round(sd),
-      median: round(median),
-      mad: round(mad),
-      q1: round(q1),
-      q3: round(q3),
-      iqr: round(iqr),
-      lower_fence: round(lowerFence),
-      upper_fence: round(upperFence),
+      mean: numericValue(valueMean),
+      sd: numericValue(sd),
+      median: numericValue(median),
+      mad: numericValue(mad),
+      q1: numericValue(q1),
+      q3: numericValue(q3),
+      iqr: numericValue(iqr),
+      lower_fence: numericValue(lowerFence),
+      upper_fence: numericValue(upperFence),
       iqr_outliers: iqrOutliers,
       z_outliers: zOutliers,
       modified_z_outliers: modifiedZOutliers,
@@ -265,7 +279,7 @@ export function makeOutlierDiagnosticsReport(result) {
     `Rows with numeric values: ${result.rows.length}`,
     `Method: IQR fences use Q1 - ${result.options?.iqrMultiplier ?? 1.5} * IQR and Q3 + ${result.options?.iqrMultiplier ?? 1.5} * IQR; z-score uses sample SD; modified Z-score uses 0.6745 * (x - median) / MAD.`,
     "",
-    ...result.summaries.map((row) => `${row.group}: n=${row.count}, median=${row.median || "n/a"}, IQR outliers=${row.iqr_outliers}, z-score outliers=${row.z_outliers}, modified-Z outliers=${row.modified_z_outliers}, any=${row.any_outliers}`)
+    ...result.summaries.map((row) => `${row.group}: n=${row.count}, median=${row.median === "" ? "n/a" : row.median}, IQR outliers=${row.iqr_outliers}, z-score outliers=${row.z_outliers}, modified-Z outliers=${row.modified_z_outliers}, any=${row.any_outliers}`)
   ].join("\n").trimEnd() + "\n";
 }
 
@@ -341,12 +355,17 @@ function renderOutlierDiagnosticsSvgUnscoped(result, options = {}) {
   const plotHeight = height - margin.top - margin.bottom;
   const groups = result.summaries.map((row) => row.group);
   const values = result.rows.map((row) => row.value).filter((value) => Number.isFinite(value));
-  const [yMin, yMax] = extent(values);
+  const [yMin, yMax] = applyAxisLimits(extent([
+    ...values,
+    ...result.summaries.flatMap((summary) => [summary.lower_fence, summary.upper_fence])
+  ]), { ...options, warnings: result.warnings }, "y");
   const yTicks = makeAxisTicks(yMin, yMax).filter((tick) => tick >= yMin && tick <= yMax);
   const groupWidth = plotWidth / Math.max(1, groups.length);
   const title = options.title || "Outlier diagnostics";
   const yLabel = result.valueColumn?.label ?? "Value";
-  const pointRows = annotatePointCrowding(result.rows.map((row) => {
+  const visibleRows = result.rows.filter((row) => row.value >= yMin && row.value <= yMax);
+  const hiddenPointCount = result.rows.length - visibleRows.length;
+  const pointRows = annotatePointCrowding(visibleRows.map((row) => {
     const groupIndex = groups.indexOf(row.group);
     const centerX = groupIndex * groupWidth + groupWidth / 2;
     return {
@@ -356,12 +375,14 @@ function renderOutlierDiagnosticsSvgUnscoped(result, options = {}) {
     };
   }), { getX: (row) => row.plotX, getY: (row) => row.plotY, getValue: (row) => row.value });
   const parts = [
-    `<svg xmlns="http://www.w3.org/2000/svg" ${publicationSvgAttributes(style)} viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeXml(title)}" data-plot-foundation="d3-outlier-plot-svg" data-plot-renderer="sms3-d3" data-sms3-publication-theme="default" data-grid-lines="hidden">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" ${publicationSvgAttributes(style)} viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeXml(title)}" data-plot-foundation="d3-outlier-plot-svg" data-plot-renderer="sms3-d3" data-sms3-publication-theme="default" data-grid-lines="hidden" data-outlier-y-min="${yMin}" data-outlier-y-max="${yMax}" data-outlier-hidden-count="${hiddenPointCount}">`,
     "<style>",
     publicationPlotCss(style),
     "</style>",
     `<rect width="${width}" height="${height}" fill="${SMS3_PLOT_THEME.surface}"/>`,
     `<text class="title" x="34" y="34">${escapeXml(title)}</text>`,
+    ...(hiddenPointCount > 0 ? [`<text class="note" x="34" y="57">${hiddenPointCount} observations outside the display range; complete values remain in the tables.</text>`] : []),
+    `<defs><clipPath id="outlier-data-clip"><rect x="0" y="0" width="${plotWidth}" height="${plotHeight}"/></clipPath></defs>`,
     `<g transform="translate(${margin.left} ${margin.top})">`,
     ...yTicks.map((tick) => {
       const y = scale(tick, yMin, yMax, plotHeight, 0);
@@ -386,13 +407,18 @@ function renderOutlierDiagnosticsSvgUnscoped(result, options = {}) {
         ? ` transform="rotate(-28 ${centerX} ${labelY})"`
         : "";
       return [
+        ...(summary.count > 0 ? [
+        `<g clip-path="url(#outlier-data-clip)">`,
         `<line x1="${centerX}" x2="${centerX}" y1="${upper}" y2="${lower}" stroke="${color}" stroke-width="1.4" stroke-dasharray="4 4" stroke-opacity="0.7"><title>${escapeXml(`${summary.group} IQR fences`)}</title></line>`,
         `<rect x="${centerX - boxWidth / 2}" y="${Math.min(q1, q3)}" width="${boxWidth}" height="${Math.max(1, Math.abs(q3 - q1))}" fill="${color}" fill-opacity="0.14" stroke="${color}" stroke-width="1.2"/>`,
         `<line x1="${centerX - boxWidth / 2}" x2="${centerX + boxWidth / 2}" y1="${median}" y2="${median}" stroke="${color}" stroke-width="2.2"/>`,
+        "</g>",
+        ] : []),
         `<line class="axis-tick" x1="${centerX}" x2="${centerX}" y1="${plotHeight}" y2="${plotHeight + style.tickLength}"/>`,
-        `<text class="tick" x="${centerX}" y="${labelY}" text-anchor="middle"${labelTransform}>${escapeXml(label)}<title>${escapeXml(summary.group)}</title></text>`
+        `<text class="tick" x="${centerX}" y="${labelY}" text-anchor="middle"${labelTransform}>${escapeXml(label)}<title>${escapeXml(summary.group)}${summary.count === 0 ? " (no numeric values)" : ""}</title></text>`
       ].join("");
     }),
+    `<g clip-path="url(#outlier-data-clip)">`,
     ...pointRows.map((row) => {
       const flagged = row.methods_flagged !== "";
       const color = flagged ? SMS3_PLOT_THEME.categorical[1] : SMS3_PLOT_THEME.reference;
@@ -401,6 +427,7 @@ function renderOutlierDiagnosticsSvgUnscoped(result, options = {}) {
       if (crowdingFact) details.push(crowdingFact);
       return `<circle data-sms3-nearest-point="true" cx="${row.plotX.toFixed(2)}" cy="${row.plotY.toFixed(2)}" r="${flagged ? 5.2 : 3.4}" fill="${color}" fill-opacity="${flagged ? "0.88" : "0.5"}" stroke="${SMS3_PLOT_THEME.surface}" stroke-width="0.9"><title>${escapeXml(details.join("; "))}</title></circle>`;
     }),
+    "</g>",
     "</g>",
     `<text class="label" x="${width / 2}" y="${height - 18}" text-anchor="middle">${escapeXml(makePlotAxisLabel(result.groupColumn?.label ?? "Group"))}</text>`,
     `<text class="label" transform="translate(18 ${height / 2}) rotate(-90)" text-anchor="middle">${escapeXml(makePlotAxisLabel(yLabel))}</text>`,

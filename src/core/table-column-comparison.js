@@ -2,7 +2,7 @@ import { plotValueColor } from "./plot-color-scale.js";
 import { isolateSvgStyles } from "./svg-style-scope.js";
 import "../vendor/d3/d3.min.js";
 import { convertTableDataFormat } from "./table-data-format-converter.js";
-import { exportDelimitedTable, findColumn, parseDelimitedTable } from "./table.js";
+import { exportDelimitedTable, findColumnByLabel, parseDelimitedTable } from "./table.js";
 import {
   isStatisticsMissingValue,
   parseStatisticsNumber,
@@ -171,12 +171,12 @@ function isNumericColumn(rows, column) {
 }
 
 function resolveColumns(table, options, warnings) {
-  const columnA = findColumn(table.columns, options.columnA) ?? table.columns[0];
-  const columnB = findColumn(table.columns, options.columnB) ?? table.columns.find((column) => column.id !== columnA?.id);
-  if (options.columnA && !findColumn(table.columns, options.columnA)) {
+  const columnA = findColumnByLabel(table.columns, options.columnA) ?? table.columns[0];
+  const columnB = findColumnByLabel(table.columns, options.columnB) ?? table.columns.find((column) => column.id !== columnA?.id);
+  if (options.columnA && !findColumnByLabel(table.columns, options.columnA)) {
     warnings.push(`Column A "${options.columnA}" was not found; using "${columnA?.label ?? "none"}".`);
   }
-  if (options.columnB && !findColumn(table.columns, options.columnB)) {
+  if (options.columnB && !findColumnByLabel(table.columns, options.columnB)) {
     warnings.push(`Column B "${options.columnB}" was not found; using "${columnB?.label ?? "none"}".`);
   }
   if (!columnA || !columnB) {
@@ -930,9 +930,9 @@ function makeReport(result) {
     ...result.missingRows.map((row) => `- ${row.level_a}: ${row.count} (${row.percent}%)`),
     "",
     "Comparison summary:",
-    ...result.comparisonRows.slice(0, 20).map((row) => {
+    ...result.comparisonRows.filter((row) => row.analysis !== "missingness").slice(0, 20).map((row) => {
       if (result.comparisonType === "numeric-numeric") {
-        return `- ${row.statistic}: ${row.count || row.value}`;
+        return `- ${row.statistic}: ${row.statistic === "paired_n" ? row.count : row.value}`;
       }
       if (result.comparisonType === "numeric-category") {
         return `- ${row.level_a}: n=${row.count}, median=${row.median}, mean=${row.mean}`;

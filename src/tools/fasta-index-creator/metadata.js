@@ -1,4 +1,4 @@
-import { fastaFaiIndexColumns } from "../../core/fasta-index-creator.js";
+import { fastaFaiIndexColumns, FASTA_INDEX_HARD_LIMITS } from "../../core/fasta-index-creator.js";
 import { INDEXED_FASTA_BUNDLE_NOTE } from "../fasta-input-policy.js";
 
 export const fastaIndexCreatorMetadata = {
@@ -7,19 +7,22 @@ export const fastaIndexCreatorMetadata = {
   category: "FASTA",
   tags: ["DNA", "RNA", "protein", "FASTA", "validation", "coordinates"],
   summary: "Create a .fai index for an uncompressed FASTA file so it can be used by indexed FASTA region tools.",
-  inputType: "Uncompressed FASTA records",
+  whenToUse: "Make a byte-accurate companion index for an uncompressed FASTA file before extracting regions.",
+  inputType: "Uncompressed FASTA file or pasted FASTA text",
   outputType: "FASTA index, index table, or summary report",
   fileInput: {
     dropLabel: "Drop uncompressed FASTA records here",
-    accept: ".fa,.fasta,.fna,.ffn,.faa,.txt"
+    accept: ".fa,.fasta,.fna,.ffn,.faa,.txt",
+    directFileOption: "fastaInputFile"
   },
   workflow: {
+    requestedOutputStreamsOption: "requestedFastaIndexOutputs",
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },
-      { id: "fai", kind: "text", mediaType: "text/plain" },
-      { id: "report", kind: "text", mediaType: "text/plain" },
-      { id: "table", kind: "table", schema: "fasta-fai-index", columns: fastaFaiIndexColumns },
+      { id: "fai", outputFormat: "fai", kind: "text", mediaType: "text/plain" },
+      { id: "report", outputFormat: "report", kind: "text", mediaType: "text/plain" },
+      { id: "table", outputFormat: "table", kind: "table", schema: "fasta-fai-index", columns: fastaFaiIndexColumns },
       { id: "warnings", kind: "warnings" }
     ]
   },
@@ -38,7 +41,7 @@ export const fastaIndexCreatorMetadata = {
           defaultValue: "fai",
           choices: [
             { showcase: false, value: "fai", label: "FASTA index" },
-            { showcase: false, value: "table", label: "Index table" },
+            { showcase: false, value: "table", label: "Index table", resultView: { kind: "table", streamId: "table" } },
             { showcase: false, value: "report", label: "Summary report" }
           ]
         }
@@ -54,18 +57,24 @@ export const fastaIndexCreatorMetadata = {
         {
           id: "maxInputCharacters",
           type: "number",
-          label: "Maximum input characters",
+          label: "Maximum input bytes",
           defaultValue: 50000000,
           min: 100,
-          max: 2000000000,
-          help: "Rejects pasted or loaded FASTA text above this size."
+          max: FASTA_INDEX_HARD_LIMITS.maxInputBytes,
+          help: "Rejects a FASTA file or UTF-8 text above this byte limit."
+        },
+        {
+          type: "limit-value",
+          label: "Fixed FASTA limits",
+          value: `64 MiB and ${FASTA_INDEX_HARD_LIMITS.maxRecords.toLocaleString("en-US")} records`,
+          detail: "Always enforced, even when the input-byte check is disabled."
         }
       ]
     },
     {
       id: "indexedFastaNote",
       type: "note",
-      text: `This tool creates .fai indexes for uncompressed FASTA. ${INDEXED_FASTA_BUNDLE_NOTE}`
+      text: `Select the existing FASTA file to index its exact bytes, including line endings. For pasted text, download the matching FASTA together with the index. ${INDEXED_FASTA_BUNDLE_NOTE}`
     }
   ]
 };

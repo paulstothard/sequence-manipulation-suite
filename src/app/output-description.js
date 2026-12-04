@@ -119,6 +119,7 @@ export function buildOutputDescriptionText({
   result,
   options = {},
   formatLabel,
+  imported,
   inputChecksum = "",
   inputTextCharacters = null,
   appVersion = "",
@@ -143,8 +144,8 @@ export function buildOutputDescriptionText({
   ]);
 
   appendSection(lines, "Processing", [
-    `Records processed: ${result?.recordsProcessed ?? 0}`,
-    `${capitalize(processedUnitLabel)} processed: ${result?.basesProcessed ?? 0}`,
+    `${capitalize(pluralUnitLabel(tool?.inputRecordUnit ?? "record"))} processed: ${result?.recordsProcessed ?? 0}`,
+    ...(tool?.inputRecordUnit ? [] : [`${capitalize(processedUnitLabel)} processed: ${result?.basesProcessed ?? 0}`]),
     `Warnings: ${formatWarningSummary(result?.warnings ?? [])}`
   ]);
 
@@ -153,6 +154,8 @@ export function buildOutputDescriptionText({
 
   const hasTextCharacterCount = Number.isInteger(inputTextCharacters) && inputTextCharacters >= 0;
   const inputLines = [];
+  if (imported?.filename) inputLines.push(`Imported file: ${imported.filename}`);
+  if (imported?.worksheet) inputLines.push(`Imported worksheet: ${imported.worksheet}`);
   if (hasTextCharacterCount) {
     inputLines.push(`Text input characters: ${inputTextCharacters.toLocaleString("en-US")}`);
   }

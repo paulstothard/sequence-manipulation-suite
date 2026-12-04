@@ -506,14 +506,11 @@ function scorePair(left, right, alphabet, options) {
   return options.mismatchScore;
 }
 
-function chooseBest(candidates) {
-  let best = candidates[0];
-  for (const candidate of candidates.slice(1)) {
-    if (candidate.score > best.score) {
-      best = candidate;
-    }
-  }
-  return best;
+// Ties consistently prefer a match, then a gap in X, then a gap in Y.
+function chooseBest(match, gapX, gapY) {
+  if (match >= gapX && match >= gapY) return { score: match, state: STATE_M };
+  if (gapX >= gapY) return { score: gapX, state: STATE_X };
+  return { score: gapY, state: STATE_Y };
 }
 
 function makeCellIndex(width) {
@@ -577,27 +574,15 @@ export async function alignPairwiseAffine(sequenceA, sequenceB, rawOptions = {},
       const left = index(i, j - 1);
       const pairScore = scorePair(a[i - 1], b[j - 1], alphabet, options);
 
-      const mPrev = chooseBest([
-        { score: M[diag], state: STATE_M },
-        { score: X[diag], state: STATE_X },
-        { score: Y[diag], state: STATE_Y }
-      ]);
+      const mPrev = chooseBest(M[diag], X[diag], Y[diag]);
       M[cell] = mPrev.score + pairScore;
       ptrM[cell] = mPrev.state;
 
-      const xPrev = chooseBest([
-        { score: M[up] + options.gapOpen, state: STATE_M },
-        { score: X[up] + options.gapExtend, state: STATE_X },
-        { score: Y[up] + options.gapOpen, state: STATE_Y }
-      ]);
+      const xPrev = chooseBest(M[up] + options.gapOpen, X[up] + options.gapExtend, Y[up] + options.gapOpen);
       X[cell] = xPrev.score;
       ptrX[cell] = xPrev.state;
 
-      const yPrev = chooseBest([
-        { score: M[left] + options.gapOpen, state: STATE_M },
-        { score: X[left] + options.gapOpen, state: STATE_X },
-        { score: Y[left] + options.gapExtend, state: STATE_Y }
-      ]);
+      const yPrev = chooseBest(M[left] + options.gapOpen, X[left] + options.gapOpen, Y[left] + options.gapExtend);
       Y[cell] = yPrev.score;
       ptrY[cell] = yPrev.state;
 
@@ -614,11 +599,7 @@ export async function alignPairwiseAffine(sequenceA, sequenceB, rawOptions = {},
           Y[cell] = 0;
           ptrY[cell] = STATE_STOP;
         }
-        const localBest = chooseBest([
-          { score: M[cell], state: STATE_M },
-          { score: X[cell], state: STATE_X },
-          { score: Y[cell], state: STATE_Y }
-        ]);
+        const localBest = chooseBest(M[cell], X[cell], Y[cell]);
         if (localBest.score > bestScore) {
           bestScore = localBest.score;
           bestI = i;
@@ -632,11 +613,7 @@ export async function alignPairwiseAffine(sequenceA, sequenceB, rawOptions = {},
 
   if (options.mode === "global") {
     const finalCell = index(m, n);
-    const globalBest = chooseBest([
-      { score: M[finalCell], state: STATE_M },
-      { score: X[finalCell], state: STATE_X },
-      { score: Y[finalCell], state: STATE_Y }
-    ]);
+    const globalBest = chooseBest(M[finalCell], X[finalCell], Y[finalCell]);
     bestScore = globalBest.score;
     bestState = globalBest.state;
   }

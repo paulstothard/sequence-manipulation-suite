@@ -14,7 +14,7 @@ export const alignedSequenceViewerMetadata = {
   ] },
   showcaseOutputs: [{ id:'aligned-sequences', label:'Aligned sequence viewer', showcase:'aligned-sequence-viewer' }],
   options: [
-    { id:'alphabet',type:'select',label:'Sequence type',defaultValue:'auto',choices:[{value:'auto',label:'Auto detect'},{value:'dna',label:'DNA'},{value:'rna',label:'RNA'},{value:'protein',label:'Protein'}],help:'Auto detect treats sequences made entirely of nucleotide IUPAC symbols as DNA/RNA. Select Protein for short or ambiguous protein alignments. Gaps and letter case are preserved.' },
+    { id:'alphabet',type:'select',label:'Sequence type',defaultValue:'auto',choices:[{value:'auto',label:'Auto detect'},{value:'dna',label:'DNA'},{value:'rna',label:'RNA'},{value:'protein',label:'Protein'}],help:'Auto detect uses the GDE header type. For FASTA and CLUSTAL it treats sequences made entirely of nucleotide IUPAC symbols as DNA/RNA. Select Protein for short or ambiguous protein alignments. Gaps and letter case are preserved.' },
     { type:'group',label:'Limits',collapsible:true,collapsed:true,options:[
       {type:'limit-value',label:'Input',value:'2,000,000 characters; 1,000 sequences; 250,000 alignment cells'},
       {type:'limit-value',label:'Displayed figure',value:'20,000 cells',detail:'The complete figure is limited to 20,000 cells (sequences × aligned length). Larger figures require a smaller input alignment.'}

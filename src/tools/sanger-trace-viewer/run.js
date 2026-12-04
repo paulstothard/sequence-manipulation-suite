@@ -1,3 +1,4 @@
+import { sangerTraceAssemblyMetadata, sangerTraceReviewEditorMetadata } from "./metadata.js";
 import { makeSangerPlotModel, renderSangerPlot } from '../../core/sanger-plot.js';
 import { SANGER_ALLELE_OUTPUTS, runSangerAlleleOutput } from '../sanger-genotyper/integrate.js';
 import { runResolvedSangerSession } from './resolved-run.js';
@@ -45,7 +46,7 @@ function normalizeOutputFormat(value) {
   return OUTPUT_FORMATS.has(value) ? value : "interactive-trace";
 }
 
-export async function runSangerTraceViewer(input, options = {}, context = {}) {
+export async function runSangerTraceViewer(input, options = {}, context = {}, workflowOutputs = []) {
   if ((options.resolveSequences === true || ['resolution-tsv', 'assembly-input-fasta'].includes(options.outputFormat) ||
     (options.task === 'assemble' && SANGER_ALLELE_OUTPUTS.includes(options.outputFormat))) && ['assemble', 'compare'].includes(options.task))
     return runResolvedSangerSession(input, options, context);
@@ -64,9 +65,38 @@ export async function runSangerTraceViewer(input, options = {}, context = {}) {
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const needsSession = ["analysis-json", "session-report", "consensus-fasta", "assembly-text-map", "assembly-trace-map-svg", "reference-trace-map-svg", "reference-differences-tsv", "reference-alignment-svg", "difference-review-svg"].includes(outputFormat) ||
+  const requested = new Set(Array.isArray(options.requestedOutputStreams) ? options.requestedOutputStreams : []);
+  const branches = workflowOutputs.filter(stream => requested.has(stream.id) && stream.outputFormat && stream.outputFormat !== outputFormat);
+  const formats = [outputFormat, ...branches.map(stream => stream.outputFormat)];
+  const session = formats.some(format => requiresTraceSession(format, collection))
+    ? await prepareSangerTraceSession(input, options, context, collection) : null;
+  context.reportProgress?.({ phase: "building-output", progress: 0.82 });
+  context.throwIfCancelled?.();
+  await context.yieldIfNeeded?.();
+  const primary = formatTraceOutput(outputFormat, collection, session, options.task);
+  for (const stream of branches) {
+    context.throwIfCancelled?.();
+    if (primary.streams[stream.id]) continue;
+    const branch = formatTraceOutput(stream.outputFormat, collection, session, options.task);
+    Object.assign(primary.streams, branch.streams);
+  }
+  context.reportProgress?.({ phase: "finished", progress: 1 });
+  return makeToolResult({
+    ...primary,
+    warnings: session?.warnings ?? collection.warnings,
+    recordsProcessed: collection.traces.length,
+    basesProcessed: collection.traces.reduce((sum, trace) => sum + trace.trace.baseCalls.length, 0),
+    processedUnitLabel: "base call"
+  });
+}
+
+function requiresTraceSession(outputFormat, collection) {
+  return ["analysis-json", "session-report", "consensus-fasta", "assembly-text-map", "assembly-trace-map-svg", "reference-trace-map-svg", "reference-differences-tsv", "reference-alignment-svg", "difference-review-svg"].includes(outputFormat) ||
     (collection.traces.length > 1 && outputFormat === "report");
-  const session = needsSession ? await prepareSangerTraceSession(input, options, context) : null;
+}
+
+function formatTraceOutput(outputFormat, collection, session, task) {
+  const result = collection.traces[0];
   const report = !["interactive-trace", "report", "session-report"].includes(outputFormat) ? "" : session && (outputFormat === "report" || outputFormat === "session-report")
     ? makeSangerTraceSessionReport(session)
     : makeSangerTraceCollectionReport(collection);
@@ -95,9 +125,6 @@ export async function runSangerTraceViewer(input, options = {}, context = {}) {
   const referenceAlignmentSvg = outputFormat === "reference-alignment-svg" && session ? makeSangerReferenceAlignmentSvg(session, { lineWidth: result.options.lineWidth }) : "";
   const differenceReviewSvg = outputFormat === "difference-review-svg" && session ? makeSangerDifferenceReviewSvg(session) : "";
 
-  context.reportProgress?.({ phase: "building-output", progress: 0.82 });
-  context.throwIfCancelled?.();
-  await context.yieldIfNeeded?.();
 
   let output = report;
   let download = {
@@ -145,7 +172,7 @@ export async function runSangerTraceViewer(input, options = {}, context = {}) {
       mimeType: "application/json;charset=utf-8"
     };
   } else if (outputFormat === "analysis-json") {
-    output = JSON.stringify({format:"sms3-sanger-session-analysis-v1", task:options.task, resolveSequences:false,
+    output = JSON.stringify({format:"sms3-sanger-session-analysis-v1", task, resolveSequences:false,
       reference:session.reference, sourceTraces:collection.traces.map((r,i)=>({sourceTrace:`Trace ${i+1}`,sourceName:r.view.record,
         clipStart:r.view.clipStart,clipEnd:r.view.clipEnd,orientation:r.view.orientation,sequence:r.sequence})),
       assembly:session.assembly,referenceAlignments:session.referenceAlignments,referenceDifferences:session.referenceDifferences,
@@ -225,7 +252,7 @@ export async function runSangerTraceViewer(input, options = {}, context = {}) {
     if (outputFormat === "session-report" || (outputFormat === "report" && collection.traces.length > 1)) {
       streams.sessionReport = makeTextStream(report, "text/plain");
     }
-    if (consensusFasta) {
+    if (outputFormat === "consensus-fasta") {
       streams.consensusFasta = makeTextStream(consensusFasta, "text/x-fasta");
     }
     if (assemblyTextMap) {
@@ -255,33 +282,25 @@ export async function runSangerTraceViewer(input, options = {}, context = {}) {
     }
   }
 
-  context.reportProgress?.({ phase: "finished", progress: 1 });
-  return makeToolResult({
-    output,
+  return {
+    output, download, streams, visual,
     sequenceSearch: outputFormat === "assembly-text-map"
       ? { format: "assembly", alphabet: "dna-rna" }
       : ["fasta", "consensus-fasta"].includes(outputFormat)
         ? { format: "fasta", alphabet: "dna-rna" }
-        : undefined,
-    download,
-    warnings: session?.warnings ?? collection.warnings,
-    recordsProcessed: collection.traces.length,
-    basesProcessed: collection.traces.reduce((sum, traceResult) => sum + traceResult.trace.baseCalls.length, 0),
-    processedUnitLabel: "base call",
-    streams,
-    visual
-  });
+        : undefined
+  };
 }
 
 export function runSangerTraceReviewEditor(input, options = {}, context = {}) {
-  return runSangerTraceViewer(input, { ...options, task: "edit" }, context);
+  return runSangerTraceViewer(input, { ...options, task: "edit" }, context, sangerTraceReviewEditorMetadata.workflow.outputs);
 }
 
 export async function runSangerTraceAssembly(input, options = {}, context = {}) {
   if (['resolution-tsv', 'assembly-input-fasta', ...SANGER_ALLELE_OUTPUTS].includes(options.outputFormat)) {
     throw new Error('Use Sanger Genotyper or Resolve Mixed Sanger Trace for haplotype outputs.');
   }
-  const result = await runSangerTraceViewer(input, { ...options, resolveSequences: false, task: "assemble" }, context);
+  const result = await runSangerTraceViewer(input, { ...options, resolveSequences: false, task: "assemble" }, context, sangerTraceAssemblyMetadata.workflow.outputs);
   if (options.resolveSequences) result.warnings.push('Assembly now uses trimmed trace base calls. Use Sanger Genotyper or Resolve Mixed Sanger Trace for haplotype reconstruction.');
   return result;
 }

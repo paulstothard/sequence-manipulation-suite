@@ -82,6 +82,7 @@ export function parseIndexedFastaRegions(text) {
       return {
         index: index + 1,
         seqid,
+        sourceLine: line,
         start: parseUnsignedIntegerToken(rawStart),
         end: parseUnsignedIntegerToken(rawEnd),
         label: tabFields.length >= 3 ? tabFields.slice(3).filter(Boolean).join(" ") : [label, ...fields.slice(4)].filter(Boolean).join(" ")
@@ -143,6 +144,9 @@ export async function resolveIndexedFastaRegionInput(input, options = {}) {
 }
 
 function validateRegion(region, faiRecord, sourceDescription = "the FAI index") {
+  if (!region.seqid || !Number.isSafeInteger(region.start) || !Number.isSafeInteger(region.end) || region.start < 1 || region.end < 1) {
+    return `${region.sourceLine || region.seqid || `Region request ${region.index}`}: coordinates must be positive 1-based integers.`;
+  }
   if (!faiRecord) {
     return `${region.seqid}: sequence is not present in ${sourceDescription}.`;
   }
@@ -199,7 +203,7 @@ function findLoadedFastaRecord(region, index) {
 
 export async function readLoadedFastaRegions(input, rangesText, context = {}) {
   const warnings = [];
-  const records = parseSequenceInput(input, "sequence");
+  const records = parseSequenceInput(input, "sequence", { strictHeaders: true });
   const requestedRegions = parseIndexedFastaRegions(rangesText);
   const rows = [];
   const fastaRecords = [];

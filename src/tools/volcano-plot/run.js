@@ -1,8 +1,8 @@
 import {
   makeVolcanoPlot,
-  plotRowsToTsv,
   volcanoPlotColumns
 } from "../../core/plot-tools.js";
+import { exportDelimitedTable } from "../../core/table.js";
 import { makeTableStream, makeToolResult } from "../../core/workflow.js";
 
 export async function runVolcanoPlot(input, options = {}, context = {}) {
@@ -12,8 +12,9 @@ export async function runVolcanoPlot(input, options = {}, context = {}) {
 
   const result = makeVolcanoPlot(input, options);
   const outputFormat = options.outputFormat === "point-tsv" ? "point-tsv" : "svg";
-  const tsv = plotRowsToTsv(volcanoPlotColumns, result.rows);
-  const output = outputFormat === "point-tsv" ? tsv : result.svg;
+  const output = outputFormat === "point-tsv"
+    ? exportDelimitedTable(volcanoPlotColumns.map(column => ({ id: column.id, label: column.id })), result.rows, "\t")
+    : result.svg;
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({
@@ -23,6 +24,7 @@ export async function runVolcanoPlot(input, options = {}, context = {}) {
       mimeType: outputFormat === "point-tsv" ? "text/tab-separated-values;charset=utf-8" : "image/svg+xml;charset=utf-8"
     },
     warnings: result.warnings,
+    optionsUsed: { ...options, ...result.roles, outputFormat },
     recordsProcessed: result.table.rows.length,
     streams: {
       pointTable: makeTableStream(volcanoPlotColumns, result.rows, "volcano-points")

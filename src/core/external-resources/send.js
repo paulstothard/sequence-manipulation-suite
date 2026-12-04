@@ -1,3 +1,4 @@
+import { hasStructureCoordinates } from './record-validation.js';
 import { identifier, parseRegion, required, sources, url, validateSelection } from './catalog.js';
 import { pdbId, uniprotId } from './get.js';
 import { formatFastaRecord, parseSequenceInput } from '../fasta.js';
@@ -109,14 +110,15 @@ export function buildHandoff(options = {}) {
     if (prefilled.length > MAX_CLUSTALO_URL_CHARS) {
       return { ...manual(service, url(target, { stype }), data, 'sequences.fasta', 'This FASTA input is too long to prefill using a link. Copy or download the prepared FASTA, open Clustal Omega, and paste or upload it. Review the sequence type and submit the alignment there.'), actionLabel: 'Open Clustal Omega to paste' };
     }
-    plan = { url: prefilled, input: data, filename: 'sequences.fasta', instructions: 'Opens Clustal Omega with your sequences and sequence type filled in. If the sequence box is blank, reload the page or use Copy data and paste it there. Review the options and submit the alignment there.' };
+    plan = { url: prefilled, input: data, filename: 'sequences.fasta', instructions: 'Open Clustal Omega and check the sequence box. If it is empty, use Copy data in SMS3 and paste the FASTA into Clustal Omega. Review the sequence type and options before submitting the alignment.' };
   } else if (task === 'structure') {
     if (service === 'rcsb') plan = { url: `https://www.rcsb.org/structure/${pdbId(input)}` };
     if (service === 'alphafold') plan = { url: `https://alphafold.ebi.ac.uk/entry/${uniprotId(input)}` };
     if (service === 'foldseek') {
       required(input, 'a structure record', MAX_HANDOFF_CHARS);
-      if (!/^(?:data_|HEADER|ATOM  |HETATM)/m.test(input)) throw new Error('Paste a PDB or mmCIF structure record.');
-      return manual(service, 'https://search.foldseek.com/search', input, /^data_/m.test(input) ? 'structure.cif' : 'structure.pdb', 'Download the prepared structure, open Foldseek, and upload it to start a structure search.');
+      const format = /^data_\S+/im.test(input) ? 'cif' : 'pdb';
+      if (!hasStructureCoordinates(input, format)) throw new Error('Supply a PDB or mmCIF structure containing atom coordinates.');
+      return manual(service, 'https://search.foldseek.com/search', input, `structure.${format}`, 'Download the prepared structure, open Foldseek, and upload it to start a structure search.');
     }
   } else if (task === 'variant') {
     const query = required(input, 'a variant identifier or query', 500);

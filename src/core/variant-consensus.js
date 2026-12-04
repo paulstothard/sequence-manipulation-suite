@@ -1,48 +1,19 @@
-import { effectiveToolLimit } from './tool-limit-policy.js';
+import {CONSENSUS_LIMITS} from './variant-consensus-options.js';
+export {CONSENSUS_LIMITS,consensusSettings} from './variant-consensus-options.js';
 
 // VCF GT/PS: https://samtools.github.io/hts-specs/VCFv4.5.pdf
 // Independent reference: https://samtools.github.io/bcftools/bcftools.html#consensus
 // SMS3 deliberately validates phase blocks, missing calls and conflicts before edits.
-export const CONSENSUS_LIMITS = { characters: 20_000_000, variants: 50000, bases: 5_000_000, outputBases: 10_000_000, samples: 2000, contigs: 2000, idLength: 200, phaseBlocks: 200, outputRecords: 4000 };
+
 const DNA = /^[ACGTRYSWKMBDHVN]+$/i;
 const IUPAC = { AG:'R', CT:'Y', CG:'S', AT:'W', GT:'K', AC:'M' };
-export async function checkpoint(context, phase, progress) {
-  context.throwIfCancelled?.(); context.reportProgress?.({ phase, progress });
-  await context.yieldIfNeeded?.(); context.throwIfCancelled?.();
+export function checkConsensusCancelled(context = {}) {
+  context.throwIfCancelled?.();
+  if(context.signal?.aborted) throw new DOMException('Variant consensus run cancelled.', 'AbortError');
 }
-export function consensusSettings(options = {}) {
-  const choice = (key, allowed, fallback) => {
-    const value = options[key] ?? fallback;
-    if (!allowed.includes(value)) throw new Error(`Invalid ${key}: ${value}`);
-    return value;
-  };
-  const integer = (key, fallback, max) => {
-    const value = options[key] === '' || options[key] == null ? fallback : Number(options[key]);
-    if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new Error(`${key} must be an integer from 1 to ${max}.`);
-    return value;
-  };
-  const chromosome = String(options.chromosome ?? '').trim();
-  const start = integer('regionStart', 1, Number.MAX_SAFE_INTEGER);
-  const end = options.regionEnd === '' || options.regionEnd == null ? null : integer('regionEnd', 1, Number.MAX_SAFE_INTEGER);
-  if (end !== null && end < start) throw new Error('Region end must be at or after region start.');
-  if (!chromosome && (start !== 1 || end !== null)) throw new Error('Choose a reference / chromosome when specifying a region.');
-  return { sample: String(options.sample ?? '').trim(), chromosome, start, end,
-    mode: choice('sequenceMode', ['consensus','haplotype1','haplotype2','both'], 'consensus'),
-    phasePolicy: choice('phasePolicy', ['continuous','blocks'], 'continuous'),
-    missing: choice('missingPolicy', ['error','mask','reference'], 'error'),
-    filter: choice('filterPolicy', ['pass','pass-or-unfiltered','all'], 'pass-or-unfiltered'),
-    unsupported: choice('unsupportedPolicy', ['error','skip'], 'error'),
-    outputFormat: choice('outputFormat', ['fasta','viewer','audit','coordinates','map','report'], 'fasta'),
-    maxVariants: effectiveToolLimit(options, 'maxVariants', integer('maxVariants', CONSENSUS_LIMITS.variants, CONSENSUS_LIMITS.variants)),
-    maxInputCharacters: effectiveToolLimit(options, 'maxInputCharacters', CONSENSUS_LIMITS.characters),
-    maxReferenceBases: effectiveToolLimit(options, 'maxReferenceBases', CONSENSUS_LIMITS.bases),
-    maxOutputBases: effectiveToolLimit(options, 'maxOutputBases', CONSENSUS_LIMITS.outputBases),
-    maxSamples: effectiveToolLimit(options, 'maxSamplesAndContigs', CONSENSUS_LIMITS.samples),
-    maxContigs: effectiveToolLimit(options, 'maxSamplesAndContigs', CONSENSUS_LIMITS.contigs),
-    maxIdentifierLength: effectiveToolLimit(options, 'maxIdentifierLength', CONSENSUS_LIMITS.idLength),
-    maxPhaseBlocks: effectiveToolLimit(options, 'maxPhaseBlocks', CONSENSUS_LIMITS.phaseBlocks),
-    maxOutputRecords: effectiveToolLimit(options, 'maxOutputRecords', CONSENSUS_LIMITS.outputRecords),
-    maxTableCharacters: effectiveToolLimit(options, 'maxTableCharacters', 20_000_000) };
+export async function checkpoint(context, phase, progress) {
+  checkConsensusCancelled(context); context.reportProgress?.({ phase, progress });
+  await context.yieldIfNeeded?.(); checkConsensusCancelled(context);
 }
 export async function parseConsensusFasta(text, context = {}, settings = {}) {
   const maxInputCharacters = settings.maxInputCharacters ?? CONSENSUS_LIMITS.characters;
@@ -146,8 +117,8 @@ export async function buildConsensus(references, parsed, s, context = {}) {
   const grouped=new Map(); for(const r of parsed.records) { if(!references.has(r.chrom)) throw new Error(`VCF contig "${r.chrom}" is absent from the reference FASTA.`); if(!grouped.has(r.chrom)) grouped.set(r.chrom,[]); grouped.get(r.chrom).push(r); }
   if(s.chromosome&&!references.has(s.chromosome)) throw new Error(`Reference "${s.chromosome}" was not found.`);
   const outputs=[],audit=[],coordinates=[],viewerSites=[]; let totalBases=0, totalEdits=0, skipped=0;
-  const needViewer=s.outputFormat==='viewer';
-  const needSequence=s.outputFormat==='fasta'||needViewer, needAudit=s.outputFormat==='audit'||s.outputFormat==='map', needCoordinates=s.outputFormat==='coordinates'||needViewer;
+  const needViewer=s.outputFormats.includes('viewer');
+  const needSequence=s.outputFormats.includes('fasta')||needViewer, needAudit=s.outputFormats.includes('audit')||s.outputFormats.includes('map'), needCoordinates=s.outputFormats.includes('coordinates')||needViewer;
   for(const reference of references.values()) {
     if(s.chromosome&&reference.id!==s.chromosome) continue;
     const first=reference.start??1, last=first+reference.sequence.length-1;
@@ -163,7 +134,9 @@ export async function buildConsensus(references, parsed, s, context = {}) {
       let reason='';
       if(s.filter!=='all'&&r.filter!=='PASS'&&!(s.filter==='pass-or-unfiltered'&&r.filter==='.')) reason=`FILTER=${r.filter}`;
       const selected=r.alleles.filter(n=>n!==null&&n>0).map(n=>r.alts[n-1]);
-      if(!reason&&selected.some(a=>!/^[ACGTN]+$/.test(a))) {
+      // A partial no-call is handled as one unknown genotype. Its explicit
+      // missing policy never applies the known (possibly symbolic) ALT.
+      if(!reason&&!r.missing&&selected.some(a=>!/^[ACGTN]+$/.test(a))) {
         if(s.unsupported==='error') throw new Error(`${r.chrom}:${r.pos}: selected symbolic, spanning-deletion (*) or breakend allele is unsupported. Use explicit sequence alleles or choose Skip unsupported calls.`);
         reason='unsupported selected allele';
       }

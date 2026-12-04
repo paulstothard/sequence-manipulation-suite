@@ -115,7 +115,7 @@ export async function runPseudomoleculeBuilder(input, options = {}, context = {}
 
   context.reportProgress?.({ phase: "building-output", progress: 0.78 });
   await context.yieldIfNeeded?.();
-  const report = makePseudomoleculeReport(result, options);
+  const report = makePseudomoleculeReport(result);
   const selected = {
     fasta: () => makePseudomoleculeFasta(result),
     genbank: () => makePseudomoleculeFlatfile(result, "genbank"),
@@ -156,6 +156,12 @@ export async function runPseudomoleculeBuilder(input, options = {}, context = {}
     download: { filename, mimeType },
     warnings: [...parsed.warnings, ...result.warnings, ...warningsForOutputFormat(outputFormat)],
     notes: result.notes,
+    optionsUsed: {
+      outputFormat,
+      pseudomoleculeName: result.id,
+      gapLength: result.gapLength,
+      recordOrder: result.recordOrder
+    },
     recordsProcessed: result.mappingRows.length,
     basesProcessed: result.mappingRows.reduce((sum, row) => sum + row.source_length, 0),
     streams

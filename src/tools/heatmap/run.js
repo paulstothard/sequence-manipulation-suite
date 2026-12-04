@@ -1,18 +1,27 @@
+import { exportDelimitedTable, findColumnByLabel } from "../../core/table.js";
+import { normalizeHeatmapOptions } from "./options.js";
 import {
   makeHeatmapPlot,
-  heatmapColumns,
-  plotRowsToTsv
+  heatmapColumns
 } from "../../core/plot-tools.js";
 import { makeTableStream, makeToolResult } from "../../core/workflow.js";
 
 export async function runHeatmap(input, options = {}, context = {}) {
+  const requestedOptions = options ?? {};
+  options = normalizeHeatmapOptions(options);
   context.reportProgress?.({ phase: "plotting-table", progress: 0.1 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
   const result = makeHeatmapPlot(input, options);
+  for (const [id, label] of [["xColumn", "X"], ["yColumn", "Y"], ["valueColumn", "Value"]]) {
+    const requested = String(requestedOptions[id] ?? "").trim();
+    if (requested && !findColumnByLabel(result.table.columns, requested)) {
+      throw new Error(`${label} column "${requested}" was not found. Choose an available column or leave the field blank for automatic selection.`);
+    }
+  }
   const outputFormat = options.outputFormat === "cell-tsv" ? "cell-tsv" : "svg";
-  const tsv = plotRowsToTsv(heatmapColumns, result.rows);
+  const tsv = exportDelimitedTable(heatmapColumns.map((column) => ({ id: column.id, label: column.id })), result.rows, "\t");
   const output = outputFormat === "cell-tsv" ? tsv : result.svg;
 
   context.reportProgress?.({ phase: "finished", progress: 1 });

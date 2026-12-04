@@ -96,6 +96,7 @@ import {
 } from "./portable-viewer-export.js";
 
 import { XLSX_EXPORT_CELL_LIMIT, XLSX_EXPORT_ROW_LIMIT } from "../core/tool-limit-options.js";
+import { writeXlsxPreservingText } from "../core/xlsx-text-export.js";
 export function createOutputShellController({
   elements,
   state,
@@ -111,6 +112,12 @@ export function createOutputShellController({
 }) {
   const alignmentViewerRegionHistory = createAlignmentViewerRegionHistory();
 
+function processedCounts(result) {
+  const recordUnit = state.selectedTool?.metadata?.inputRecordUnit;
+  if (recordUnit) return pluralize(result.recordsProcessed, recordUnit);
+  return `${pluralize(result.recordsProcessed, "record")}, ${pluralize(result.basesProcessed, result.processedUnitLabel ?? "base")}`;
+}
+
 function renderMessages(result) {
   elements.messages.textContent = "";
 
@@ -122,10 +129,11 @@ function renderMessages(result) {
     appendWarningSummary(elements.messages,result.warnings);
     return;
   }
-  const processedUnitLabel = result.processedUnitLabel ?? "base";
   const summary = document.createElement("div");
   summary.className = "message info";
-  summary.textContent = `${pluralize(result.recordsProcessed, "record")}, ${pluralize(result.basesProcessed, processedUnitLabel)}, ${pluralize(result.charactersRemoved, "character")} removed.`;
+  summary.textContent = state.selectedTool?.metadata?.inputRecordUnit
+    ? `${processedCounts(result)} processed.`
+    : `${processedCounts(result)}, ${pluralize(result.charactersRemoved, "character")} removed.`;
   if (state.selectedTool?.metadata?.id === "tree-viewer" && result.visual?.treeViewer?.document) {
     const trees = result.visual.treeViewer.document.trees;
     let tips = 0, nodes = 0;
@@ -326,7 +334,7 @@ function appendWorkspaceFeatureLayerPromotionActions(parent, result) {
   parent.append(wrapper);
 }
 
-function appendWorkflowWorkspacePromotionActions(parent, result, workflowDefinition = getActiveWorkflowDefinition()) {
+function appendWorkflowWorkspacePromotionActions(parent, result, workflowDefinition = getActiveWorkflowDefinition(), sourceRecord) {
   if (appendRetrievedWorkspacePromotionActions(parent, result?.value)) return;
   const drafts = getWorkflowWorkspaceSequenceDrafts(result?.value, {
     sourceToolId: "workflow-builder",
@@ -334,7 +342,7 @@ function appendWorkflowWorkspacePromotionActions(parent, result, workflowDefinit
     sourceStreamId: "workflow-output"
   });
   if (drafts.length === 0) {
-    appendWorkflowFeatureLayerPromotionActions(parent, result, workflowDefinition);
+    appendWorkflowFeatureLayerPromotionActions(parent, result, workflowDefinition, sourceRecord);
     return;
   }
 
@@ -361,38 +369,25 @@ function appendWorkflowWorkspacePromotionActions(parent, result, workflowDefinit
   wrapper.append(text, button, status);
   parent.append(wrapper);
 
-  appendWorkflowFeatureLayerPromotionActions(parent, result, workflowDefinition);
+  appendWorkflowFeatureLayerPromotionActions(parent, result, workflowDefinition, sourceRecord);
 }
 
-function getWorkflowFeatureLayerDraftsFromResult(result, workflowDefinition = getActiveWorkflowDefinition()) {
-  const selected = workspaceInputSources.getWorkflowSourceSequence(workflowDefinition);
-  return getWorkflowWorkspaceFeatureLayerDrafts(result?.value, {
-    sequenceId: selected?.id ?? "",
-    sequenceHash: selected?.sequenceHash ?? "",
+function appendWorkflowFeatureLayerPromotionActions(parent, result, workflowDefinition, sourceRecord) {
+  const records = result?.value?.viewer?.records;
+  const reuseSource = sourceRecord && records?.length === 1 &&
+    records[0].sequence?.toUpperCase() === sourceRecord.sequence.toUpperCase();
+  const context = {
     sourceToolId: "workflow-builder",
     sourceToolName: workflowDefinition?.name ?? getSelectedWorkflowPreset().name ?? "Workflow",
     sourceStreamId: "workflow-output"
+  };
+  const drafts = getWorkflowWorkspaceFeatureLayerDrafts(result?.value, {
+    ...context,
+    sequenceId: reuseSource ? sourceRecord.id : "",
+    sequenceHash: reuseSource ? sourceRecord.sequenceHash ?? "" : ""
   });
-}
-
-function getWorkflowSequenceLayerGroupsFromResult(result, workflowDefinition = getActiveWorkflowDefinition()) {
-  const selected = workspaceInputSources.getWorkflowSourceSequence(workflowDefinition);
-  if (selected?.id) {
-    return [];
-  }
-  return getWorkflowWorkspaceSequenceLayerGroups(result?.value, {
-    sourceToolId: "workflow-builder",
-    sourceToolName: workflowDefinition?.name ?? getSelectedWorkflowPreset().name ?? "Workflow",
-    sourceStreamId: "workflow-output"
-  });
-}
-
-function appendWorkflowFeatureLayerPromotionActions(parent, result, workflowDefinition = getActiveWorkflowDefinition()) {
-  const drafts = getWorkflowFeatureLayerDraftsFromResult(result, workflowDefinition);
-  if (drafts.length === 0) {
-    return;
-  }
-  const sequenceLayerGroups = getWorkflowSequenceLayerGroupsFromResult(result, workflowDefinition);
+  if (drafts.length === 0) return;
+  const sequenceLayerGroups = reuseSource ? [] : getWorkflowWorkspaceSequenceLayerGroups(result?.value, context);
   const shouldCreateSequences = sequenceLayerGroups.length > 0;
   const layerCount = shouldCreateSequences
     ? sequenceLayerGroups.reduce((count, group) => count + group.layerDrafts.length, 0)
@@ -548,14 +543,16 @@ function appendAdditionalDownloadActions(parent, result) {
     button.type = "button";
     button.textContent = item.label || `Download ${item.filename}`;
     button.addEventListener("click", () => {
+      const options = { exactFilename: item.exactFilename === true };
       if (Array.isArray(item.bytes)) {
-        downloadBlob(new Blob([Uint8Array.from(item.bytes)], { type: item.mimeType || 'application/octet-stream' }), item.filename);
+        downloadBlob(new Blob([Uint8Array.from(item.bytes)], { type: item.mimeType || 'application/octet-stream' }), item.filename, options);
         return;
       }
       downloadText(
         item.text,
         item.filename,
-        item.mimeType || "text/plain;charset=utf-8"
+        item.mimeType || "text/plain;charset=utf-8",
+        options
       );
     });
     row.append(button);
@@ -563,22 +560,28 @@ function appendAdditionalDownloadActions(parent, result) {
   parent.append(row);
 }
 
-async function buildToolOutputDescription(result, inputText, options) {
+async function buildToolOutputDescription(result, inputText, options, imported) {
   const tool = state.selectedTool.metadata;
-  const checksum = await sha256Hex(inputText, { crypto: window.crypto });
+  const lookupTextCharacters = tool.id === "fasta-extract-by-id"
+    ? result.optionsUsed?.fastaTextCharacters + result.optionsUsed?.idListCharacters : NaN;
+  // File-backed tools can explicitly indicate that visible draft text did not
+  // contribute to the completed run. Do not fingerprint that inactive text.
+  const inputTextCharacters = result.optionsUsed?.activeTextInputCharacters === 0 ? 0
+    : Number.isSafeInteger(lookupTextCharacters) ? lookupTextCharacters : String(inputText ?? "").length;
+  const checksum = inputTextCharacters ? await sha256Hex(inputText, { crypto: window.crypto }) : "";
   return buildOutputDescriptionText({
     tool,
     result,
-    options: result.optionsUsed ? { ...options, ...result.optionsUsed } : options,
+    options: result.optionsUsedIsComplete ? result.optionsUsed : result.optionsUsed ? { ...options, ...result.optionsUsed } : options,
     formatLabel: getCurrentToolOutputFormatLabel(result),
+    imported: inputTextCharacters ? imported : null,
     inputChecksum: checksum,
-    inputTextCharacters: String(inputText ?? "").length,
+    inputTextCharacters,
     appVersion: elements.appVersion?.textContent || ""
   });
 }
 
 function getToolOutputDetails(result) {
-  const processedUnitLabel = result.processedUnitLabel ?? "base";
   const additionalDownloads = getAdditionalDownloads(result);
   const structuredOutputs = Object.entries(result.streams ?? {})
     .filter(([id]) => id !== "primary")
@@ -586,7 +589,7 @@ function getToolOutputDetails(result) {
     .join("; ");
 
   return [
-    ["Processed", `${pluralize(result.recordsProcessed, "record")}, ${pluralize(result.basesProcessed, processedUnitLabel)}`],
+    ["Processed", processedCounts(result)],
     ...(result.notes ?? []).map(note => ["Run note", note]),
     result.charactersRemoved > 0
       ? ["Cleaned", `${pluralize(result.charactersRemoved, "character")} removed`]
@@ -670,6 +673,9 @@ function getOutputViewParts(scope) {
 
 function getOutputActionKind(mimeType = "", label = "") {
   const normalized = `${mimeType} ${label}`.toLowerCase();
+  if (String(label).toLowerCase() === "fasta index") {
+    return ".fai";
+  }
   if (normalized.includes("svg")) {
     return "SVG";
   }
@@ -848,6 +854,7 @@ function resetToolOutputViewer(message = "Run this tool to generate the selected
   clearTextRegions("tool");
   elements.toolOutput.value = "";
   elements.toolOutput.dataset.rawOutput = "";
+  delete elements.toolOutput.dataset.exactFilename;
   elements.toolOutput.dataset.tableTsv = "";
   elements.toolOutput.dataset.visualOutput = "false";
   elements.toolOutput.dataset.pngOutput = "";
@@ -1078,14 +1085,14 @@ function applyTableColumnPreset(scope, columns, preset) {
 
 function getVisibleTableText(scope, stream) {
   const { visibleColumns, displayedRows } = getTableViewData(scope, stream);
-  return getOutputViewParts(scope).textarea.dataset.mimeType === "text/csv"
+  return getBaseMimeType(getOutputViewParts(scope).textarea.dataset.mimeType) === "text/csv"
     ? tableRowsToCsv(visibleColumns, displayedRows)
     : tableRowsToTsv(visibleColumns, displayedRows);
 }
 
 function getFullTableText(scope, stream) {
   const { visibleColumns, sortedRows } = getTableViewData(scope, stream);
-  return getOutputViewParts(scope).textarea.dataset.mimeType === "text/csv"
+  return getBaseMimeType(getOutputViewParts(scope).textarea.dataset.mimeType) === "text/csv"
     ? tableRowsToCsv(visibleColumns, sortedRows)
     : tableRowsToTsv(visibleColumns, sortedRows);
 }
@@ -1132,7 +1139,7 @@ async function downloadTableAsXlsx(columns, rows, filename) {
   const header = worksheet.getRow(1);
   header.font = { bold: true };
   header.alignment = { vertical: "middle" };
-  const buffer = await workbook.xlsx.writeBuffer();
+  const buffer = await writeXlsxPreservingText(workbook);
   downloadBlob(
     new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }),
     filename
@@ -1176,7 +1183,7 @@ function renderTableControls(scope, stream, columns, sortedRows, displayedRows, 
     button.type = "button";
     button.textContent = label;
     button.title = title;
-    button.disabled = rows.length === 0;
+    button.disabled = visibleColumns.length === 0;
     button.addEventListener("click", async () => {
       try {
         await downloadTableAsXlsx(visibleColumns, rows, getTableXlsxFilename(scope, suffix));
@@ -1191,7 +1198,7 @@ function renderTableControls(scope, stream, columns, sortedRows, displayedRows, 
   copyVisible.type = "button";
   copyVisible.textContent = isPreview ? "Copy preview" : "Copy table";
   copyVisible.title = `Copy ${visibleScopeText} as ${delimitedFormat}`;
-  copyVisible.disabled = displayedRows.length === 0;
+  copyVisible.disabled = visibleColumns.length === 0;
   copyVisible.addEventListener("click", async () => {
     await copyTextWithFeedback(copyVisible, getVisibleTableText(scope, stream));
   });
@@ -1203,7 +1210,7 @@ function renderTableControls(scope, stream, columns, sortedRows, displayedRows, 
   downloadVisible.title = isXlsxOutput
     ? `Download ${visibleScopeText} as an Excel workbook`
     : `Download ${visibleScopeText} as ${delimitedFormat}`;
-  downloadVisible.disabled = displayedRows.length === 0;
+  downloadVisible.disabled = visibleColumns.length === 0;
   downloadVisible.addEventListener("click", async () => {
     try {
       if (isXlsxOutput) {
@@ -1239,7 +1246,7 @@ function renderTableControls(scope, stream, columns, sortedRows, displayedRows, 
     copyAll.type = "button";
     copyAll.textContent = "Copy all rows";
     copyAll.title = `Copy ${fullRowsScopeText} as ${delimitedFormat}`;
-    copyAll.disabled = sortedRows.length === 0;
+    copyAll.disabled = visibleColumns.length === 0;
     copyAll.addEventListener("click", async () => {
       await copyTextWithFeedback(copyAll, getFullTableText(scope, stream));
     });
@@ -1251,7 +1258,7 @@ function renderTableControls(scope, stream, columns, sortedRows, displayedRows, 
     downloadAll.title = isXlsxOutput
       ? `Download ${fullRowsScopeText} as an Excel workbook`
       : `Download ${fullRowsScopeText} as ${delimitedFormat}`;
-    downloadAll.disabled = sortedRows.length === 0;
+    downloadAll.disabled = visibleColumns.length === 0;
     downloadAll.addEventListener("click", async () => {
       try {
         if (isXlsxOutput) {
@@ -1938,6 +1945,7 @@ async function applyToolOutputChoice(choice, options = {}) {
       ? alignTsv(choice.text)
       : choice.text;
   elements.toolOutput.dataset.filename = choice.download.filename ?? "sms3-output.txt";
+  elements.toolOutput.dataset.exactFilename = String(choice.download.exactFilename === true);
   elements.toolOutput.dataset.mimeType = choice.download.mimeType ?? "text/plain";
   setOutputFormatLabel("tool", choice.label);
   renderTableOutputForScope("tool", choice.tableStream, Boolean(choice.tableStream));

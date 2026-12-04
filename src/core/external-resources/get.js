@@ -353,7 +353,8 @@ async function retrieveDataResponse(plan, client, signal, onProgress) {
 }
 export async function validateRecord(text, plan, signal) {
   if (plan.type === 'structure') {
-    if (plan.format === 'cif' ? !/^data_/m.test(text) : !/^(?:HEADER|ATOM  |HETATM)/m.test(text)) throw new Error('The service did not return a valid structure record in the selected format.');
+    const { hasStructureCoordinates } = await import('./record-validation.js');
+    if (!hasStructureCoordinates(text, plan.format)) throw new Error('The service did not return atom coordinates in the selected structure format.');
     return result(text, plan.format, plan);
   }
   if (['gb', 'gp', 'embl', 'uniprot'].includes(plan.format)) {

@@ -13,7 +13,8 @@ import { effectiveToolLimit } from "./tool-limit-policy.js";
 export const QPCR_LIMITS = Object.freeze({ characters: 5_000_000, reactions: 25_000, cells: 500_000, columns: 32, samples: 2000, targets: 64, conditions: 24, sampleResults: 50_000, plotPoints: 1000, plotTargets: 12, plotConditions: 12, plotGroups: 72 });
 const missing = new Set(["", "na", "n/a", "nan", "undetermined", "undetected", "no cq", "no ct", "no cp"]);
 const decimal = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
-const mean = xs => xs.reduce((a, b) => a + b, 0) / xs.length;
+// Center first so repeated identical measurements retain exactly zero variance.
+const mean = xs => xs[0] + xs.reduce((sum, value) => sum + (value - xs[0]), 0) / xs.length;
 const variance = xs => { const m = mean(xs); return xs.length > 1 ? xs.reduce((a, b) => a + (b - m) ** 2, 0) / (xs.length - 1) : null; };
 const key = (...xs) => JSON.stringify(xs);
 const sorted = xs => [...xs].sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
@@ -80,11 +81,14 @@ export function qpcrTCritical(df) {
 export function qpcrWelch(a, b) {
   const blank = { se: null, df: null, p_value: null, ci_low_log2: null, ci_high_log2: null };
   if (a.length < 2 || b.length < 2) return { ...blank, inference: "At least 2 biological samples per group are required" };
-  const vA = variance(a) / a.length, vB = variance(b) / b.length, se = Math.sqrt(vA + vB);
-  if (!(se > 1e-12) || !Number.isFinite(se)) return { ...blank, inference: "No measurable biological variance; inference unavailable" };
-  const df = (vA + vB) ** 2 / (vA ** 2 / (a.length - 1) + vB ** 2 / (b.length - 1));
+  const seA = Math.sqrt(variance(a) / a.length), seB = Math.sqrt(variance(b) / b.length);
+  const se = Math.hypot(seA, seB);
+  if (!(se > 0) || !Number.isFinite(se)) return { ...blank, inference: "No measurable biological variance; inference unavailable" };
+  const df = 1 / ((seA / se) ** 4 / (a.length - 1) + (seB / se) ** 4 / (b.length - 1));
   const difference = mean(a) - mean(b), width = qpcrTCritical(df) * se;
-  return { se, df, p_value: twoTailedPValue(difference / se, df), ci_low_log2: difference - width, ci_high_log2: difference + width, inference: "Welch, independent biological samples" };
+  const pValue = twoTailedPValue(difference / se, df);
+  return { se, df, p_value: pValue, ci_low_log2: difference - width, ci_high_log2: difference + width,
+    inference: pValue === 0 ? "Welch, positive p value below the representable range" : "Welch, independent biological samples" };
 }
 function logMeanQuantity(cqs, factor) {
   const values = cqs.map(cq => -cq * Math.log2(factor)), max = Math.max(...values);
@@ -244,6 +248,7 @@ export async function analyzeQpcr(input, options = {}, context = {}) {
   const unusable = sampleRows.filter(r => r.status !== "Usable").length;
   if (unusable) warnings.push(`${unusable} of ${sampleRows.length} biological sample/target results are unavailable. The Sample expression table gives each reason; group sample counts exclude these results.`);
   if (settings.comparisons === "welch") {
+    if (tested.some(row => row.p_value === 0)) warnings.push("Some positive Welch p values are below the representable range and are stored as zero.");
     const unavailable = groupRows.filter(r => r.condition !== settings.calibrator && r.p_value === null).length;
     if (unavailable) warnings.push(`${unavailable} comparison(s) have no confidence interval or p value because biological replication or variance is insufficient.`);
   }

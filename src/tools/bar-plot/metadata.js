@@ -41,8 +41,8 @@ export const barPlotMetadata = {
       options: [
         { id: "categoryColumn", type: "text", label: "Category column", defaultValue: "gene_id", suggestionsFrom: "table-columns" },
         { id: "valueColumn", type: "text", label: "Value column", defaultValue: "mean_tpm", suggestionsFrom: "table-numeric-columns" },
-        { id: "groupColumn", type: "text", label: "Group bars by", defaultValue: "condition", suggestionsFrom: "table-columns" },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "Expression by gene and condition" }
+        { id: "groupColumn", excludeSuggestedColumnsFrom: ["categoryColumn","valueColumn"], optionalColumn: true, type: "text", label: "Group bars by", defaultValue: "condition", suggestionsFrom: "table-columns", help: "Optional grouping column. The default infers grouping from the source; tables with no grouping column use one series." },
+        { id: "title", type: "text", label: "Plot title", defaultValue: "", placeholder: "Automatic" }
       ]
     },
     makeAxisLimitsGroup({ x: false, y: true }),

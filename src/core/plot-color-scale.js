@@ -37,8 +37,16 @@ export function interpolateColorStops(stops, fraction) {
 export function plotValueColor(value, domain, scheme = DEFAULT_PLOT_COLOR_SCALE) {
   if (!Number.isFinite(value)) return SMS3_PLOT_THEME.missing;
   const [low, high] = plotColorDomain(domain, scheme);
-  const t = high === low ? 0.5 : (value - low) / (high - low);
+  const span = high - low;
+  const t = high === low ? 0.5 : Number.isFinite(span) ? (value - low) / span
+    : (value / 2 - low / 2) / (high / 2 - low / 2);
   return interpolateColorStops(plotColorStops(scheme), t);
+}
+
+export function plotLegendColor(fractionFromTop, domain, scheme) {
+  const [low, high] = plotColorDomain(domain, scheme);
+  const fraction = high === low ? 0.5 : 1 - fractionFromTop;
+  return interpolateColorStops(plotColorStops(scheme), fraction);
 }
 
 export function colorLuminance(hex) {
@@ -52,4 +60,15 @@ export function plotCellTextColor(fill) {
   const darkContrast = (luminance + 0.05) / 0.05;
   const lightContrast = 1.05 / (luminance + 0.05);
   return lightContrast > darkContrast ? "#ffffff" : "#000000";
+}
+
+export function formatPlotNumber(value) {
+  if (!Number.isFinite(value)) {
+    return "";
+  }
+  const absolute = Math.abs(value);
+  if ((absolute > 0 && absolute < 0.01) || absolute >= 100000) {
+    return value.toExponential(2);
+  }
+  return String(Number(value.toFixed(3)));
 }

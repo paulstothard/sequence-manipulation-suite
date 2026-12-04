@@ -3,6 +3,7 @@ import { copyTextWithFeedback } from "./copy-feedback.js";
 import { STANDARD_BROWSER_FILE_BYTES } from '../core/tool-limit-options.js';
 import {
   buildMarkdownNotebook,
+  notebookMarkdownForExport,
   formatMarkdownTableBlock,
   formatMarkdownTableRows
 } from "../core/markdown-notebook.js";
@@ -160,83 +161,23 @@ function createMarkdownPopover(name, titleText, createButton) {
   return { popover, body, close };
 }
 
-function renderMarkdownPreview(container, markdown) {
-  container.textContent = "";
-  const source = String(markdown ?? "");
-  const lines = source.split(/\r?\n/);
-  let codeBlock = null;
-  let currentList = null;
-
-  const closeList = () => {
-    currentList = null;
-  };
-  const appendParagraph = (text) => {
-    closeList();
-    const paragraph = document.createElement("p");
-    paragraph.textContent = text;
-    container.append(paragraph);
-  };
-  const appendListItem = (ordered, text) => {
-    const tagName = ordered ? "ol" : "ul";
-    if (!currentList || currentList.tagName.toLowerCase() !== tagName) {
-      closeList();
-      currentList = document.createElement(tagName);
-      container.append(currentList);
-    }
-    const item = document.createElement("li");
-    item.textContent = text;
-    currentList.append(item);
-  };
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("```")) {
-      closeList();
-      if (codeBlock) {
-        codeBlock = null;
-      } else {
-        codeBlock = document.createElement("pre");
-        const code = document.createElement("code");
-        codeBlock.append(code);
-        container.append(codeBlock);
-      }
-      continue;
-    }
-    if (codeBlock) {
-      codeBlock.firstChild.textContent += `${line}\n`;
-      continue;
-    }
-    if (!trimmed) {
-      closeList();
-      continue;
-    }
-    const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      closeList();
-      const level = Math.min(4, heading[1].length);
-      const node = document.createElement(`h${level}`);
-      node.textContent = heading[2];
-      container.append(node);
-      continue;
-    }
-    const unordered = trimmed.match(/^[-*]\s+(.+)$/);
-    if (unordered) {
-      appendListItem(false, unordered[1]);
-      continue;
-    }
-    const ordered = trimmed.match(/^\d+\.\s+(.+)$/);
-    if (ordered) {
-      appendListItem(true, ordered[1]);
-      continue;
-    }
-    if (/^\|.+\|$/.test(trimmed)) {
-      closeList();
-      const pre = document.createElement("pre");
-      pre.textContent = trimmed;
-      container.append(pre);
-      continue;
-    }
-    appendParagraph(trimmed.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\*([^*]+)\*/g, "$1"));
+let previewParser;
+async function renderMarkdownPreview(container, markdown) {
+  previewParser ??= import("../vendor/markdown-it/markdown-it.js").then(({ default: MarkdownIt }) => {
+    const parser = new MarkdownIt({ html: false, linkify: false });
+    // Preview notes locally without fetching images referenced by the document.
+    parser.renderer.rules.image = (tokens, index, options, env, renderer) => {
+      const alt = renderer.renderInlineAsText(tokens[index].children ?? [], options, env);
+      return `<span class="markdown-image-alt">[Image: ${parser.utils.escapeHtml(alt)}]</span>`;
+    };
+    return parser;
+  });
+  try {
+    const parser = await previewParser;
+    if (container.isConnected) container.innerHTML = parser.render(String(markdown ?? ""));
+  } catch {
+    previewParser = null;
+    container.textContent = String(markdown ?? "");
   }
 }
 
@@ -970,12 +911,12 @@ export function createMarkdownWorkspaceController({
       updateDraftSaveHint();
     });
     copyButton.addEventListener("click", async () => {
-      await copyTextWithFeedback(copyButton, editor.value);
+      await copyTextWithFeedback(copyButton, notebookMarkdownForExport(editor.value, getOptions()));
       updateStatus("Copied Markdown");
       closeAllPopovers();
     });
     downloadButton.addEventListener("click", () => {
-      downloadText(editor.value, getInputFilename(), "text/markdown;charset=utf-8");
+      downloadText(notebookMarkdownForExport(editor.value, getOptions()), getInputFilename(), "text/markdown;charset=utf-8");
       updateStatus("Downloaded Markdown");
       closeAllPopovers();
     });

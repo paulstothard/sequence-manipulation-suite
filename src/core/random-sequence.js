@@ -154,6 +154,7 @@ function prepareMutationState(sequence, options = {}) {
   return {
     source,
     alphabet,
+    soleReplacement: alphabet.length === 1 ? alphabetSymbol(alphabet[0]).toUpperCase() : null,
     mutationMode,
     substitutionCount,
     insertionCount,
@@ -182,19 +183,24 @@ function canRecordMutationEvent(state) {
   return false;
 }
 
-function pickAvailableIndex(state, random, usedIndexes = new Set()) {
+function canSubstituteAt(state, index) {
+  return !state.deletedIndexes.has(index) && !state.substitutionIndexes.has(index)
+    && state.source[index].toUpperCase() !== state.soleReplacement;
+}
+
+function pickSubstitutionIndex(state, random) {
   if (state.mutableEnd <= state.mutableStart) {
     return -1;
   }
   const attempts = Math.max(20, (state.mutableEnd - state.mutableStart) * 2);
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     const index = state.mutableStart + randomInteger(random, state.mutableEnd - state.mutableStart);
-    if (!usedIndexes.has(index) && !state.deletedIndexes.has(index)) {
+    if (canSubstituteAt(state, index)) {
       return index;
     }
   }
   for (let index = state.mutableStart; index < state.mutableEnd; index += 1) {
-    if (!usedIndexes.has(index) && !state.deletedIndexes.has(index)) {
+    if (canSubstituteAt(state, index)) {
       return index;
     }
   }
@@ -254,7 +260,7 @@ function addSubstitutionEvent(state, random, positionIndex) {
   if (positionIndex < 0 || !canRecordMutationEvent(state)) {
     return false;
   }
-  if (positionIndex < state.mutableStart || positionIndex >= state.mutableEnd || state.deletedIndexes.has(positionIndex)) {
+  if (positionIndex < state.mutableStart || positionIndex >= state.mutableEnd || !canSubstituteAt(state, positionIndex)) {
     return false;
   }
   const original = state.source[positionIndex] ?? "";
@@ -338,7 +344,7 @@ function addCountedMutationEvents(state, random) {
     }
   }
   for (let index = 0; index < state.substitutionCount; index += 1) {
-    if (!addSubstitutionEvent(state, random, pickAvailableIndex(state, random, state.substitutionIndexes))) {
+    if (!addSubstitutionEvent(state, random, pickSubstitutionIndex(state, random))) {
       break;
     }
   }
@@ -489,7 +495,7 @@ export async function mutateSequenceCooperatively(sequence, options = {}, random
         context.throwIfCancelled?.();
         await context.yieldIfNeeded?.();
       }
-      if (!addSubstitutionEvent(state, random, pickAvailableIndex(state, random, state.substitutionIndexes))) {
+      if (!addSubstitutionEvent(state, random, pickSubstitutionIndex(state, random))) {
         break;
       }
     }
@@ -509,6 +515,10 @@ export async function mutateSequenceCooperatively(sequence, options = {}, random
 
   context.throwIfCancelled?.();
   return finishMutationState(state);
+}
+
+function writeRegion(target, offset, replacement) {
+  for (let i = 0; i < replacement.length; i += 1) target[offset + i] = replacement[i];
 }
 
 export function replaceRandomRegions(sequence, options = {}, random) {
@@ -547,7 +557,7 @@ export function replaceRandomRegions(sequence, options = {}, random) {
       if (cursor < interval.startIndex) {
         const original = source.slice(cursor, interval.startIndex).join("");
         const replacement = randomSequence(original.length, alphabet, random);
-        output.splice(cursor, original.length, ...Array.from(replacement));
+        writeRegion(output, cursor, replacement);
         rows.push({
           region_number: rows.length + 1,
           role: "randomized",
@@ -570,7 +580,7 @@ export function replaceRandomRegions(sequence, options = {}, random) {
     if (cursor < source.length) {
       const original = source.slice(cursor).join("");
       const replacement = randomSequence(original.length, alphabet, random);
-      output.splice(cursor, original.length, ...Array.from(replacement));
+      writeRegion(output, cursor, replacement);
       rows.push({
         region_number: rows.length + 1,
         role: "randomized",
@@ -589,7 +599,7 @@ export function replaceRandomRegions(sequence, options = {}, random) {
     const endIndex = Math.min(source.length, startIndex + regionLength);
     const original = source.slice(startIndex, endIndex).join("");
     const replacement = randomSequence(endIndex - startIndex, alphabet, random);
-    source.splice(startIndex, endIndex - startIndex, ...Array.from(replacement));
+    writeRegion(source, startIndex, replacement);
     rows.push({
       region_number: index + 1,
       role: "randomized",
@@ -753,11 +763,7 @@ export function randomDnaFragments(record, options = {}, random, seed = "") {
     const maximumSize = Math.max(minimumSize, Math.ceil(targetSize * (1 + sizeVariationPercent / 100)));
     let cursor = 0;
     let index = 1;
-    const targetModeMaxFragments = topology === "circular"
-      ? Math.ceil(source.length / Math.max(1, targetSize - overlapLength))
-      : Number.POSITIVE_INFINITY;
-    const targetModeLimit = Math.min(maxFragments, targetModeMaxFragments);
-    while (cursor < source.length && index <= targetModeLimit) {
+    while (cursor < source.length && index <= maxFragments) {
       const span = minimumSize + randomInteger(random, maximumSize - minimumSize + 1);
       const length = topology === "circular" ? Math.min(source.length + overlapLength, span) : Math.min(source.length - cursor, span);
       const fragment = makeFragmentRecord(source, record.title, cursor, length, index, seed, topology, chooseOrientation());

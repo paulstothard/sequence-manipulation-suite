@@ -29,12 +29,13 @@ export const proteinConservationStructureViewerMetadata = {
     ]
   },
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },
       { id: "viewer", kind: "viewer", viewerType: "protein-structure-viewer" },
       { id: "report", kind: "text", mediaType: "text/plain" },
-      { id: "conservation", kind: "table", schema: "protein-structure-conservation", columns: proteinStructureConservationColumns },
+      { id: "conservation", outputFormat: "conservation-tsv", kind: "table", schema: "protein-structure-conservation", columns: proteinStructureConservationColumns },
       { id: "warnings", kind: "warnings" }
     ]
   },

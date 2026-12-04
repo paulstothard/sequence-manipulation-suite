@@ -1260,7 +1260,10 @@ export async function renderSequenceExtractorWorkspace(container, extractor, opt
   container.classList.add("sequence-extractor-output");
   const records = extractor?.records ?? [];
   if (records.length === 0) {
-    container.textContent = "No nucleotide records were prepared.";
+    const emptyStatus = document.createElement("span");
+    emptyStatus.setAttribute("role", "status");
+    emptyStatus.textContent = "No nucleotide records were prepared.";
+    container.append(emptyStatus);
     return;
   }
 

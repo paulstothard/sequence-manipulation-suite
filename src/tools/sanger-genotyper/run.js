@@ -1,3 +1,4 @@
+import { sangerGenotyperMetadata } from "./metadata.js";
 import {
   genotypeSangerTraces,
   sangerGenotypeColumns,
@@ -34,8 +35,35 @@ export async function runSangerGenotyper(input, options = {}, context = {}) {
     ].includes(format)
   )
     throw new Error("Choose a supported output format.");
-  const result = await genotypeSangerTraces(input, options, context),
-    streams = {};
+  const result = await genotypeSangerTraces(input, options, context);
+  const {output, filename, mimeType, streams, visual, sequenceSearch} =
+    await formatGenotypes(result, format, options, context);
+  const requested = new Set(Array.isArray(options.requestedOutputStreams) ? options.requestedOutputStreams : []);
+  for (const stream of sangerGenotyperMetadata.workflow.outputs) {
+    if (!requested.has(stream.id) || streams[stream.id] || !stream.outputFormat) continue;
+    context.throwIfCancelled?.();
+    const extra = await formatGenotypes(result, stream.outputFormat, options, context);
+    Object.assign(streams, extra.streams);
+  }
+  context.throwIfCancelled?.();
+  context.reportProgress?.({ phase: "Finished", progress: 1 });
+  return makeToolResult({
+    output,
+    sequenceSearch,
+    download: { filename, mimeType },
+    streams,
+    visual,
+    warnings: result.warnings,
+    recordsProcessed: result.reads.length,
+    basesProcessed: result.reads.reduce(
+      (sum, read) => sum + read.trace.bases.length,
+      0,
+    ),
+  });
+}
+
+async function formatGenotypes(result, format, options, context) {
+  const streams = {};
   let output, filename, mimeType, visual, sequenceSearch;
   if (["tsv", "variants-tsv"].includes(format)) {
     const columns = options.includeCandidateHaplotypes ? [...sangerGenotypeColumns, ...sangerHaplotypeColumns] : sangerGenotypeColumns;
@@ -122,19 +150,5 @@ export async function runSangerGenotyper(input, options = {}, context = {}) {
     streams[key] = makeTextStream(output, mime);
     if (extension === "svg") visual = { svg: output };
   }
-  context.throwIfCancelled?.();
-  context.reportProgress?.({ phase: "Finished", progress: 1 });
-  return makeToolResult({
-    output,
-    sequenceSearch,
-    download: { filename, mimeType },
-    streams,
-    visual,
-    warnings: result.warnings,
-    recordsProcessed: result.reads.length,
-    basesProcessed: result.reads.reduce(
-      (sum, read) => sum + read.trace.bases.length,
-      0,
-    ),
-  });
+  return {output, filename, mimeType, streams, visual, sequenceSearch};
 }

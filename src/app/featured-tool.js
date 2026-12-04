@@ -1,10 +1,7 @@
-export const FEATURED_TOOL_STORAGE_KEY = "sms3-featured-tool-v1";
+import { localDateKey } from "../core/local-date.js";
+export { localDateKey };
 
-export function localDateKey(date) {
-  return [date.getFullYear(), date.getMonth() + 1, date.getDate()]
-    .map((part, index) => String(part).padStart(index === 0 ? 4 : 2, "0"))
-    .join("-");
-}
+export const FEATURED_TOOL_STORAGE_KEY = "sms3-featured-tool-v1";
 
 function randomFraction() {
   if (globalThis.crypto?.getRandomValues) {

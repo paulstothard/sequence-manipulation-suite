@@ -1,4 +1,4 @@
-import { textSearchMatchColumns } from "../../core/text-search-replace.js";
+import { textSearchDefaults, textSearchMatchColumns } from "../../core/text-search-replace.js";
 
 export const textSearchReplaceMetadata = {
   id: "text-search-replace",
@@ -32,7 +32,7 @@ export const textSearchReplaceMetadata = {
           type: "radio",
           label: "Pattern type",
           help: "Plain text searches literal characters. JavaScript regex treats the pattern as a regular-expression source, without slash delimiters such as /sample_\\d+/i. See the JavaScript regex reference page for syntax and supported flags.",
-          defaultValue: "regex",
+          defaultValue: textSearchDefaults.searchMode,
           choices: [
             { value: "plain", label: "Plain text" },
             { value: "regex", label: "JavaScript regex" }
@@ -43,14 +43,14 @@ export const textSearchReplaceMetadata = {
           type: "text",
           label: "Pattern to find",
           help: "Text or regular expression to search for.",
-          defaultValue: "sample_(\\d+)"
+          defaultValue: textSearchDefaults.pattern
         },
         { id: "caseSensitive", type: "checkbox", label: "Case-sensitive search", defaultValue: false, help: "When off, uppercase and lowercase letters are treated as equivalent. In regex mode this controls JavaScript i-flag behavior." },
         {
           id: "multiline",
           type: "checkbox",
           label: "Regex multiline anchors",
-          defaultValue: true,
+          defaultValue: textSearchDefaults.multiline,
           visibleWhen: { option: "searchMode", value: "regex" },
           help: "Makes ^ and $ match the start and end of each line. This controls JavaScript m-flag behavior."
         }
@@ -59,7 +59,7 @@ export const textSearchReplaceMetadata = {
     {
       type: "group",
       label: "Action on matches",
-      help: "Choose the result to produce from the matched text.",
+      help: "Remove matching lines drops each line touched by a match in the full input. Match table positions count UTF-16 units from the start of the first matched line, including line breaks within a match.",
       options: [
         {
           id: "operation",
@@ -77,7 +77,7 @@ export const textSearchReplaceMetadata = {
           type: "text",
           label: "Replace with",
           help: "Replacement text. In regex mode, JavaScript replacement tokens such as $1 can refer to capture groups.",
-          defaultValue: "SRR$1",
+          defaultValue: textSearchDefaults.replacement,
           visibleWhen: { option: "operation", value: "replace" }
         },
         {

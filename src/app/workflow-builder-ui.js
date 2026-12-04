@@ -1,4 +1,4 @@
-import { IMAGE_EDITOR_TOOLS, resolveImageToolId } from '../core/text-table-image.js';
+import { IMAGE_EDITOR_TOOLS } from '../core/text-table-image.js';
 import { workflowInputDisplayText, findWorkflowFeatureInput } from "../core/workflow-input-state.js";
 import { previewDesignFeatures } from "../core/design-feature-input.js";
 import { labWorkflowOperations } from "../core/workflow-lab-operations.js";
@@ -216,6 +216,18 @@ export function createWorkflowBuilderController({
     if (value.kind === "viewer") {
       const rawText = JSON.stringify(value.viewer ?? value, null, 2);
       const viewerDescription = describeViewerStream(value);
+      if ((value.viewerType ?? value.viewer?.viewerType) === "protein-structure-viewer") {
+        return {
+          text: rawText,
+          rawText,
+          summary: `Workflow output: ${viewerDescription}`,
+          outputLabel: describeViewerStream(value, "label"),
+          isTsv: false,
+          proteinStructure: value.viewer,
+          filename: "sms3-workflow-viewer.json",
+          mimeType: "application/json;charset=utf-8"
+        };
+      }
       const isSequenceExtractor = (value.viewerType ?? value.viewer?.viewerType) === "sequence-extractor";
       return {
         text: rawText,
@@ -582,7 +594,6 @@ export function createWorkflowBuilderController({
   }
 
   function getToolById(toolId, options) {
-    toolId = resolveImageToolId(toolId, options);
     const resolvedToolId = toolIdAliases.get(toolId) ?? toolId;
     return tools.find((tool) => tool.metadata.id === resolvedToolId);
   }
@@ -1032,7 +1043,7 @@ export function createWorkflowBuilderController({
       return "Start from pasted or loaded sequence text";
     }
     if (step.type === "tool") {
-      const tool = tools.find((item) => item.metadata.id === resolveImageToolId(step.toolId, step.options));
+      const tool = tools.find((item) => item.metadata.id === step.toolId);
       const input = step.input ? ` using ${getWorkflowStepInputDescription(workflow, step)}` : "";
       const flow = workflow ? getWorkflowStepFlow(workflow, (workflow.steps ?? []).findIndex((item) => item.id === step.id)) : {};
       const output = getWorkflowStepOutputDescription(step, flow);
@@ -1061,7 +1072,7 @@ export function createWorkflowBuilderController({
       return `Keep the first ${Number.isFinite(count) ? Math.max(0, count) : 10} rows or records`;
     }
     if (step.type === "map") {
-      const tool = tools.find((item) => item.metadata.id === resolveImageToolId(step.toolId, step.options));
+      const tool = tools.find((item) => item.metadata.id === step.toolId);
       const input = step.input ? ` from ${getWorkflowStepInputDescription(workflow, step)}` : "";
       const flow = workflow ? getWorkflowStepFlow(workflow, (workflow.steps ?? []).findIndex((item) => item.id === step.id)) : {};
       const output = getWorkflowStepOutputDescription(step, flow);
@@ -2001,7 +2012,8 @@ export function createWorkflowBuilderController({
             (selectedStep) => {
               selectedStep.options = {
                 ...(selectedStep.options ?? {}),
-                [option.id]: Number.isFinite(numeric) ? numeric : option.defaultValue
+                [option.id]: raw === "" && option.allowEmpty === true
+                  ? "" : Number.isFinite(numeric) ? numeric : option.defaultValue
               };
             },
             `Updated ${step.id} option ${option.label}.`

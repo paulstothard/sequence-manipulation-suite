@@ -15,7 +15,7 @@ export const wordCloudMetadata = {
   workflow: {
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
+      { id: "primary", kind: "text" },
       { id: "wordTable", kind: "table", schema: "word-cloud-counts", columns: wordCloudColumns },
       { id: "warnings", kind: "warnings" }
     ]
@@ -25,7 +25,7 @@ export const wordCloudMetadata = {
       type: "group",
       label: "Word filtering",
       options: [
-        { id: "minimumWordLength", type: "number", label: "Minimum word length", defaultValue: 3, min: 1, max: 30, step: 1 },
+        { id: "minimumWordLength", type: "number", label: "Minimum word length", help: "Counts Unicode letters and digits. Words can contain internal apostrophes and hyphens.", defaultValue: 3, min: 1, max: 30, step: 1 },
         { id: "caseSensitive", type: "checkbox", label: "Keep case distinctions", defaultValue: false },
         {
           id: "extraStopWords",

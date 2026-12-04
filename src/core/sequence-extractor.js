@@ -26,7 +26,7 @@ export { fragmentEndGeometry } from "./fragment-ends.js";
 export const SEQUENCE_EXTRACTOR_SEPARATOR = "##SEQUENCE_EXTRACTOR_PART##";
 
 export function splitSequenceExtractorInput(input) {
-  const parts = String(input ?? "").split(new RegExp(`\\n${SEQUENCE_EXTRACTOR_SEPARATOR}\\n`));
+  const parts = String(input ?? "").replace(/\r\n?/g, "\n").split(new RegExp(`\\n${SEQUENCE_EXTRACTOR_SEPARATOR}\\n`));
   return {
     annotationText: parts[0] ?? "",
     fastaText: parts[1] ?? "",
@@ -67,6 +67,14 @@ export function parseSequenceExtractorRecords(input, options = {}) {
   const parsed = parseBiologicalRecordInput(combined, options);
   warnings.push(...parsed.warnings);
   const annotated = parsed.records.filter((record) => record.sequence && record.molecule !== "protein");
+  if (!annotated.length && !annotationText.trimStart().startsWith(">")) {
+    const coordinateRow = annotationText.split(/\r?\n/).some(line =>
+      /^[^#\t]+\t(?:\d+\t\d+(?:\t|$)|[^\t]+\t[^\t]+\t\d+\t\d+\t)/u.test(line)
+    );
+    if (coordinateRow || fastaText.trim()) {
+      throw new Error("No nucleotide reference could be read for these annotations. Supply the matching FASTA sequence.");
+    }
+  }
   const records = annotated.length > 0
     ? makeBiologicalRecordViewerRecords(annotated, { topology: options.topology })
     : cleanPlainRecords(annotationText, warnings);

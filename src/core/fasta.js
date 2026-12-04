@@ -74,6 +74,17 @@ export function parseFilterSequenceInput(input, fallbackTitle = "sequence") {
   return records;
 }
 
+export function uniqueFastaTitle(title, seenTitles, reservedTitles) {
+  const base = String(title || "Sequence").trim() || "Sequence";
+  if (!seenTitles.has(base)) { seenTitles.set(base, 1); return base; }
+  let count = seenTitles.get(base) + 1;
+  while (seenTitles.has(`${base} (${count})`) || reservedTitles.has(`${base} (${count})`)) count += 1;
+  const unique = `${base} (${count})`;
+  seenTitles.set(base, count);
+  seenTitles.set(unique, 1);
+  return unique;
+}
+
 export function formatFastaRecord(title, sequence, lineWidth = 60) {
   if (/[\r\n]/.test(String(title))) throw new Error("FASTA titles must not contain line breaks.");
   const width = Math.max(1, Number.parseInt(lineWidth, 10) || 60);

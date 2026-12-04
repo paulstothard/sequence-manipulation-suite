@@ -25,6 +25,7 @@ export const simulateSangerTraceMetadata = {
     { showcase: "sanger-trace-editor", id: 'interactive-trace', label: 'Trace editor', options: { outputFormat: 'interactive-trace' } }
   ],
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [{ id: 'input', kind: 'text', mediaType: 'text/plain' }, { id: 'sequenceRecords', kind: 'sequence-records', alphabet: 'dna-rna' }],
     outputs: [
       { id: 'primary', kind: 'text', mediaType: 'text/plain' },

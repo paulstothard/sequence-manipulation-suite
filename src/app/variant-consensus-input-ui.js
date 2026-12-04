@@ -1,6 +1,8 @@
+import {CONSENSUS_DEFAULTS,CONSENSUS_LIMITS} from '../core/variant-consensus-options.js';
+import {effectiveToolLimit} from '../core/tool-limit-policy.js';
 import { createTabbedInputWorkflowTabs } from './tabbed-input-workflow.js';
 import { readTextFile, streamTextFileChunks } from '../core/compressed-text-reader.js';
-export function renderVariantConsensusInput({root,tool,onChange,onMessage}) {
+export function renderVariantConsensusInput({root,tool,onChange,onMessage,getOptions=()=>({})}) {
   root.textContent='';let headerRevision=0; const token={}; root.consensusRenderToken=token;
   const alive=()=>root.isConnected&&root.consensusRenderToken===token&&Boolean(root.querySelector('[data-consensus-card]'));
   root.onconsensusclear=()=>{headerRevision++;root.querySelectorAll('input[type=file]').forEach(input=>{input.value='';input.dispatchEvent(new Event('change'));});root.querySelectorAll('datalist').forEach(list=>list.replaceChildren());};
@@ -11,7 +13,7 @@ export function renderVariantConsensusInput({root,tool,onChange,onMessage}) {
     try {
       if(file) {
         text='';
-        for await(const chunk of streamTextFileChunks(file,{compressed:/\.(gz|bgz)$/i.test(file.name),maxDecodedBytes:2_000_000})) {
+        for await(const chunk of streamTextFileChunks(file,{compressed:/\.(gz|bgz)$/i.test(file.name),maxDecodedBytes:CONSENSUS_LIMITS.samplePreviewBytes})) {
           text+=chunk;
           if(/^#CHROM\t[^\n]*\n/m.test(text)) break;
         }
@@ -38,7 +40,7 @@ export function renderVariantConsensusInput({root,tool,onChange,onMessage}) {
     const reference=kind==='Ref', modeId=`consensus${kind}Mode`, fileId=`consensus${kind}File`;
     const card=document.createElement('section');card.className='split-input-section';card.dataset.consensusCard=kind;
     const heading=document.createElement('h4');heading.textContent=reference?'Reference FASTA':'Variants (VCF)';
-    const source=document.createElement('input');source.type='hidden';source.id=modeId;source.name=modeId;source.value='loaded';
+    const source=document.createElement('input');source.type='hidden';source.id=modeId;source.name=modeId;source.value=CONSENSUS_DEFAULTS[modeId];
     const description=document.createElement('p');description.className='split-input-description';
     const textarea=document.createElement('textarea');textarea.className='split-input-textarea';textarea.dataset.splitInputIndex=String(index);textarea.setAttribute('aria-label',reference?'Reference FASTA text':'VCF text');textarea.spellcheck=false;textarea.wrap='off';textarea.value=(parts[index]??'').trim();
     const slots=[];
@@ -54,7 +56,8 @@ export function renderVariantConsensusInput({root,tool,onChange,onMessage}) {
         try {
           if(id===fileId&&source.value==='loaded') {
             const mode=source.value, revision=file;
-            const text=await readTextFile(file,{maxDecodedBytes:20_000_000});
+            const maxDecodedBytes=effectiveToolLimit(getOptions(),'maxInputCharacters',CONSENSUS_LIMITS.characters);
+            const text=await readTextFile(file,{maxDecodedBytes});
             if(!card.isConnected||source.value!==mode||input.files[0]!==revision)return;
             textarea.value=text;input.value='';status.hidden=true;
             if(!reference) await refreshSamples(text);
@@ -73,12 +76,12 @@ export function renderVariantConsensusInput({root,tool,onChange,onMessage}) {
       for(const box of slots) box.hidden=!box.dataset.allowedModes.split(' ').includes(mode);
       notify();
     };
-    const tabs=createTabbedInputWorkflowTabs({modes,selectedMode:'loaded',ariaLabel:reference?'Reference source':'VCF source',onSelect:updateMode});
+    const tabs=createTabbedInputWorkflowTabs({modes,selectedMode:CONSENSUS_DEFAULTS[modeId],ariaLabel:reference?'Reference source':'VCF source',onSelect:updateMode});
     card.append(heading,tabs,source,description,slot(fileId,reference?'reference FASTA':'VCF or VCF.GZ',reference?'.fa,.fasta,.fna,.fa.gz,.fasta.gz,.gz,.bgz':'.vcf,.vcf.gz,.gz,.bgz',Object.keys(modes)),textarea);
     if(reference) card.append(slot('consensusFaiFile','matching FAI','.fai',['indexed','bgzf']),slot('consensusGziFile','matching GZI','.gzi',['bgzf']));
     else card.append(slot('consensusVcfIndex','matching TBI or CSI','.tbi,.csi',['indexed']));
     textarea.addEventListener('input',()=>{const input=card.querySelector(`#${fileId}`);input.value='';input.dispatchEvent(new Event('change'));notify();if(!reference) refreshSamples(textarea.value);});
-    root.append(card);updateMode('loaded');
+    root.append(card);updateMode(CONSENSUS_DEFAULTS[modeId]);
   }
   // Options are rendered immediately after the split input panels.
   queueMicrotask(()=>refreshSamples(parts[1]??''));

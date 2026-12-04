@@ -1,8 +1,20 @@
 import { createBioWasmCli, requireBioWasmRuntime } from "./biowasm-runner.js";
+import { createFastqRecordParser, FASTQ_SUMMARY_HARD_LIMITS } from "./fastq-summary.js";
+import { streamTextFileChunks, streamTextLineSegments } from "./compressed-text-reader.js";
 import { exportDelimitedTable } from "./table.js";
 import { DISABLED_TOOL_LIMIT_IDS_OPTION, effectiveToolLimit } from "./tool-limit-policy.js";
 
 export const FASTP_VERSION = "0.20.1";
+export const FASTP_TAIL_WINDOW_SIZE = 4;
+export const FASTQ_TRIM_Q30_GOOD_PERCENT = 80;
+export const fastqPreprocessInterpretation = Object.freeze({
+  sourceContract: "Unwrapped four-line A/C/G/T/N DNA FASTQ; Phred+33 ASCII 33–126 (Q0–93). Sequence case is normalized; names and qualities are preserved.",
+  tailMethod: "Trim the 3′ end using fastp’s four-base mean-quality rule, then remove terminal N bases. This window rule can retain individual low-quality bases or remove nearby higher-quality bases. Reads of four bases or fewer are discarded when tail trimming is enabled.",
+  filterRule: "After trimming, discard reads with more than the selected whole percentage of bases below the cutoff, more than the selected N count, or length below the selected minimum.",
+  pairedRule: "Paired inputs require corresponding names/order and equal counts. Keep both mates only when both pass; no orphan reads are exported. Counts and rejection categories include both mates.",
+  rateDefinitions: "Q30 is bases with Phred score at least 30 divided by all bases. GC is G+C divided by all bases, including N in the denominator. Empty retained rates are unavailable. Tables retain count-derived Q30 and native GC JSON precision; report percentages are rounded to two decimals.",
+  preprocessingScope: "Adapter trimming, poly-G trimming, read merging and overlap correction are disabled."
+});
 
 export const fastqPreprocessSummaryColumns = [
   { id: "metric", label: "Metric", type: "string" },
@@ -15,25 +27,36 @@ const OUTPUT_FORMATS = new Set(["fastq", "interleaved-fastq", "read1-fastq", "re
 const READ_LAYOUTS = new Set(["single", "paired"]);
 let fastpCliPromise = null;
 let fastpRunCounter = 0;
+let fastpRunQueue = Promise.resolve();
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
-function parseInteger(value, fallback, min, max) {
-  if (value === Infinity) return Infinity;
-  const parsed = Number.parseInt(value, 10);
-  return clamp(Number.isFinite(parsed) ? parsed : fallback, min, max);
-}
-
-function parsePercent(value, fallback) {
-  const parsed = Number.parseFloat(value);
-  return clamp(Number.isFinite(parsed) ? parsed : fallback, 0, 100);
+export const defaultFastqPreprocessOptions = Object.freeze({
+  readLayout: "single", qualityCutoff: 20, maxLowQualityPercent: 40, minimumLength: 30,
+  maximumNCount: 5, trimTailLowQuality: true, outputFormat: "fastq",
+  maxReads: 100000, maxInputBases: 100000000, maxInputBytes: 200000000
+});
+export const fastqPreprocessOptionBounds = Object.freeze({
+  qualityCutoff: [2, 40], maxLowQualityPercent: [0, 100], minimumLength: [1, 10000], maximumNCount: [0, 50],
+  maxReads: [1, 10000000], maxInputBases: [100, 2000000000], maxInputBytes: [100, 4000000000]
+});
+function numericOption(options, key, limit = false) {
+  const raw = options[key];
+  if (raw === undefined || raw === null || raw === "") return defaultFastqPreprocessOptions[key];
+  const value = Number(raw);
+  if (limit && value === Infinity) return Infinity;
+  if (!Number.isFinite(value) || !Number.isInteger(value)) throw new Error(`${key} must be a finite whole number.`);
+  const [min, max] = fastqPreprocessOptionBounds[key];
+  if (limit) return clamp(value, min, max);
+  if (value < min || value > max) throw new Error(`${key} must be between ${min} and ${max}.`);
+  return value;
 }
 
 export function normalizeFastqPreprocessOptions(options = {}) {
-  const readLayout = READ_LAYOUTS.has(options.readLayout) ? options.readLayout : "single";
-  const defaultOutputFormat = readLayout === "paired" ? "interleaved-fastq" : "fastq";
+  const readLayout = READ_LAYOUTS.has(options.readLayout) ? options.readLayout : defaultFastqPreprocessOptions.readLayout;
+  const defaultOutputFormat = readLayout === "paired" ? "interleaved-fastq" : defaultFastqPreprocessOptions.outputFormat;
   const rawOutputFormat = String(options.outputFormat ?? defaultOutputFormat);
   let outputFormat = OUTPUT_FORMATS.has(rawOutputFormat) ? rawOutputFormat : defaultOutputFormat;
   if (readLayout === "paired" && outputFormat === "fastq") {
@@ -44,20 +67,30 @@ export function normalizeFastqPreprocessOptions(options = {}) {
   }
   const normalized = {
     readLayout,
-    qualityCutoff: parseInteger(options.qualityCutoff, 20, 2, 40),
-    maxLowQualityPercent: parsePercent(options.maxLowQualityPercent, 40),
-    minimumLength: parseInteger(options.minimumLength, 30, 1, 10000),
-    maximumNCount: parseInteger(options.maximumNCount, 5, 0, 1000),
+    qualityCutoff: numericOption(options, "qualityCutoff"),
+    maxLowQualityPercent: numericOption(options, "maxLowQualityPercent"),
+    minimumLength: numericOption(options, "minimumLength"),
+    maximumNCount: numericOption(options, "maximumNCount"),
     trimTailLowQuality: options.trimTailLowQuality !== false,
     outputFormat,
-    maxReads: effectiveToolLimit(options, "maxReads", parseInteger(options.maxReads, 100000, 1, 10000000)),
-    maxInputBases: effectiveToolLimit(options, "maxInputBases", parseInteger(options.maxInputBases, 100000000, 100, 2000000000)),
-    maxInputBytes: effectiveToolLimit(options, "maxInputBytes", parseInteger(options.maxInputBytes, 200000000, 100, 4000000000))
+    maxReads: effectiveToolLimit(options, "maxReads", numericOption(options, "maxReads", true)),
+    maxInputBases: effectiveToolLimit(options, "maxInputBases", numericOption(options, "maxInputBases", true)),
+    maxInputBytes: effectiveToolLimit(options, "maxInputBytes", numericOption(options, "maxInputBytes", true)),
   };
+  if (Array.isArray(options.requestedFastqPreprocessOutputs)) normalized.requestedFastqPreprocessOutputs = options.requestedFastqPreprocessOutputs;
+  if (normalized.trimTailLowQuality && normalized.qualityCutoff > 30) throw new Error("Tail trimming in fastp 0.20.1 requires Quality cutoff at most Q30. Choose Q2–30 or turn off tail trimming to filter at Q31–40.");
   if (Array.isArray(options[DISABLED_TOOL_LIMIT_IDS_OPTION])) {
     normalized[DISABLED_TOOL_LIMIT_IDS_OPTION] = options[DISABLED_TOOL_LIMIT_IDS_OPTION];
   }
   return normalized;
+}
+
+export function requestedFastqPreprocessOutputs(options) {
+  const wanted = new Set(options.requestedFastqPreprocessOutputs ?? []);
+  wanted.add({ "fastq": "fastq", "interleaved-fastq": "interleavedFastq", "read1-fastq": "read1Fastq", "read2-fastq": "read2Fastq", table: "table", report: "report" }[options.outputFormat]);
+  if (options.readLayout === "paired" && wanted.has("fastq")) wanted.add("interleavedFastq");
+  if (options.outputFormat === "interleaved-fastq") wanted.add("fastq");
+  return wanted;
 }
 
 function checkCancelled(context, counter = 0, interval = 1024) {
@@ -112,7 +145,103 @@ export function parseFastqRecords(input, options = {}, context = {}) {
   return { records, warnings };
 }
 
-async function getFastpCli() {
+// Shared streamed validation for single sources and paired lockstep iteration.
+async function* validatedFastqPreprocessRecords(source, context, label, limits) {
+  const chunks = source?.file
+    ? streamTextFileChunks(source.file, { signal: context.signal, maxDecodedBytes: limits.maxInputBytes ?? Infinity })
+    : [String(source?.text ?? "")];
+  const parser = createFastqRecordParser(label);
+  let line = "", records = 0, bases = 0, basesAtYield = 0;
+  for await (const segment of streamTextLineSegments(chunks, { signal: context.signal, maxSegmentCharacters: 65536 })) {
+    context.throwIfCancelled?.();
+    line += segment.text;
+    if (line.length > FASTQ_SUMMARY_HARD_LIMITS.maxReadLength) throw new Error(`${label} line exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxReadLength.toLocaleString()} character limit.`);
+    if (!segment.endOfLine) { await context.yieldIfNeeded?.(); continue; }
+    const record = parser.push(line);
+    line = "";
+    if (!record) continue;
+    if (!/^[ACGTN]+$/iu.test(record.sequence)) throw new Error(`${label} record ${records + 1}: fastp quality trimming supports A/C/G/T/N DNA reads. Other ambiguity letters and RNA U are unsupported.`);
+    records += 1;
+    bases += record.sequence.length;
+    yield record;
+    if (records % 500 === 0 || bases - basesAtYield >= 65536) {
+      context.reportProgress?.({ phase: "validating-fastq", recordsProcessed: records });
+      await context.yieldIfNeeded?.();
+      context.throwIfCancelled?.();
+      basesAtYield = bases;
+    }
+  }
+  parser.finish();
+}
+
+function checkPreflightLimits(records, bases, limits) {
+  if (records > (limits.maxReads ?? Infinity)) throw new Error("FASTQ input exceeds the current maximum reads limit (individual reads across both mates). Reduce input or change the Limits enforcement setting.");
+  if (bases > (limits.maxInputBases ?? Infinity)) throw new Error("FASTQ input exceeds the current maximum input bases limit (across both mates). Reduce input or change the Limits enforcement setting.");
+}
+
+function createFastqSourceCollector(enabled) {
+  const parts = [], pending = [];
+  let characters = 0, normalizedBases = 0;
+  const flush = () => { if (pending.length) parts.push(new Blob(pending)); pending.length = 0; characters = 0; };
+  return {
+    append(record) {
+      if (!enabled) return;
+      const sequence = record.sequence.toUpperCase();
+      for (let index = 0; index < sequence.length; index += 1) if (record.sequence[index] !== sequence[index]) normalizedBases += 1;
+      const text = `@${record.title}\n${sequence}\n+\n${record.quality}\n`;
+      pending.push(text); characters += text.length;
+      if (characters >= 65536) flush();
+    },
+    finish() { flush(); return { blob: new Blob(parts, { type: "text/plain" }), normalizedBases }; }
+  };
+}
+
+export async function validateFastqPreprocessSource(source, context = {}, label = "FASTQ", limits = {}) {
+  let records = 0, bases = 0;
+  const collector = createFastqSourceCollector(limits.materialize);
+  for await (const record of validatedFastqPreprocessRecords(source, context, label, limits)) {
+    records += 1;
+    bases += record.sequence.length;
+    checkPreflightLimits(records, bases, limits);
+    collector.append(record);
+  }
+  if (!records) throw new Error(`${label} requires nonempty FASTQ records.`);
+  return { records, bases, ...(limits.materialize ? { source: collector.finish() } : {}) };
+}
+
+function mateIdentity(title) {
+  const [name, field] = title.split(/\s+/u);
+  const suffix = name.match(/\/([12])$/u)?.[1];
+  const casava = field?.match(/^([12]):/u)?.[1];
+  return { key: name.replace(/\/[12]$/u, ""), declarations: [suffix, casava].filter(Boolean) };
+}
+
+export async function validatePairedFastqPreprocessSources(read1, read2, limits = {}, context = {}) {
+  const left = validatedFastqPreprocessRecords(read1, context, "R1 FASTQ", limits);
+  const right = validatedFastqPreprocessRecords(read2, context, "R2 FASTQ", limits);
+  const collector1 = createFastqSourceCollector(limits.materialize), collector2 = createFastqSourceCollector(limits.materialize);
+  let records = 0, bases = 0;
+  try {
+    while (true) {
+      const [a, b] = await Promise.all([left.next(), right.next()]);
+      if (a.done && b.done) break;
+      const pair = records / 2 + 1;
+      if (a.done || b.done) throw new Error(`Paired FASTQ inputs have different numbers of records at pair ${pair}.`);
+      const r1 = mateIdentity(a.value.title), r2 = mateIdentity(b.value.title);
+      if (r1.key !== r2.key || r1.declarations.some(mate => mate !== "1") || r2.declarations.some(mate => mate !== "2")) throw new Error(`FASTQ pair ${pair} has mismatched mate names or order. Supply corresponding R1/R2 records in the same order.`);
+      records += 2;
+      bases += a.value.sequence.length + b.value.sequence.length;
+      checkPreflightLimits(records, bases, limits);
+      collector1.append(a.value); collector2.append(b.value);
+    }
+  } finally {
+    await Promise.all([left.return(), right.return()]);
+  }
+  if (!records) throw new Error("Paired FASTQ requires nonempty FASTQ records in both sources.");
+  return { records, bases, ...(limits.materialize ? { read1: collector1.finish(), read2: collector2.finish() } : {}) };
+}
+
+export async function getFastpCli() {
   if (!fastpCliPromise) {
     fastpCliPromise = createBioWasmCli({
       tool: "fastp",
@@ -144,10 +273,10 @@ export function buildFastpArgs(options, inputPath, outputPath, jsonPath, htmlPat
     "-u", String(normalized.maxLowQualityPercent),
     "-n", String(normalized.maximumNCount),
     "-l", String(normalized.minimumLength),
-    "-A"
+    "-A", "-G"
   ];
   if (normalized.trimTailLowQuality) {
-    args.push("--cut_tail", "--cut_tail_mean_quality", String(normalized.qualityCutoff));
+    args.push("--cut_tail", "--cut_tail_window_size", String(FASTP_TAIL_WINDOW_SIZE), "--cut_tail_mean_quality", String(normalized.qualityCutoff));
   }
   return args;
 }
@@ -167,7 +296,8 @@ function fastqRecordsFromText(text) {
 function interleaveFastqText(read1Text, read2Text) {
   const read1Records = fastqRecordsFromText(read1Text);
   const read2Records = fastqRecordsFromText(read2Text);
-  const pairCount = Math.min(read1Records.length, read2Records.length);
+  if (read1Records.length !== read2Records.length) throw new Error("fastp returned unequal mate output counts.");
+  const pairCount = read1Records.length;
   const interleaved = [];
   for (let index = 0; index < pairCount; index += 1) {
     interleaved.push(read1Records[index], read2Records[index]);
@@ -187,7 +317,34 @@ function fastpError(stderr) {
   return "";
 }
 
-function rowsFromFastpJson(json, options, engineLabel, command) {
+export function validateFastpSummary(json, expected, paired = false) {
+  const before = json?.summary?.before_filtering, after = json?.summary?.after_filtering;
+  const fail = message => { throw new Error(`fastp did not produce a valid completed result: ${message}`); };
+  if (!before || !after || !json.filtering_result) fail("missing summary/filtering report.");
+  for (const [label, stats] of [["input", before], ["output", after]]) {
+    for (const key of ["total_reads", "total_bases"]) if (!Number.isSafeInteger(stats[key]) || stats[key] < 0) fail(`invalid ${label} ${key}.`);
+    if (!Number.isSafeInteger(stats.q30_bases) || stats.q30_bases < 0 || stats.q30_bases > stats.total_bases) fail(`invalid ${label} q30_bases.`);
+    if (paired && stats.total_reads % 2) fail(`incomplete ${label} read pair.`);
+    if (stats.total_bases > 0) for (const key of ["q30_rate", "gc_content"]) if (!Number.isFinite(stats[key]) || stats[key] < 0 || stats[key] > 1) fail(`invalid ${label} ${key}.`);
+  }
+  if (before.total_reads !== expected.records || before.total_bases !== expected.bases) fail("input counts disagree with validated FASTQ.");
+  if (after.total_reads > before.total_reads || after.total_bases > before.total_bases) fail("output exceeds input counts.");
+  if (json.filtering_result.passed_filter_reads !== after.total_reads) fail("retained-read counts disagree.");
+  return json;
+}
+
+export async function validateFastpFastqOutput(value, expectedReads, context = {}, expectedBases = null) {
+  if (typeof value !== "string") throw new Error("fastp did not produce the selected FASTQ file. Retry the run.");
+  if (expectedReads === 0) {
+    if (value !== "") throw new Error("fastp FASTQ output disagrees with zero retained reads.");
+    return value;
+  }
+  const counts = await validateFastqPreprocessSource({ text: value }, context, "fastp output");
+  if (counts.records !== expectedReads || expectedBases !== null && counts.bases !== expectedBases) throw new Error("fastp FASTQ output counts disagree with its completed report.");
+  return value;
+}
+
+export function rowsFromFastpJson(json, options, engineLabel, command) {
   const before = json?.summary?.before_filtering ?? {};
   const after = json?.summary?.after_filtering ?? {};
   const filtering = json?.filtering_result ?? {};
@@ -196,13 +353,14 @@ function rowsFromFastpJson(json, options, engineLabel, command) {
   const inputBases = Number(before.total_bases ?? 0);
   const outputBases = Number(after.total_bases ?? 0);
   const discardedReads = Math.max(0, inputReads - outputReads);
-  const beforeQ30 = Number(before.q30_rate ?? 0) * 100;
-  const afterQ30 = Number(after.q30_rate ?? 0) * 100;
+  const beforeQ30 = inputBases ? before.q30_bases / inputBases * 100 : NaN;
+  const afterQ30 = outputBases ? after.q30_bases / outputBases * 100 : NaN;
   const beforeGc = Number(before.gc_content ?? 0) * 100;
-  const afterGc = Number(after.gc_content ?? 0) * 100;
+  const afterGc = outputBases ? Number(after.gc_content) * 100 : NaN;
   const roundNumber = (value, digits = 3) => Number.isFinite(value) ? Number(value.toFixed(digits)) : "";
 
-  const summaryRows = [
+  const wanted = requestedFastqPreprocessOutputs(options);
+  const summaryRows = wanted.has("table") ? [
     { metric: "engine", value: engineLabel, unit: "", assessment: "local" },
     { metric: "read_layout", value: options.readLayout === "paired" ? "paired-end" : "single-end", unit: "", assessment: "" },
     { metric: "input_reads", value: inputReads, unit: "reads", assessment: "" },
@@ -210,10 +368,10 @@ function rowsFromFastpJson(json, options, engineLabel, command) {
     { metric: "discarded_reads", value: discardedReads, unit: "reads", assessment: discardedReads === 0 ? "none" : "review" },
     { metric: "input_bases", value: inputBases, unit: "bases", assessment: "" },
     { metric: "output_bases", value: outputBases, unit: "bases", assessment: "" },
-    { metric: "q30_before", value: roundNumber(beforeQ30, 3), unit: "%", assessment: beforeQ30 >= 80 ? "good" : "review" },
-    { metric: "q30_after", value: roundNumber(afterQ30, 3), unit: "%", assessment: afterQ30 >= 80 ? "good" : "review" },
-    { metric: "gc_before", value: roundNumber(beforeGc, 3), unit: "%", assessment: "" },
-    { metric: "gc_after", value: roundNumber(afterGc, 3), unit: "%", assessment: "" },
+    { metric: "q30_before", value: (Number.isFinite(beforeQ30) ? beforeQ30 : ""), unit: "%", assessment: beforeQ30 >= FASTQ_TRIM_Q30_GOOD_PERCENT ? "good" : "review" },
+    { metric: "q30_after", value: (Number.isFinite(afterQ30) ? afterQ30 : ""), unit: "%", assessment: !outputBases ? "unavailable" : afterQ30 >= FASTQ_TRIM_Q30_GOOD_PERCENT ? "good" : "review" },
+    { metric: "gc_before", value: (Number.isFinite(beforeGc) ? beforeGc : ""), unit: "%", assessment: "" },
+    { metric: "gc_after", value: (Number.isFinite(afterGc) ? afterGc : ""), unit: "%", assessment: !outputBases ? "unavailable" : "" },
     { metric: "too_short_reads", value: Number(filtering.too_short_reads ?? 0), unit: "reads", assessment: "" },
     { metric: "too_many_n_reads", value: Number(filtering.too_many_N_reads ?? filtering.too_many_n_reads ?? 0), unit: "reads", assessment: "" },
     { metric: "low_quality_reads", value: Number(filtering.low_quality_reads ?? 0), unit: "reads", assessment: "" },
@@ -221,9 +379,9 @@ function rowsFromFastpJson(json, options, engineLabel, command) {
     { metric: "maximum_low_quality_percent", value: options.maxLowQualityPercent, unit: "%", assessment: "" },
     { metric: "minimum_length", value: options.minimumLength, unit: "bases", assessment: "" },
     { metric: "maximum_n_count", value: options.maximumNCount, unit: "bases", assessment: "" }
-  ];
+  ] : [];
 
-  const report = [
+  const report = wanted.has("report") ? [
     options.readLayout === "paired" ? "FASTQ paired-end quality trimming report" : "FASTQ quality trimming report",
     "",
     `Engine: ${engineLabel}`,
@@ -234,9 +392,9 @@ function rowsFromFastpJson(json, options, engineLabel, command) {
     `Input bases: ${inputBases.toLocaleString()}`,
     `Output bases: ${outputBases.toLocaleString()}`,
     `Q30 before: ${roundNumber(beforeQ30, 2)}%`,
-    `Q30 after: ${roundNumber(afterQ30, 2)}%`,
+    `Q30 after: ${outputBases ? roundNumber(afterQ30, 2) + "%" : "unavailable (no retained bases)"}`,
     `GC before: ${roundNumber(beforeGc, 2)}%`,
-    `GC after: ${roundNumber(afterGc, 2)}%`,
+    `GC after: ${outputBases ? roundNumber(afterGc, 2) + "%" : "unavailable (no retained bases)"}`,
     "",
     "Settings",
     `Quality cutoff: Q${options.qualityCutoff}`,
@@ -248,10 +406,25 @@ function rowsFromFastpJson(json, options, engineLabel, command) {
     "Filter counts",
     `Too short: ${Number(filtering.too_short_reads ?? 0).toLocaleString()}`,
     `Too many N bases: ${Number(filtering.too_many_N_reads ?? filtering.too_many_n_reads ?? 0).toLocaleString()}`,
-    `Low quality: ${Number(filtering.low_quality_reads ?? 0).toLocaleString()}`
-  ].join("\n");
+    `Low quality: ${Number(filtering.low_quality_reads ?? 0).toLocaleString()}`,
+    "", "Interpretation",
+    fastqPreprocessInterpretation.sourceContract,
+    ...(options.trimTailLowQuality ? [fastqPreprocessInterpretation.tailMethod] : []),
+    fastqPreprocessInterpretation.filterRule,
+    ...(options.readLayout === "paired" ? [fastqPreprocessInterpretation.pairedRule] : []),
+    fastqPreprocessInterpretation.rateDefinitions,
+    fastqPreprocessInterpretation.preprocessingScope,
+    `Q30 table flags are heuristic: good at ≥${FASTQ_TRIM_Q30_GOOD_PERCENT}%; review below this threshold. Interpret in the experiment’s context.`
+  ].join("\n") : "";
 
   return { summaryRows, report, inputBases, outputBases, inputReads, outputReads };
+}
+
+async function cleanupFastpFiles(cli, paths) {
+  for (const path of paths) if (await cli.ls(path)) await cli.fs.unlink(path);
+  // Aioli keeps every mounted Blob in files. Clear it before rebuilding WORKERFS.
+  cli.files = [];
+  await cli.mount([]);
 }
 
 async function runFastp(source, options, context = {}) {
@@ -271,89 +444,98 @@ async function runFastp(source, options, context = {}) {
   if (paired && (!hasSource1 || !hasSource2)) {
     throw new Error("FASTQ Quality Trimmer paired-end mode requires both Read 1 and Read 2 FASTQ inputs.");
   }
-  if (!sourceFile && sourceText.length > options.maxInputBytes) {
+  if (!sourceFile && new Blob([sourceText]).size > options.maxInputBytes) {
     throw new Error(`FASTQ text is larger than the current ${options.maxInputBytes.toLocaleString()} byte browser-local processing limit.`);
   }
-  if (paired && !sourceFile2 && sourceText2.length > options.maxInputBytes) {
+  if (paired && !sourceFile2 && new Blob([sourceText2]).size > options.maxInputBytes) {
     throw new Error(`FASTQ Read 2 text is larger than the current ${options.maxInputBytes.toLocaleString()} byte browser-local processing limit.`);
   }
   requireBioWasmRuntime("FASTQ Quality Trimmer");
+  const limits = { ...options, materialize: true };
+  const preflight = paired
+    ? await validatePairedFastqPreprocessSources({ file: sourceFile, text: sourceText }, { file: sourceFile2, text: sourceText2 }, limits, context)
+    : await validateFastqPreprocessSource({ file: sourceFile, text: sourceText }, context, "FASTQ", limits);
   const cli = await getFastpCli();
   const runId = nextFastpRunId();
-  const sourceName = sourceFile?.name || "input.fastq";
-  const sourceName2 = sourceFile2?.name || "input_R2.fastq";
-  const inputName = `${runId}_${sourceName.replace(/[^A-Za-z0-9_.-]/gu, "_") || "input.fastq"}`;
-  const inputName2 = `${runId}_${sourceName2.replace(/[^A-Za-z0-9_.-]/gu, "_") || "input_R2.fastq"}`;
+  const inputName = `${runId}_R1.fastq`, inputName2 = `${runId}_R2.fastq`;
   const outputPath = `/shared/data/${runId}_trimmed.fastq`;
   const output2Path = `/shared/data/${runId}_trimmed_R2.fastq`;
   const jsonPath = `/shared/data/${runId}_fastp.json`;
   const htmlPath = `/shared/data/${runId}_fastp.html`;
-  const sourceData = sourceFile ?? new Blob([sourceText], { type: "text/plain" });
+  const sourceData = paired ? preflight.read1.blob : preflight.source.blob;
+  const normalizedBases = paired ? preflight.read1.normalizedBases + preflight.read2.normalizedBases : preflight.source.normalizedBases;
 
   context.reportProgress?.({ phase: "mounting-fastq", progress: 0.08 });
   const mounts = [{ name: inputName, data: sourceData }];
   if (paired) {
-    mounts.push({ name: inputName2, data: sourceFile2 ?? new Blob([sourceText2], { type: "text/plain" }) });
+    mounts.push({ name: inputName2, data: preflight.read2.blob });
   }
-  const mountedPaths = await cli.mount(mounts);
-  const inputPath = mountedPaths[0];
-  const input2Path = mountedPaths[1] ?? "";
-  context.throwIfCancelled?.();
+  const paths = [outputPath, output2Path, jsonPath, htmlPath, `/shared/data/${inputName}`, `/shared/data/${inputName2}`];
+  try {
+    const mountedPaths = await cli.mount(mounts);
+    const inputPath = mountedPaths[0];
+    const input2Path = mountedPaths[1] ?? "";
+    context.throwIfCancelled?.();
 
-  const args = buildFastpArgs(options, inputPath, outputPath, jsonPath, htmlPath, input2Path, output2Path);
-  const command = `fastp ${args.map((arg) => arg.startsWith("/shared/") ? arg.replace(/^\/shared\/data\//u, "") : arg).join(" ")}`.replace(/\s+/gu, " ").trim();
-  context.reportProgress?.({ phase: "running-fastp", progress: 0.42 });
-  const result = await cli.exec("fastp", args);
-  context.throwIfCancelled?.();
-  const error = fastpError(result?.stderr);
-  if (error) {
-    throw new Error(error);
-  }
+    const args = buildFastpArgs(options, inputPath, outputPath, jsonPath, htmlPath, input2Path, output2Path);
+    const command = `fastp ${args.map((arg) => arg.startsWith("/shared/") ? arg.replace(/^\/shared\/data\//u, "") : arg).join(" ")}`.replace(/\s+/gu, " ").trim();
+    context.reportProgress?.({ phase: "running-fastp", progress: 0.42 });
+    const result = await cli.exec("fastp", args);
+    context.throwIfCancelled?.();
+    const error = fastpError(result?.stderr);
+    if (error) {
+      throw new Error(error);
+    }
 
-  const jsonText = await cli.cat(jsonPath);
-  const json = JSON.parse(String(jsonText ?? "{}"));
-  const engineLabel = `fastp ${FASTP_VERSION}`;
-  const summarized = rowsFromFastpJson(json, options, engineLabel, command);
-  let fastq = "";
-  let read1Fastq = "";
-  let read2Fastq = "";
-  let interleavedFastq = "";
-  if (options.outputFormat === "fastq") {
-    context.reportProgress?.({ phase: "reading-trimmed-fastq", progress: 0.82 });
-    fastq = String(await cli.cat(outputPath) ?? "");
-  } else if (options.outputFormat === "read1-fastq") {
-    context.reportProgress?.({ phase: "reading-trimmed-r1-fastq", progress: 0.82 });
-    read1Fastq = String(await cli.cat(outputPath) ?? "");
-  } else if (options.outputFormat === "read2-fastq") {
-    context.reportProgress?.({ phase: "reading-trimmed-r2-fastq", progress: 0.82 });
-    read2Fastq = String(await cli.cat(output2Path) ?? "");
-  } else if (options.outputFormat === "interleaved-fastq") {
-    context.reportProgress?.({ phase: "reading-trimmed-paired-fastq", progress: 0.82 });
-    read1Fastq = String(await cli.cat(outputPath) ?? "");
-    read2Fastq = String(await cli.cat(output2Path) ?? "");
-    interleavedFastq = interleaveFastqText(read1Fastq, read2Fastq);
+    const jsonText = await cli.cat(jsonPath);
+    if (typeof jsonText !== "string") throw new Error("fastp did not produce its JSON report. Retry the run.");
+    let json;
+    try { json = JSON.parse(jsonText); } catch { throw new Error("fastp produced an unreadable JSON report. Retry the run."); }
+    validateFastpSummary(json, preflight, paired);
+    const engineLabel = `fastp ${FASTP_VERSION}`;
+    const summarized = rowsFromFastpJson(json, options, engineLabel, command);
+    let fastq = "";
+    let read1Fastq = "";
+    let read2Fastq = "";
+    let interleavedFastq = "";
+    const wanted = requestedFastqPreprocessOutputs(options);
+    if (!paired && wanted.has("fastq")) {
+      context.reportProgress?.({ phase: "reading-trimmed-fastq", progress: 0.82 });
+      fastq = await validateFastpFastqOutput(await cli.cat(outputPath), summarized.outputReads, context, summarized.outputBases);
+    }
+    if (paired && (wanted.has("read1Fastq") || wanted.has("interleavedFastq"))) read1Fastq = await validateFastpFastqOutput(await cli.cat(outputPath), summarized.outputReads / 2, context);
+    if (paired && (wanted.has("read2Fastq") || wanted.has("interleavedFastq"))) read2Fastq = await validateFastpFastqOutput(await cli.cat(output2Path), summarized.outputReads / 2, context);
+    if (paired && wanted.has("interleavedFastq")) interleavedFastq = interleaveFastqText(read1Fastq, read2Fastq);
+    return {
+      ...summarized,
+      fastq,
+      read1Fastq,
+      read2Fastq,
+      interleavedFastq,
+      engine: "fastp",
+      engineLabel,
+      command,
+      options,
+      warnings: [],
+      notes: normalizedBases ? [`Normalized ${normalizedBases.toLocaleString()} lowercase sequence letter(s) to uppercase for case-independent filtering.`] : [],
+      recordsProcessed: summarized.inputReads
+    };
+  } finally {
+    await cleanupFastpFiles(cli, paths);
   }
-  return {
-    ...summarized,
-    fastq,
-    read1Fastq,
-    read2Fastq,
-    interleavedFastq,
-    engine: "fastp",
-    engineLabel,
-    command,
-    options,
-    warnings: [],
-    recordsProcessed: summarized.inputReads
-  };
 }
 
 export async function preprocessFastq(source, rawOptions = {}, context = {}) {
   const options = normalizeFastqPreprocessOptions(rawOptions);
   const normalizedSource = typeof source === "string" ? { text: source } : source;
-  return runFastp(normalizedSource, options, context);
+  const previous = fastpRunQueue;
+  let release;
+  fastpRunQueue = new Promise(resolve => { release = resolve; });
+  await previous;
+  try { context.throwIfCancelled?.(); return await runFastp(normalizedSource, options, context); }
+  finally { release(); }
 }
 
 export function makeFastqPreprocessTable(summaryRows) {
-  return exportDelimitedTable(fastqPreprocessSummaryColumns, summaryRows);
+  return exportDelimitedTable(fastqPreprocessSummaryColumns.map(column => ({ ...column, label: column.id })), summaryRows);
 }

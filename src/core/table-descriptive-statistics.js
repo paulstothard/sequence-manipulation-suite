@@ -1,10 +1,12 @@
-import { findColumn, parseColumnList, parseDelimitedTable } from "./table.js";
+import { distinctColumnLabels, exportDelimitedTable, findColumnByLabel, parseColumnList, parseDelimitedTable } from "./table.js";
 import { studentTCdf } from "./hypothesis-tests.js";
 import {
+  binaryScale,
   countMissingOrNonnumeric,
   isStatisticsMissingValue,
   isNumericStatisticsColumn,
-  parseStatisticsNumber
+  parseStatisticsNumber,
+  sumAndMean
 } from "./statistics-utils.js";
 
 export const descriptiveStatisticsColumns = [
@@ -61,7 +63,11 @@ function quantile(sorted, probability) {
   const lower = Math.floor(index);
   const upper = Math.ceil(index);
   if (lower === upper) return sorted[lower];
-  return sorted[lower] + (sorted[upper] - sorted[lower]) * (index - lower);
+  const fraction = index - lower;
+  const difference = sorted[upper] - sorted[lower];
+  return Number.isFinite(difference)
+    ? sorted[lower] + difference * fraction
+    : sorted[lower] * (1 - fraction) + sorted[upper] * fraction;
 }
 
 function round(value, digits = 6) {
@@ -79,7 +85,7 @@ function trimmedMean(sorted, trimProportion = 0.1) {
   const trimCount = Math.floor(sorted.length * trimProportion);
   const trimmed = sorted.slice(trimCount, sorted.length - trimCount);
   if (trimmed.length === 0) return "";
-  return trimmed.reduce((sum, value) => sum + value, 0) / trimmed.length;
+  return sumAndMean(trimmed).mean;
 }
 
 function normalizeTrimPercent(value, warnings) {
@@ -143,18 +149,28 @@ export function summarizeDescriptiveStatistics(input, options = {}) {
     hasHeader: options.hasHeader !== false
   });
   const requestedColumns = parseColumnList(options.numericColumns);
-  const columns = requestedColumns.length > 0
-    ? requestedColumns.map((name) => findColumn(table.columns, name)).filter(Boolean)
+  const matchedColumns = requestedColumns.length > 0
+    ? requestedColumns.map((name) => findColumnByLabel(table.columns, name)).filter(Boolean)
     : table.columns.filter((column) => isNumericStatisticsColumn(table.rows, column.id));
+  const selectedIds = new Set();
+  const columns = matchedColumns.filter((column) => {
+    if (selectedIds.has(column.id)) return false;
+    selectedIds.add(column.id);
+    return true;
+  });
   const warnings = [...table.warnings];
+  if (columns.length < matchedColumns.length) {
+    warnings.push("Repeated requested columns were summarized once.");
+  }
   const trimPercent = normalizeTrimPercent(options.trimPercent, warnings);
   const trimProportion = trimPercent / 100;
-  if (requestedColumns.length > 0 && columns.length !== requestedColumns.length) {
+  if (requestedColumns.length > 0 && matchedColumns.length !== requestedColumns.length) {
     warnings.push("One or more requested numeric columns could not be found.");
   }
   if (columns.length === 0) {
     warnings.push("No numeric columns were available to summarize.");
   }
+  const outputLabels = new Map(distinctColumnLabels(table.columns).map(column => [column.id, column.label]));
   const rows = columns.map((column) => {
     const { values, missing, nonnumeric } = numericValues(table.rows, column.id);
     const missingDetail = countMissingOrNonnumeric(table.rows, column.id);
@@ -165,54 +181,70 @@ export function summarizeDescriptiveStatistics(input, options = {}) {
       warnings.push(`${column.label}: recognized ${missingDetail.missing} missing value(s) while treating this as a numeric column.`);
     }
     const count = values.length;
-    const mean = count > 0 ? values.reduce((sum, value) => sum + value, 0) / count : "";
+    const { total, mean } = sumAndMean(values);
     const selectedTrimmedMean = trimmedMean(values, trimProportion);
-    const total = count > 0 ? values.reduce((sum, value) => sum + value, 0) : "";
     const median = quantile(values, 0.5);
     const q1 = quantile(values, 0.25);
     const q3 = quantile(values, 0.75);
     const iqr = q1 !== "" && q3 !== "" ? q3 - q1 : "";
-    const mad = median !== ""
-      ? quantile(values.map((value) => Math.abs(value - median)).sort((a, b) => a - b), 0.5)
-      : "";
+    const unit = binaryScale(values);
+    const deviations = values.map(value => Math.abs(value - median)).sort((a, b) => a - b);
+    const mad = deviations.some(value => !Number.isFinite(value))
+      ? quantile(values.map(value => Math.abs(value / unit - median / unit)).sort((a, b) => a - b), 0.5) * unit
+      : quantile(deviations, 0.5);
     const min = count > 0 ? values[0] : "";
     const max = count > 0 ? values[count - 1] : "";
     const outlierCount = iqr !== ""
       ? values.filter((value) => value < q1 - 1.5 * iqr || value > q3 + 1.5 * iqr).length
       : "";
-    const sd = count > 1 ? sampleSd(values, mean) : "";
-    const se = count > 1 ? sd / Math.sqrt(count) : "";
-    const meanCiMargin = count > 1 ? tCriticalTwoSided(0.95, count - 1) * se : "";
-    const skewness = mean !== "" ? adjustedSkewness(values, mean) : "";
-    const excessKurtosis = mean !== "" ? fisherExcessKurtosis(values, mean) : "";
-    const cv = count > 1 && mean !== 0 ? (sd / Math.abs(mean)) * 100 : "";
-    return {
-      column: column.label,
+    // Center in scaled units before computing powers or restoring the input units.
+    const centered = values.map(value => value / unit - median / unit);
+    const center = sumAndMean(centered).mean;
+    const scaledSd = sampleSd(centered, center);
+    const scaledSe = count > 1 ? scaledSd / Math.sqrt(count) : "";
+    const scaledMargin = count > 1 ? tCriticalTwoSided(0.95, count - 1) * scaledSe : "";
+    const skewness = adjustedSkewness(centered, center);
+    const excessKurtosis = fisherExcessKurtosis(centered, center);
+    const cv = count > 1 && mean !== 0 ? (scaledSd / Math.abs(mean / unit)) * 100 : "";
+    const metrics = {
+      column: outputLabels.get(column.id),
       count,
       missing,
-      sum: round(total),
-      mean: round(mean),
-      trim_percent: round(trimPercent),
-      trimmed_mean: round(selectedTrimmedMean),
-      mean_ci_95_low: meanCiMargin !== "" ? round(mean - meanCiMargin) : "",
-      mean_ci_95_high: meanCiMargin !== "" ? round(mean + meanCiMargin) : "",
-      median: round(median),
-      sd: round(sd),
-      se: round(se),
-      skewness: round(skewness),
-      excess_kurtosis: round(excessKurtosis),
-      cv_percent: round(cv),
-      min: round(min),
-      q1: round(q1),
-      q3: round(q3),
-      max: round(max),
-      range: count > 0 ? round(max - min) : "",
-      iqr: round(iqr),
-      mad: round(mad),
+      sum: total,
+      mean: mean,
+      trim_percent: trimPercent,
+      trimmed_mean: selectedTrimmedMean,
+      mean_ci_95_low: scaledMargin !== "" ? (mean / unit - scaledMargin) * unit : "",
+      mean_ci_95_high: scaledMargin !== "" ? (mean / unit + scaledMargin) * unit : "",
+      median: median,
+      sd: count > 1 ? scaledSd * unit : "",
+      se: count > 1 ? scaledSe * unit : "",
+      skewness: skewness,
+      excess_kurtosis: excessKurtosis,
+      cv_percent: cv,
+      min: min,
+      q1: q1,
+      q3: q3,
+      max: max,
+      range: count > 0 ? max - min : "",
+      iqr: iqr,
+      mad: mad,
       outlier_count_iqr: outlierCount
     };
+    for (const [field, value] of Object.entries(metrics)) {
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        warnings.push(`${outputLabels.get(column.id)}: ${field} is outside the representable numeric range.`);
+        metrics[field] = "";
+      }
+    }
+    return metrics;
   });
   return { rows, warnings, sourceColumns: table.columns, sourceRows: table.rows, trimPercent };
+}
+
+function reportValue(value) {
+  if (value === "" || !Number.isFinite(value)) return "n/a";
+  return String(value !== 0 && Math.abs(value) < 1e-6 ? Number(value.toPrecision(6)) : round(value));
 }
 
 export function makeDescriptiveStatisticsReport(result) {
@@ -222,14 +254,11 @@ export function makeDescriptiveStatisticsReport(result) {
     `Method: sample standard deviation uses n - 1; SE is SD / sqrt(n); 95% mean confidence intervals use the t distribution; trimmed mean removes floor(n x ${round((result.trimPercent ?? 10) / 100, 4)}) values from each tail; skewness is adjusted Fisher-Pearson sample skewness; excess kurtosis is unbiased Fisher excess kurtosis; CV is SD / abs(mean) * 100; IQR outliers use Q1 - 1.5 x IQR and Q3 + 1.5 x IQR; MAD is the unscaled median absolute deviation from the median.`,
     "",
     ...result.rows.map((row) =>
-      `${row.column}: n=${row.count}, mean=${row.mean || "n/a"}, median=${row.median || "n/a"}, SD=${row.sd || "n/a"}, min=${row.min || "n/a"}, max=${row.max || "n/a"}`
+      `${row.column}: n=${row.count}, mean=${reportValue(row.mean)}, median=${reportValue(row.median)}, SD=${reportValue(row.sd)}, min=${reportValue(row.min)}, max=${reportValue(row.max)}`
     )
   ].join("\n").trimEnd() + "\n";
 }
 
 export function statisticsRowsToTsv(columns, rows) {
-  return [
-    columns.map((column) => column.id).join("\t"),
-    ...rows.map((row) => columns.map((column) => String(row[column.id] ?? "").replace(/\t/g, " ")).join("\t"))
-  ].join("\n");
+  return exportDelimitedTable(columns.map((column) => ({ ...column, label: column.id })), rows, "\t");
 }

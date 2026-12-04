@@ -1,4 +1,4 @@
-import { fastaHeaderRenameTableColumns } from "../../core/fasta-header-rename.js";
+import { FASTA_HEADER_NUMBERING, fastaHeaderRenameTableColumns } from "../../core/fasta-header-rename.js";
 import { WHOLE_FASTA_SCAN_NOTE } from "../fasta-input-policy.js";
 import { makeFastaSourceInputOptions } from "../fasta-source-options.js";
 
@@ -11,6 +11,7 @@ export const fastaHeaderRenameMetadata = {
   inputType: "FASTA records or one plain sequence",
   outputType: "Renamed FASTA, report, table",
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [
       { id: "input", kind: "text", mediaType: "text/plain" },
       { id: "sequenceRecords", kind: "sequence-records" }
@@ -19,7 +20,7 @@ export const fastaHeaderRenameMetadata = {
       { id: "primary", kind: "text", mediaType: "text/plain" },
       { id: "fasta", kind: "text", mediaType: "text/x-fasta" },
       { id: "report", kind: "text", mediaType: "text/plain" },
-      { id: "table", kind: "table", schema: "fasta-header-rename", columns: fastaHeaderRenameTableColumns },
+      { id: "table", kind: "table", outputFormat: "tsv", schema: "fasta-header-rename", columns: fastaHeaderRenameTableColumns },
       { id: "sequenceRecords", kind: "sequence-records" },
       { id: "warnings", kind: "warnings" }
     ]
@@ -64,7 +65,7 @@ export const fastaHeaderRenameMetadata = {
           label: "Regular expression flags",
           defaultValue: "g",
           visibleWhen: { option: "findMode", value: "regex" },
-          help: "Advanced JavaScript flags. Use g to replace every match and i for case-insensitive matching. Do not include slash delimiters."
+          help: "Blank uses g. Include g to replace every match; without g, only the first match in each header is replaced. Use i for case-insensitive matching."
         },
         {
           id: "regexHelpNote",
@@ -88,8 +89,8 @@ export const fastaHeaderRenameMetadata = {
         { value: "suffix", label: "Number suffix" }
       ]
     },
-    { id: "numberStart", type: "number", label: "First number", defaultValue: 1, min: 0, step: 1, visibleWhen: { option: "numberMode", value: ["prefix", "suffix"] } },
-    { id: "numberWidth", type: "number", label: "Number width", defaultValue: 3, min: 1, max: 12, step: 1, visibleWhen: { option: "numberMode", value: ["prefix", "suffix"] } },
+    { id: "numberStart", type: "number", label: "First number", ...FASTA_HEADER_NUMBERING.start, visibleWhen: { option: "numberMode", value: ["prefix", "suffix"] } },
+    { id: "numberWidth", type: "number", label: "Number width", ...FASTA_HEADER_NUMBERING.width, visibleWhen: { option: "numberMode", value: ["prefix", "suffix"] } },
     {
       type: "group",
       label: "Output format",
@@ -110,7 +111,7 @@ export const fastaHeaderRenameMetadata = {
     {
       id: "compressedInputNote",
       type: "note",
-      text: WHOLE_FASTA_SCAN_NOTE
+      text: `${WHOLE_FASTA_SCAN_NOTE} Indexed FASTA uses the sequence names in the FAI. Use paste/upload to rename full headers, including descriptions.`
     }
   ]
 };

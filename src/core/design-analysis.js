@@ -45,9 +45,12 @@ export function makeDesignAnalysisJson(tool, result, sourceOptions = {}) {
   // results. Internal Map indexes are recomputable and intentionally excluded.
   const inputFiles = Object.fromEntries(Object.entries(sourceOptions).filter(([, value]) => value && typeof value === "object" && typeof value.slice === "function" && Number.isFinite(value.size))
     .map(([key, file]) => [key, { name: file.name ?? "unnamed file", size: file.size, mediaType: file.type ?? "", lastModified: file.lastModified ?? null }]));
-  const referenceSequenceAvailability = (result.referenceScreen?.recordsSkipped ?? 0) > 0 || result.referenceRecords?.some(record => !record.sequence && (record.length ?? 0) > 0)
-    ? "Reference metadata only for skipped/indexed records; retain the original reference files to reproduce the search"
-    : "Normalized reference sequences embedded when supplied";
+  let referenceSequenceAvailability = "Normalized reference sequences embedded when supplied";
+  if ((result.referenceScreen?.recordsSkipped ?? 0) > 0 || result.referenceRecords?.some(record => !record.sequence && (record.length ?? 0) > 0)) {
+    referenceSequenceAvailability = "Reference metadata only for skipped/indexed records; retain the original reference files to reproduce the search";
+  } else if (result.referenceRecords?.length === 0) {
+    referenceSequenceAvailability = "No reference sequences embedded";
+  }
   return JSON.stringify({ schema: "sms3-design-analysis", schemaVersion: 1, tool, appVersion, analysisRevision: "2026-10-31", inputFiles, referenceSequenceAvailability, ...result }, (key, value) => {
     if (value instanceof Map || value instanceof Set || typeof value === "function") return undefined;
     if (typeof value === "number" && !Number.isFinite(value)) return "unlimited";

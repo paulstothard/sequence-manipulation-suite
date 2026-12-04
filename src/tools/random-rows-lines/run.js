@@ -29,6 +29,7 @@ export async function runRandomRowsLines(input, options = {}, context = {}) {
     },
     warnings: result.warnings,
     recordsProcessed: result.rows.length,
+    optionsUsed: { seed: result.seed },
     streams: {
       report: makeTextStream(report, "text/plain"),
       sampleTable: makeTableStream(randomRowsLinesColumns, result.rows, "random-rows-lines")

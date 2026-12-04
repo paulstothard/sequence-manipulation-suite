@@ -46,8 +46,8 @@ export function parseChecksumManifest(text, selectedAlgorithm) {
   for (const [index, raw] of source.split(/\r?\n/).entries()) {
     if (!raw.trim() || raw.startsWith("#")) continue;
     let name, checksum;
-    const bsd = raw.match(/^(MD5|SHA-?1|SHA-?256|SHA-?512) \((.*)\) = ([a-f\d]+)$/i);
-    const gnu = raw.match(/^(\\?)([a-f\d]+) ([ *])(.*)$/i);
+    const bsd = raw.match(/^(MD5|SHA-?1|SHA-?256|SHA-?512) \((.*)\) = ([a-f\d]+)$/is);
+    const gnu = raw.match(/^(\\?)([a-f\d]+) ([ *])(.*)$/is);
     if (bsd) {
       if (normalizeChecksumAlgorithm(bsd[1]) !== selectedAlgorithm) throw new Error(`Manifest line ${index + 1} uses a different algorithm. Choose ${bsd[1]}.`);
       [, , name, checksum] = bsd;

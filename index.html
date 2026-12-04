@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="sms3-tool-worker" content="./src/workers/tool-worker.bundle-JWM5BYCE.js" />
+    <meta name="sms3-tool-worker" content="./src/workers/tool-worker.bundle-QNRU5JBJ.js" />
     <title>SMS3</title>
     <link rel="icon" href="./favicon.ico?v=d01ac7d8c1b1" sizes="16x16 32x32 48x48" />
     <link rel="icon" href="./favicon-32x32.png?v=d01ac7d8c1b1" type="image/png" sizes="32x32" />
@@ -39,7 +39,7 @@
         }
       })();
     </script>
-    <link rel="stylesheet" href="./src/app/styles.bundle-PI5KB4FI.css" />
+    <link rel="stylesheet" href="./src/app/styles.bundle-JFTNUV5X.css" />
     <script>
       window.plausible = window.plausible || function () {
         (window.plausible.q = window.plausible.q || []).push(arguments);
@@ -197,7 +197,7 @@
                   <button id="markdownDownloadInput" type="button">Download .md</button>
                   <span id="markdownInputStatus" class="markdown-input-status">Choose a Markdown file, start a blank note, or load a saved draft. Click Run to open the editor.</span>
                 </div>
-                <textarea id="sequenceInput" spellcheck="false" wrap="off"></textarea>
+                <textarea id="sequenceInput" aria-labelledby="inputTitle" spellcheck="false" wrap="off"></textarea>
                 <div id="splitInputPanel" class="split-input-panel" hidden></div>
               </section>
 
@@ -646,7 +646,7 @@
     <script src="./src/vendor/observablehq-plot/plot.umd.min.js"></script>
     <script async src="./src/vendor/exceljs/exceljs.min.js"></script>
     <script async src="./src/vendor/3dmol/3Dmol-min.js"></script>
-    <script id="sms3AppLoader" type="module" data-app-module="./src/app/app.bundle-AG3LLYJC.js">
+    <script id="sms3AppLoader" type="module" data-app-module="./src/app/app.bundle-BKRLDP6Y.js">
       const loader = document.querySelector("#sms3AppLoader");
       const status = document.querySelector("#appStartupStatus");
       const retryButton = document.querySelector("#appStartupRetry");
@@ -665,10 +665,15 @@
 
       function setRetryCount(value) {
         try {
-          if (value > 0) sessionStorage.setItem(retryKey, String(value));
-          else sessionStorage.removeItem(retryKey);
+          if (value > 0) {
+            sessionStorage.setItem(retryKey, String(value));
+            return sessionStorage.getItem(retryKey) === String(value);
+          }
+          sessionStorage.removeItem(retryKey);
+          return true;
         } catch {
-          // The visible recovery control still works when session storage is unavailable.
+          // Retry only when its count survives reload; otherwise show recovery UI.
+          return false;
         }
       }
 
@@ -678,8 +683,7 @@
         document.documentElement.dataset.sms3Ready = "true";
       } catch (error) {
         console.error("SMS3 startup failed.", error);
-        if (getRetryCount() < 1) {
-          setRetryCount(1);
+        if (getRetryCount() < 1 && setRetryCount(1)) {
           if (status) {
             status.dataset.state = "retrying";
             status.querySelector("strong").textContent = "Retrying tool load…";

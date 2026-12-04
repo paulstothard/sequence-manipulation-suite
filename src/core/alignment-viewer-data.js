@@ -1,7 +1,10 @@
 import { makeDnaViewerData } from "./dna-viewer-data.js";
 import { readOptionalReferenceGenomeRegion } from "./optional-reference-genome.js";
 
+import { isVcfBreakendAllele, vcfRecordEnd } from "./vcf-genotype-table.js";
+
 export const MAX_VIEWER_REGION_SPAN = 1000000;
+export const SAM_VIEWER_BASE_LIMIT = 100000;
 
 function makeRegionNavigation(samResult, options, region = {}) {
   return {
@@ -10,9 +13,9 @@ function makeRegionNavigation(samResult, options, region = {}) {
     start: Number(region.start),
     end: Number(region.end),
     maxSpan: MAX_VIEWER_REGION_SPAN,
-    sourceMode: options.dataSourceMode === "indexed-bam" || (options.indexedBamFile && options.bamIndexFile)
-      ? "indexed-bam"
-      : "sam-text",
+    sourceMode: ["sam-text", "indexed-bam"].includes(options.dataSourceMode)
+      ? options.dataSourceMode
+      : options.indexedBamFile && options.bamIndexFile ? "indexed-bam" : "sam-text",
     references: (samResult?.referenceRows ?? []).map((row) => ({
       name: row.reference,
       length: Number(row.length) || 0
@@ -37,7 +40,7 @@ function previewReadSequence(sequence) {
 
 function matchesReferenceBase(base, genomicPosition, regionStart, referenceSequence) {
   const referenceBase = String(referenceSequence ?? "")[genomicPosition - regionStart]?.toUpperCase();
-  if (!referenceBase) return undefined;
+  if (!/^[ACGT]$/.test(referenceBase ?? "") || !/^[ACGT]$/i.test(String(base ?? ""))) return undefined;
   return String(base ?? "").toUpperCase() === referenceBase;
 }
 
@@ -46,11 +49,11 @@ function makeAlignedReadBase(entry) {
   return matchesReference === undefined ? base : entry;
 }
 
-export function mapReadBasesToReference(row, regionStart, regionEnd, referenceSequence = "") {
+export function mapReadBasesToReference(row, regionStart, regionEnd, referenceSequence = "", maxBases = Infinity) {
   const readSequence = String(row.read_sequence ?? "").toUpperCase();
   const cigar = String(row.cigar ?? "").trim();
   const rowStart = Number(row.start);
-  if (!readSequence || !Number.isFinite(rowStart)) {
+  if (!Number.isFinite(rowStart)) {
     return {
       alignedReadBases: [],
       insertionSummary: "",
@@ -59,25 +62,14 @@ export function mapReadBasesToReference(row, regionStart, regionEnd, referenceSe
     };
   }
   if (!cigar || cigar === "*") {
-    const alignedReadBases = Array.from(readSequence, (base, index) => makeAlignedReadBase({
-      position: rowStart + index - regionStart + 1,
-      genomicPosition: rowStart + index,
-      base,
-      op: "M",
-      matchesReference: matchesReferenceBase(base, rowStart + index, regionStart, referenceSequence)
-    })).filter((base) => base.genomicPosition >= regionStart && base.genomicPosition <= regionEnd);
-    return {
-      alignedReadBases,
-      insertionSummary: "",
-      deletionSummary: "",
-      clippedBaseSummary: ""
-    };
+    return { alignedReadBases: [], insertionSummary: "", deletionSummary: "", clippedBaseSummary: "" };
   }
 
   const alignedReadBases = [];
   const insertions = [];
   const deletions = [];
   const clipped = [];
+  let baseDetailsOmitted = false;
   let referencePosition = rowStart;
   let queryIndex = 0;
   const regex = /(\d+)([MIDNSHP=X])/g;
@@ -86,29 +78,41 @@ export function mapReadBasesToReference(row, regionStart, regionEnd, referenceSe
     const length = Number.parseInt(match[1], 10);
     const op = match[2];
     if ("M=X".includes(op)) {
-      for (let offset = 0; offset < length; offset += 1) {
+      const visibleStart = Math.max(0, regionStart - referencePosition);
+      const visibleEnd = Math.max(visibleStart, Math.min(length, regionEnd - referencePosition + 1, readSequence.length - queryIndex));
+      const retainedEnd = Math.min(visibleEnd, visibleStart + Math.max(0, maxBases - alignedReadBases.length));
+      if (retainedEnd < visibleEnd) baseDetailsOmitted = true;
+      for (let offset = visibleStart; offset < retainedEnd; offset += 1) {
         const genomicPosition = referencePosition + offset;
         if (genomicPosition >= regionStart && genomicPosition <= regionEnd) {
-          alignedReadBases.push(makeAlignedReadBase({
-            position: genomicPosition - regionStart + 1,
-            genomicPosition,
-            base: readSequence[queryIndex + offset] || "N",
-            op,
-            matchesReference: matchesReferenceBase(readSequence[queryIndex + offset] || "N", genomicPosition, regionStart, referenceSequence)
-          }));
+          const storedBase = readSequence[queryIndex + offset];
+          if (storedBase) {
+            const base = storedBase === "=" ? referenceSequence[genomicPosition - regionStart]?.toUpperCase() || "=" : storedBase;
+            alignedReadBases.push(makeAlignedReadBase({
+              position: genomicPosition - regionStart + 1,
+              genomicPosition,
+              base,
+              op,
+              matchesReference: storedBase === "=" ? true : matchesReferenceBase(base, genomicPosition, regionStart, referenceSequence)
+            }));
+          }
         }
       }
       referencePosition += length;
       queryIndex += length;
     } else if (op === "I") {
       const inserted = readSequence.slice(queryIndex, queryIndex + length);
-      insertions.push(`after ${Math.max(rowStart - 1, referencePosition - 1)}: ${inserted || `${length} bases`}`);
+      insertions.push(`after ${Math.max(rowStart - 1, referencePosition - 1)}: ${previewReadSequence(inserted) || `${length} bases`}`);
       queryIndex += length;
     } else if (op === "D" || op === "N") {
       const label = op === "D" ? "deletion" : "skipped region";
       deletions.push(`${label} ${referencePosition}-${referencePosition + length - 1}`);
       if (op === "D") {
-        for (let offset = 0; offset < length; offset += 1) {
+        const visibleStart = Math.max(0, regionStart - referencePosition);
+        const visibleEnd = Math.max(visibleStart, Math.min(length, regionEnd - referencePosition + 1));
+        const retainedEnd = Math.min(visibleEnd, visibleStart + Math.max(0, maxBases - alignedReadBases.length));
+        if (retainedEnd < visibleEnd) baseDetailsOmitted = true;
+        for (let offset = visibleStart; offset < retainedEnd; offset += 1) {
           const genomicPosition = referencePosition + offset;
           if (genomicPosition >= regionStart && genomicPosition <= regionEnd) {
             alignedReadBases.push({
@@ -124,7 +128,7 @@ export function mapReadBasesToReference(row, regionStart, regionEnd, referenceSe
       referencePosition += length;
     } else if (op === "S") {
       const bases = readSequence.slice(queryIndex, queryIndex + length);
-      clipped.push(`soft-clipped ${bases || `${length} bases`}`);
+      clipped.push(`soft-clipped ${previewReadSequence(bases) || `${length} bases`}`);
       queryIndex += length;
     } else if (op === "H") {
       clipped.push(`hard-clipped ${length} bases`);
@@ -136,7 +140,8 @@ export function mapReadBasesToReference(row, regionStart, regionEnd, referenceSe
     alignedReadBases,
     insertionSummary: insertions.join("; "),
     deletionSummary: deletions.join("; "),
-    clippedBaseSummary: clipped.join("; ")
+    clippedBaseSummary: clipped.join("; "),
+    baseDetailsOmitted
   };
 }
 
@@ -145,6 +150,10 @@ function classifyVariant(row) {
   const alts = String(row.alt ?? "").split(",");
   if (alts.length > 1) return "multi-allelic";
   const alt = alts[0] ?? "";
+  if (isVcfBreakendAllele(alt)) return "breakend";
+  if (/^<.+>$/.test(alt)) return "symbolic variant";
+  if (alt === "*") return "spanning deletion";
+  if (alt === ".") return "reference";
   if (ref.length === 1 && alt.length === 1) return "SNV";
   if (ref.length === alt.length) return "MNV";
   if (ref.length < alt.length) return "insertion";
@@ -162,19 +171,19 @@ function makeVariantItems(vcfRows = [], { reference, start, end, span }) {
     .map((row) => {
       const position = Number(row.pos);
       if (row.chrom !== reference || !Number.isFinite(position)) return null;
-      const refLength = Math.max(1, String(row.ref ?? "").length);
+      const recordEnd = vcfRecordEnd(row);
       const localStart = position - start + 1;
-      const localEnd = localStart + refLength - 1;
+      const localEnd = recordEnd - start + 1;
       if (localEnd < 1 || localStart > span) return null;
       return {
         start: Math.max(1, localStart),
         end: Math.min(span, localEnd),
-        length: refLength,
+        length: recordEnd - position + 1,
         label: makeVariantLabel(row),
         name: makeVariantLabel(row),
         type: classifyVariant(row),
         genomicPosition: position,
-        genomicCoordinates: `${row.chrom}:${position}-${position + refLength - 1}`,
+        genomicCoordinates: `${row.chrom}:${position}-${recordEnd}`,
         variantId: row.id && row.id !== "." ? row.id : "",
         refAllele: row.ref,
         altAllele: row.alt,
@@ -188,8 +197,10 @@ function makeVariantItems(vcfRows = [], { reference, start, end, span }) {
     .sort((left, right) => left.start - right.start || left.end - right.end || String(left.label).localeCompare(String(right.label)));
 }
 
-function makeAlignmentItems(rows = [], { start, end, span, referenceSequence }) {
-  return rows
+function makeAlignmentItems(rows = [], { start, end, span, referenceSequence }, warnings = []) {
+  let remainingBases = SAM_VIEWER_BASE_LIMIT;
+  let limitedReads = 0;
+  const items = rows
     .map((row) => {
       const rowStart = Number(row.start);
       const rowEnd = Number(row.end);
@@ -198,7 +209,9 @@ function makeAlignmentItems(rows = [], { start, end, span, referenceSequence }) 
       const localEnd = rowEnd - start + 1;
       if (localEnd < 1 || localStart > span) return null;
       const strandType = row.strand === "-" ? "reverse alignment" : "forward alignment";
-      const readDetails = mapReadBasesToReference(row, start, end, referenceSequence);
+      const readDetails = mapReadBasesToReference(row, start, end, referenceSequence, remainingBases);
+      remainingBases -= readDetails.alignedReadBases.length;
+      if (readDetails.baseDetailsOmitted) limitedReads += 1;
       return {
         start: Math.max(1, localStart),
         end: Math.min(span, localEnd),
@@ -223,12 +236,14 @@ function makeAlignmentItems(rows = [], { start, end, span, referenceSequence }) 
         templateLength: row.template_length,
         readGroup: row.read_group,
         sample: row.sample,
-        status: row.status,
+        status: readDetails.baseDetailsOmitted ? `${row.status}; read-base overlay limited` : row.status,
         source: "SAM/BAM alignment"
       };
     })
     .filter(Boolean)
     .sort((left, right) => left.start - right.start || left.end - right.end || String(left.label).localeCompare(String(right.label)));
+  if (limitedReads) warnings.push(`Viewer read-base overlays are limited to ${SAM_VIEWER_BASE_LIMIT.toLocaleString('en-US')} aligned/deletion positions; ${limitedReads.toLocaleString('en-US')} alignment(s) have partial or omitted overlays. CIGAR spans and coverage calculations are retained.`);
+  return items;
 }
 
 export async function makeAlignmentViewerData({
@@ -278,7 +293,7 @@ export async function makeAlignmentViewerData({
     end,
     span,
     referenceSequence: effectiveReferenceSequence
-  });
+  }, warnings);
   const variantItems = makeVariantItems(vcfRows, { reference, start, end, span });
   if (vcfRows.length > 0 && variantItems.length === 0) {
     warnings.push(`VCF records were supplied, but no variants overlapped ${reference}:${start}-${end}.`);

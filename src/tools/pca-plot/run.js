@@ -1,3 +1,4 @@
+import { normalizePcaPlotOptions } from "./options.js";
 import {
   makePcaPlot,
   pcaLoadingColumns,
@@ -12,12 +13,15 @@ import { makeTableStream, makeTextStream, makeToolResult } from "../../core/work
 const OUTPUT_FORMATS = new Set(["svg", "scores-tsv", "loadings-tsv", "variance-tsv", "report"]);
 
 export async function runPcaPlot(input, options = {}, context = {}) {
+  const requestedOptions = options;
+  options = normalizePcaPlotOptions(options);
   context.reportProgress?.({ phase: "calculating-pca", progress: 0.1 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
+  context.throwIfCancelled?.();
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "svg";
-  const result = makePcaPlot(input, options);
+  const result = makePcaPlot(input, requestedOptions);
   const scoreTsv = pcaScoresToTsv(result.rows);
   const loadingTsv = pcaLoadingsToTsv(result.loadingRows);
   const varianceTsv = pcaVarianceToTsv(result.varianceRows);
@@ -34,6 +38,8 @@ export async function runPcaPlot(input, options = {}, context = {}) {
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({
     output,
+    optionsUsed: { ...options, ...result.optionsUsed, outputFormat },
+    optionsUsedIsComplete: true,
     download: {
       filename: outputFormat === "report"
         ? "pca-plot.txt"

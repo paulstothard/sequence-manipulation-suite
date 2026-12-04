@@ -25,34 +25,23 @@ function normalizeForCompare(value, caseSensitive) {
   return caseSensitive ? value : value.toLowerCase();
 }
 
-function parseNumber(value) {
-  const number = Number(String(value).trim());
-  return Number.isFinite(number) ? number : null;
+// Compare decimal magnitudes without rounding identifiers or expanding exponents.
+function numericKey(value) {
+  let text = value.trim();
+  if (/^0(?:x[0-9a-f]+|b[01]+|o[0-7]+)$/i.test(text)) text = BigInt(text).toString();
+  const match = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+  if (!match || !(match[2] || match[3])) return null;
+  const fraction = match[3] ?? "";
+  const digits = (match[2] + fraction).replace(/^0+/, "");
+  const sign = !digits ? 0 : match[1] === "-" ? -1 : 1;
+  return { sign, power: BigInt(match[4] ?? 0) + BigInt(digits.length - fraction.length), digits: digits.replace(/0+$/, "") };
 }
 
-function compareItems(left, right, sortMode, caseSensitive) {
-  if (sortMode === "numeric") {
-    const leftNumber = parseNumber(left);
-    const rightNumber = parseNumber(right);
-    if (leftNumber !== null && rightNumber !== null && leftNumber !== rightNumber) {
-      return leftNumber - rightNumber;
-    }
-    if (leftNumber !== null && rightNumber === null) {
-      return -1;
-    }
-    if (leftNumber === null && rightNumber !== null) {
-      return 1;
-    }
-  }
-
-  return normalizeForCompare(left, caseSensitive).localeCompare(
-    normalizeForCompare(right, caseSensitive),
-    undefined,
-    {
-      numeric: sortMode === "natural",
-      sensitivity: caseSensitive ? "variant" : "base"
-    }
-  );
+function numericCompare(a, b) {
+  if (a.sign !== b.sign) return a.sign - b.sign;
+  if (a.sign === 0) return 0;
+  if (a.power !== b.power) return a.sign * (a.power < b.power ? -1 : 1);
+  return a.sign * (a.digits < b.digits ? -1 : a.digits > b.digits ? 1 : 0);
 }
 
 function splitItems(input, splitMode) {
@@ -123,17 +112,12 @@ export const lineListCountColumns = [
 export function processLineList(input, options = {}, context = {}) {
   const warnings = [];
   const splitMode = options.splitMode ?? "lines";
-  const operation = options.operation ?? "clean";
+  if (options.operation !== undefined) throw new Error("Choose the current duplicate, sort and output settings for Line / List Cleaner.");
   const caseSensitive = options.caseSensitive === true;
   const sortMode = options.sortMode ?? "natural";
   const sortDirection = options.sortDirection === "desc" ? "desc" : "asc";
-  const legacyOperation = ["sort", "unique", "sort-unique", "count"].includes(operation);
-  const removeDuplicates = options.removeDuplicates === true ||
-    operation === "unique" ||
-    operation === "sort-unique";
-  const sortItems = options.sortItems === true ||
-    operation === "sort" ||
-    operation === "sort-unique";
+  const removeDuplicates = options.removeDuplicates !== false;
+  const sortItems = options.sortItems !== false;
 
   context.throwIfCancelled?.();
   const rawItems = splitItems(input, splitMode);
@@ -141,10 +125,20 @@ export function processLineList(input, options = {}, context = {}) {
   const originalItemCount = rawItems.length;
   const normalizedItemCount = items.length;
   let sortChecks = 0;
-  const cancellableCompare = (left, right) => {
-    sortChecks += 1;
-    checkCancellation(context, sortChecks);
-    return compareItems(left, right, sortMode, caseSensitive);
+  const collator = new Intl.Collator(undefined, { numeric: sortMode === "natural", sensitivity: caseSensitive ? "variant" : "accent" });
+  const keys = new Map();
+  const keyFor = value => {
+    if (!keys.has(value)) keys.set(value, numericKey(value));
+    return keys.get(value);
+  };
+  const cancellableCompare = (left, right, direction = 1) => {
+    checkCancellation(context, ++sortChecks);
+    if (sortMode === "numeric") {
+      const a = keyFor(left), b = keyFor(right);
+      if (a && b) return direction * numericCompare(a, b);
+      if (a || b) return a ? -1 : 1;
+    }
+    return direction * collator.compare(left, right);
   };
   const countRows = countItems(items, caseSensitive, context)
     .sort((left, right) => {
@@ -161,20 +155,10 @@ export function processLineList(input, options = {}, context = {}) {
   }
 
   if (sortItems) {
-    items = [...items].sort(cancellableCompare);
+    items = [...items].sort((left, right) => cancellableCompare(left, right, sortDirection === "desc" ? -1 : 1));
   }
 
-  if (operation === "count") {
-    items = countRows.map((row) => `${row.item}\t${row.count}`);
-  }
-
-  if (sortDirection === "desc" && sortItems && operation !== "count") {
-    items = [...items].reverse();
-  }
-
-  const output = operation === "count"
-    ? ["item\tcount", ...items].join("\n")
-    : makeDelimitedOutput(items, options.joinMode ?? "lines");
+  const output = makeDelimitedOutput(items, options.joinMode ?? "lines");
 
   return {
     output,
@@ -185,14 +169,13 @@ export function processLineList(input, options = {}, context = {}) {
       originalItemCount,
       normalizedItemCount,
       blankItemsRemoved: originalItemCount - normalizedItemCount,
-      outputItemCount: operation === "count" ? countRows.length : items.length
+      outputItemCount: items.length
     },
     settings: {
       removeDuplicates,
       sortItems,
       sortMode,
-      sortDirection,
-      legacyOperation
+      sortDirection
     }
   };
 }

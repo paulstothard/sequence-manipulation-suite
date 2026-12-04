@@ -1,9 +1,9 @@
 import {
   makeViolinPlot,
-  plotRowsToTsv,
   violinDensityColumns,
   violinSummaryColumns
 } from "../../core/plot-tools.js";
+import { exportDelimitedTable } from "../../core/table.js";
 import { makeTableStream, makeToolResult } from "../../core/workflow.js";
 
 const OUTPUT_FORMATS = new Set(["svg", "density-tsv", "summary-tsv"]);
@@ -15,13 +15,12 @@ export async function runViolinPlot(input, options = {}, context = {}) {
 
   const result = makeViolinPlot(input, options);
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "svg";
-  const densityTsv = plotRowsToTsv(violinDensityColumns, result.densityRows);
-  const summaryTsv = plotRowsToTsv(violinSummaryColumns, result.summaries);
-  const output = outputFormat === "density-tsv"
-    ? densityTsv
-    : outputFormat === "summary-tsv"
-      ? summaryTsv
-      : result.svg;
+  const density = outputFormat === "density-tsv";
+  const columns = density ? violinDensityColumns : violinSummaryColumns;
+  const output = outputFormat === "svg" ? result.svg : exportDelimitedTable(
+    columns.map(column => ({ id: column.id, label: column.id })),
+    density ? result.densityRows : result.summaries, "\t"
+  );
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({
@@ -37,6 +36,7 @@ export async function runViolinPlot(input, options = {}, context = {}) {
         : "text/tab-separated-values;charset=utf-8"
     },
     warnings: result.warnings,
+    optionsUsed: { ...options, ...result.roles, outputFormat },
     recordsProcessed: result.table.rows.length,
     streams: {
       densityTable: makeTableStream(violinDensityColumns, result.densityRows, "violin-density"),

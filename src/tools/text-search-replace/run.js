@@ -1,7 +1,8 @@
 import {
   runTextSearchReplaceCore,
   summarizeTextSearchReplace,
-  textSearchMatchColumns
+  textSearchMatchColumns,
+  textSearchDefaults
 } from "../../core/text-search-replace.js";
 import { exportDelimitedTable } from "../../core/table.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
@@ -31,7 +32,7 @@ export function runTextSearchReplace(input, options = {}, context = {}) {
   const report = summarizeTextSearchReplace(
     result,
     OPERATION_LABELS[result.operation] ?? "Search text",
-    options.searchMode === "regex" ? "regex" : "plain"
+    options.searchMode ?? textSearchDefaults.searchMode
   );
   const tsv = exportDelimitedTable(textSearchMatchColumns, result.rows, "\t");
   const output = outputFormat === "report" ? report : outputFormat === "tsv" ? tsv : result.output;

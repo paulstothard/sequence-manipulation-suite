@@ -1,4 +1,4 @@
-import { exportDelimitedTable, parseDelimitedTable } from "./table.js";
+import { distinctColumnLabels, aggregateTableNumbers, exportDelimitedTable, parseDelimitedTable } from "./table.js";
 
 export const tableSummaryColumns = [
   { id: "column", label: "Column", type: "string" },
@@ -83,7 +83,7 @@ function parseIsoDate(value) {
     return null;
   }
   const timestamp = Date.parse(`${text}T00:00:00Z`);
-  if (!Number.isFinite(timestamp)) {
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString().slice(0, 10) !== text) {
     return null;
   }
   return text;
@@ -125,12 +125,18 @@ function quantile(sortedValues, probability) {
   return sortedValues[lower] * (1 - weight) + sortedValues[upper] * weight;
 }
 
-function sampleSd(values, mean) {
-  if (values.length < 2) {
-    return "";
-  }
-  const sumSquares = values.reduce((sum, value) => sum + (value - mean) ** 2, 0);
-  return Math.sqrt(sumSquares / (values.length - 1));
+function sampleSd(sorted) {
+  if (sorted.length < 2) return "";
+  const first = sorted[0], last = sorted.at(-1);
+  if (first === last) return 0;
+  const range = last - first;
+  const scale = Number.isFinite(range) ? range : Math.max(Math.abs(first), Math.abs(last));
+  const scaled = Number.isFinite(range)
+    ? sorted.map(value => (value - first) / scale)
+    : sorted.map(value => value / scale);
+  const mean = aggregateTableNumbers(scaled, "mean");
+  const squares = scaled.reduce((total, value) => total + (value - mean) ** 2, 0);
+  return Math.sqrt(squares / (scaled.length - 1)) * scale;
 }
 
 function formatTopValues(values, maxTopValues) {
@@ -179,11 +185,15 @@ function summarizeColumn(column, rows, options) {
 
   if (type === "integer" || type === "number") {
     const numericValues = values.map(Number).sort((left, right) => left - right);
-    const mean = numericValues.reduce((sum, value) => sum + value, 0) / numericValues.length;
+    const mean = aggregateTableNumbers(numericValues, "mean");
+    const sd = sampleSd(numericValues);
+    if (sd !== "" && !Number.isFinite(sd)) {
+      options.warnings.push(`Standard deviation for "${column.label}" exceeded the numeric range and was left blank.`);
+    }
     return {
       ...base,
       mean: roundNumber(mean),
-      sd: roundNumber(sampleSd(numericValues, mean)),
+      sd: roundNumber(sd),
       min: roundNumber(numericValues[0]),
       q1: roundNumber(quantile(numericValues, 0.25)),
       median: roundNumber(quantile(numericValues, 0.5)),
@@ -235,10 +245,11 @@ export function summarizeTableProfile(input, options = {}) {
     };
   }
 
-  const summaryRows = parsed.columns.map((column) => summarizeColumn(column, parsed.rows, {
+  const summaryRows = distinctColumnLabels(parsed.columns).map((column) => summarizeColumn(column, parsed.rows, {
     missingSet,
     trimCells,
-    maxTopValues
+    maxTopValues,
+    warnings
   }));
   const missingCells = summaryRows.reduce((sum, row) => sum + row.missing_count, 0);
   const numericColumns = summaryRows.filter((row) => row.inferred_type === "number" || row.inferred_type === "integer").length;

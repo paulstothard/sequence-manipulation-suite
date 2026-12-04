@@ -25,8 +25,7 @@ function parseEditorDocument(text) {
     validateImageState(doc.source.image);
     validateImageState(doc.state.image);
     const tool = imageToolId(doc.state.image.mode);
-    if (doc.source.image.mode !== doc.state.image.mode || (doc.tool !== 'text-table-to-image' && doc.tool !== tool)) fail();
-    doc.tool = tool;
+    if (doc.source.image.mode !== doc.state.image.mode || doc.tool !== tool) fail();
   }
   if (["svg-editor","image-annotator"].includes(doc.tool)) validateGraphicDocument(doc);
   if (doc.tool === "aligned-sequence-viewer") validateAlignedSequenceDocument(doc);
@@ -59,7 +58,7 @@ function parseEditorDocument(text) {
       const trace = traces[index];
       if (!trace || typeof edit.bases !== "string" || edit.bases.length !== trace.baseCalls.length || /[^ACGTRYSWKMBDHVN]/i.test(edit.bases)) fail();
       if (!Number.isInteger(edit.clipStart) || !Number.isInteger(edit.clipEnd) || edit.clipStart < 1 || edit.clipEnd > trace.baseCalls.length || edit.clipStart > edit.clipEnd) fail();
-      if (edit.excludeClippedBases !== undefined && typeof edit.excludeClippedBases !== "boolean") fail();
+      if (typeof edit.excludeClippedBases !== "boolean") throw new Error("The Sanger document is missing a valid clipped-base export setting.");
     }
   }
   if (doc.tool === "workflow" && !Array.isArray(doc.state.workflow?.steps)) fail();
@@ -111,11 +110,7 @@ function store(tool, value) {
   });
 }
 async function readEditorRecovery(tool) {
-  let doc = await store(tool);
-  if (!doc && ['text-to-image', 'table-to-image'].includes(tool)) {
-    const legacy = await store('text-table-to-image');
-    if (legacy && imageToolId(legacy.state?.image?.mode) === tool) doc = legacy;
-  }
+  const doc = await store(tool);
   return doc ? parseEditorDocument(JSON.stringify(doc)) : null;
 }
 // One current recovery document per editor; shared history stays bounded in memory.

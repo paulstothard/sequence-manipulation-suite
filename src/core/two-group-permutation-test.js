@@ -1,8 +1,8 @@
 import { isolateSvgStyles } from "./svg-style-scope.js";
 import { resolveRandom, randomInteger } from "./random-sequence.js";
-import { findColumn, parseDelimitedTable } from "./table.js";
+import { exportDelimitedTable, findColumn, parseDelimitedTable } from "./table.js";
 import { escapeXml } from "./plot-renderer.js";
-import { isNumericStatisticsColumn, parseStatisticsNumber } from "./statistics-utils.js";
+import { binaryScale, chooseTwoStatisticsGroups, explicitStatisticsColumn, isNumericStatisticsColumn, parseStatisticsNumber, sumAndMean } from "./statistics-utils.js";
 import { effectiveToolLimit } from "./tool-limit-policy.js";
 import {
   makePublicationPlotStyle,
@@ -37,10 +37,6 @@ function asNumber(value) {
   return parseStatisticsNumber(value);
 }
 
-function mean(values) {
-  return values.reduce((sum, value) => sum + value, 0) / values.length;
-}
-
 function median(values) {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
@@ -51,14 +47,7 @@ function statistic(valuesA, valuesB, statisticName) {
   if (statisticName === "median-difference") {
     return median(valuesA) - median(valuesB);
   }
-  return mean(valuesA) - mean(valuesB);
-}
-
-function chooseGroups(groups, options = {}) {
-  const names = [...groups.keys()];
-  const groupA = options.groupA && groups.has(options.groupA) ? options.groupA : names[0];
-  const groupB = options.groupB && groups.has(options.groupB) ? options.groupB : names.find((name) => name !== groupA);
-  return { groupA, groupB };
+  return sumAndMean(valuesA).mean - sumAndMean(valuesB).mean;
 }
 
 function numericGroups(table, valueColumn, groupColumn) {
@@ -71,7 +60,8 @@ function numericGroups(table, valueColumn, groupColumn) {
       skipped += 1;
       continue;
     }
-    groups.set(group, [...(groups.get(group) ?? []), value]);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(value);
   }
   return { groups, skipped };
 }
@@ -87,14 +77,15 @@ function combinationCount(n, k) {
   return Math.round(result);
 }
 
-function* combinations(n, k, start = 0, prefix = []) {
-  if (prefix.length === k) {
-    yield prefix;
-    return;
-  }
-  const remaining = k - prefix.length;
-  for (let index = start; index <= n - remaining; index += 1) {
-    yield* combinations(n, k, index + 1, [...prefix, index]);
+function* combinations(n, k) {
+  const indexes = Array.from({ length: k }, (_, i) => i);
+  while (true) {
+    yield indexes;
+    let i = k - 1;
+    while (i >= 0 && indexes[i] === n - k + i) i -= 1;
+    if (i < 0) return;
+    indexes[i] += 1;
+    for (let j = i + 1; j < k; j += 1) indexes[j] = indexes[j - 1] + 1;
   }
 }
 
@@ -118,7 +109,9 @@ function shuffledIndexes(count, selectedCount, random) {
 }
 
 function round(value, digits = 6) {
-  return Number.isFinite(value) ? Number(value.toFixed(digits)) : "";
+  if (!Number.isFinite(value)) return "";
+  const rounded = Number(value.toFixed(digits));
+  return rounded === 0 && value !== 0 ? Number(value.toPrecision(digits)) : rounded;
 }
 
 function niceCountStep(maxCount, targetTickCount = 4) {
@@ -144,7 +137,7 @@ function makeHistogram(...args) {
   return isolateSvgStyles(makeHistogramUnscoped(...args));
 }
 
-function makeHistogramUnscoped(values, observed, title = "Permutation null distribution") {
+function makeHistogramUnscoped(values, observed, unit = 1, title = "Permutation null distribution") {
   const width = 760;
   const height = 450;
   const margin = { top: 94, right: 34, bottom: 66, left: 78 };
@@ -156,8 +149,8 @@ function makeHistogramUnscoped(values, observed, title = "Permutation null distr
     return `<svg xmlns="http://www.w3.org/2000/svg" ${publicationSvgAttributes(emptyStyle)} viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeXml(title)}" data-sms3-publication-theme="default" data-grid-lines="hidden"><style>${publicationPlotCss(emptyStyle)}</style><rect width="${width}" height="${height}" fill="${SMS3_PLOT_THEME.surface}"/><text class="title" x="24" y="40">${escapeXml(title)}</text><text class="note" x="24" y="80">No permutation values were available.</text></svg>`;
   }
   const style = makePublicationPlotStyle(width, height);
-  let rawMin = Math.min(...finite, observed);
-  let rawMax = Math.max(...finite, observed);
+  let rawMin = finite.reduce((min, value) => Math.min(min, value), observed);
+  let rawMax = finite.reduce((max, value) => Math.max(max, value), observed);
   let min = rawMin;
   let max = rawMax;
   if (min === max) {
@@ -189,12 +182,12 @@ function makeHistogramUnscoped(values, observed, title = "Permutation null distr
     const x1 = x(bin.start);
     const x2 = x(bin.end);
     const barY = y(bin.count);
-    return `<rect class="permutation-histogram-bar" data-sms3-inspection-highlight="shade" x="${x1.toFixed(2)}" y="${barY.toFixed(2)}" width="${Math.max(1, x2 - x1 - 1).toFixed(2)}" height="${(margin.top + plotHeight - barY).toFixed(2)}" fill="${SMS3_PLOT_THEME.categorical[4]}"><title>${escapeXml(`${round(bin.start, 4)} to ${round(bin.end, 4)}: ${bin.count} permuted statistic${bin.count === 1 ? "" : "s"}`)}</title></rect>`;
+    return `<rect class="permutation-histogram-bar" data-sms3-inspection-highlight="shade" x="${x1.toFixed(2)}" y="${barY.toFixed(2)}" width="${Math.max(1, x2 - x1 - 1).toFixed(2)}" height="${(margin.top + plotHeight - barY).toFixed(2)}" fill="${SMS3_PLOT_THEME.categorical[4]}"><title>${escapeXml(`${round(bin.start * unit, 4)} to ${round(bin.end * unit, 4)}: ${bin.count} permuted statistic${bin.count === 1 ? "" : "s"}`)}</title></rect>`;
   }).join("");
   const ticks = Array.from({ length: 5 }, (_, index) => rawMin + ((rawMax - rawMin) * index) / 4);
   const tickMarks = ticks.map((tick) => {
     const tickX = x(tick);
-    return `<line class="axis-tick" x1="${tickX.toFixed(2)}" y1="${margin.top + plotHeight}" x2="${tickX.toFixed(2)}" y2="${margin.top + plotHeight + style.tickLength}"/><text class="tick" x="${tickX.toFixed(2)}" y="${margin.top + plotHeight + style.tickLength + style.bodyFontSize + 4}" text-anchor="middle">${escapeXml(round(tick, 3))}</text>`;
+    return `<line class="axis-tick" x1="${tickX.toFixed(2)}" y1="${margin.top + plotHeight}" x2="${tickX.toFixed(2)}" y2="${margin.top + plotHeight + style.tickLength}"/><text class="tick" x="${tickX.toFixed(2)}" y="${margin.top + plotHeight + style.tickLength + style.bodyFontSize + 4}" text-anchor="middle">${escapeXml(round(tick * unit, 3))}</text>`;
   }).join("");
   const yTickMarks = yAxis.ticks.map((tick) => {
     const tickY = y(tick);
@@ -209,7 +202,7 @@ function makeHistogramUnscoped(values, observed, title = "Permutation null distr
   <line class="axis" x1="${margin.left}" y1="${margin.top + plotHeight}" x2="${margin.left + plotWidth}" y2="${margin.top + plotHeight}"/>
   <line class="axis" x1="${margin.left}" y1="${margin.top}" x2="${margin.left}" y2="${margin.top + plotHeight}"/>
   ${bars}
-  <line class="observed" data-observed-statistic-marker="true" x1="${observedX.toFixed(2)}" y1="${margin.top}" x2="${observedX.toFixed(2)}" y2="${margin.top + plotHeight}" stroke-width="${style.dataStrokeWidth}"><title>${escapeXml(`Observed statistic: ${round(observed, 6)}`)}</title></line>
+  <line class="observed" data-observed-statistic-marker="true" x1="${observedX.toFixed(2)}" y1="${margin.top}" x2="${observedX.toFixed(2)}" y2="${margin.top + plotHeight}" stroke-width="${style.dataStrokeWidth}"><title>${escapeXml(`Observed statistic: ${round(observed * unit, 6)}`)}</title></line>
   <text class="tick observed" x="${observedX.toFixed(2)}" y="${margin.top - 8}" text-anchor="middle">observed</text>
   ${tickMarks}
   <text class="label" x="${margin.left + plotWidth / 2}" y="${height - 16}" text-anchor="middle">Permuted statistic</text>
@@ -232,7 +225,7 @@ function makeReport(result) {
     `Group column: ${row.group_column}`,
     `Groups: ${row.group_a} (n=${row.n_a}) vs ${row.group_b} (n=${row.n_b})`,
     `Statistic: ${row.statistic_name}`,
-    `Observed statistic: ${row.observed_statistic}`,
+    `Observed statistic: ${round(row.observed_statistic)}`,
     `Permutations: ${row.permutations}`,
     `P value: ${row.p_value}`,
     `Method: ${row.method}`,
@@ -250,31 +243,43 @@ export function runTwoGroupPermutationTest(input, options = {}, context = {}) {
   });
   warnings.push(...table.warnings);
   const valueColumn =
-    findColumn(table.columns, options.valueColumn) ??
+    explicitStatisticsColumn(table.columns, options.valueColumn, "Value") ??
     findColumn(table.columns, "value") ??
     table.columns.find((column) => isNumericStatisticsColumn(table.rows, column.id));
   const groupColumn =
-    findColumn(table.columns, options.groupColumn) ??
+    explicitStatisticsColumn(table.columns, options.groupColumn, "Group") ??
     findColumn(table.columns, "group") ??
     findColumn(table.columns, "treatment") ??
     table.columns.find((column) => column.id !== valueColumn?.id && column.type !== "number");
   if (!valueColumn || !groupColumn) {
-    return { table, warnings: [...warnings, "A numeric value column and a group column are required."], resultRows: [], nullRows: [], report: "", svg: "" };
+    warnings.push("A numeric value column and a group column are required.");
+    return { table, warnings, resultRows: [], nullRows: [], report: makeReport({ warnings }), svg: makeHistogram([], 0) };
   }
   const grouped = numericGroups(table, valueColumn, groupColumn);
   if (grouped.skipped > 0) {
     warnings.push(`Skipped ${grouped.skipped} row(s) with missing group labels or nonnumeric values.`);
   }
-  const { groupA, groupB } = chooseGroups(grouped.groups, options);
+  const { groupA, groupB } = chooseTwoStatisticsGroups(grouped.groups, options);
   const valuesA = grouped.groups.get(groupA) ?? [];
   const valuesB = grouped.groups.get(groupB) ?? [];
   if (valuesA.length < 1 || valuesB.length < 1) {
-    return { table, warnings: [...warnings, "Two groups with at least one numeric observation each are required."], resultRows: [], nullRows: [], report: "", svg: "" };
+    warnings.push("Two groups with at least one numeric observation each are required.");
+    return { table, warnings, resultRows: [], nullRows: [], report: makeReport({ warnings }), svg: makeHistogram([], 0) };
   }
   const statisticName = options.statistic === "median-difference" ? "median difference" : "mean difference";
   const statisticId = options.statistic === "median-difference" ? "median-difference" : "mean-difference";
-  const observed = statistic(valuesA, valuesB, statisticId);
-  const combined = [...valuesA, ...valuesB];
+  // A common change of origin and units preserves all label permutations.
+  const raw = [...valuesA, ...valuesB];
+  const unit = binaryScale(raw);
+  let min = Infinity;
+  let max = -Infinity;
+  for (const value of raw) {
+    min = Math.min(min, value);
+    max = Math.max(max, value);
+  }
+  const origin = (min > 0 ? min : max < 0 ? max : 0) / unit;
+  const combined = raw.map(value => value / unit - origin);
+  const observed = statistic(combined.slice(0, valuesA.length), combined.slice(valuesA.length), statisticId);
   const groupSize = valuesA.length;
   const possible = combinationCount(combined.length, groupSize);
   const maxExact = effectiveToolLimit(options, "maxExactPermutations", Math.max(1, Number.parseInt(options.maxExactPermutations ?? 10000, 10) || 10000));
@@ -302,7 +307,19 @@ export function runTwoGroupPermutationTest(input, options = {}, context = {}) {
       }
     }
   }
-  const extreme = nullValues.filter((value) => Math.abs(value) >= Math.abs(observed) - 1e-12).length;
+  const restoreUnits = value => {
+    const restored = value * unit;
+    if (!Number.isFinite(restored) || (restored === 0 && value !== 0)) {
+      throw new Error("A permutation statistic is outside the representable numeric range. Rescale the measurements and run the test again.");
+    }
+    return restored;
+  };
+  const observedInUnits = restoreUnits(observed);
+  const nullInUnits = nullValues.map(restoreUnits);
+  const observedMagnitude = Math.abs(observed);
+  // Include numerical ties without imposing an absolute tolerance in the input's units.
+  const cutoff = observedMagnitude - observedMagnitude * (8 * Number.EPSILON);
+  const extreme = nullValues.filter((value) => Math.abs(value) >= cutoff).length;
   const pValue = useExact ? extreme / nullValues.length : (extreme + 1) / (nullValues.length + 1);
   const method = useExact ? "exact enumeration" : "seeded random permutation";
   const resultRow = {
@@ -314,7 +331,7 @@ export function runTwoGroupPermutationTest(input, options = {}, context = {}) {
     n_a: valuesA.length,
     n_b: valuesB.length,
     statistic_name: statisticName,
-    observed_statistic: round(observed),
+    observed_statistic: observedInUnits,
     permutations: nullValues.length,
     p_value: round(pValue),
     method,
@@ -323,9 +340,9 @@ export function runTwoGroupPermutationTest(input, options = {}, context = {}) {
       ? "The permutation p value is below 0.05 for the selected groups."
       : "The permutation p value is not below 0.05 for the selected groups."
   };
-  const nullRows = nullValues.map((value, index) => ({
+  const nullRows = nullInUnits.map((value, index) => ({
     permutation: index + 1,
-    statistic: round(value)
+    statistic: value
   }));
   const result = {
     table,
@@ -334,15 +351,12 @@ export function runTwoGroupPermutationTest(input, options = {}, context = {}) {
     resultRows: [resultRow],
     nullRows,
     report: "",
-    svg: makeHistogram(nullValues, observed)
+    svg: makeHistogram(nullValues, observed, unit)
   };
   result.report = makeReport(result);
   return result;
 }
 
 export function rowsToTsv(columns, rows) {
-  return [
-    columns.map((column) => column.id).join("\t"),
-    ...rows.map((row) => columns.map((column) => String(row[column.id] ?? "").replaceAll("\t", " ")).join("\t"))
-  ].join("\n") + "\n";
+  return exportDelimitedTable(columns.map(column => ({ ...column, label: column.id })), rows, "\t");
 }

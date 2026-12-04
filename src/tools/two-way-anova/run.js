@@ -11,12 +11,16 @@ export async function runTwoWayAnovaTool(input, options = {}, context = {}) {
   context.reportProgress?.({ phase: "fitting-two-way-anova", progress: 0.1 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
+  context.throwIfCancelled?.();
 
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "result-tsv";
   const result = runTwoWayAnova(input, options);
-  const report = result.report ?? "Two-Way ANOVA\nNo test result was calculated.\n";
-  const tsv = twoWayAnovaRowsToTsv(result.rows);
-  const output = outputFormat === "report" ? report : tsv;
+  context.throwIfCancelled?.();
+  await context.yieldIfNeeded?.();
+  context.throwIfCancelled?.();
+
+  const report = result.report ?? ["Two-Way ANOVA", "No test result was calculated.", ...result.warnings].join("\n") + "\n";
+  const output = outputFormat === "report" ? report : twoWayAnovaRowsToTsv(result.rows);
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({

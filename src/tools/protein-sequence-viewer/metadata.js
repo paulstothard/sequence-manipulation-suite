@@ -17,6 +17,7 @@ export const proteinSequenceViewerMetadata = {
   workerModule: "../tools/protein-sequence-viewer/run.js",
   workerExport: "runProteinSequenceViewer",
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [
       { id: "input", kind: "text", mediaType: "text/plain" },
       { id: "sequenceRecords", kind: "sequence-records", alphabet: "protein" }

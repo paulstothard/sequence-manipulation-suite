@@ -1,4 +1,5 @@
 import {
+  regressionDefaultRoles,
   multipleLinearRegressionCoefficientColumns,
   multipleLinearRegressionFitColumns,
   multipleLinearRegressionModelColumns
@@ -8,6 +9,7 @@ export const multipleLinearRegressionMetadata = {
   id: "multiple-linear-regression",
   name: "Multiple Linear Regression",
   category: "Statistics",
+  inputRecordUnit: "row",
   tags: ["table", "CSV", "TSV", "Excel", "plot", "statistics"],
   summary: "Fit an ordinary least-squares model for one numeric response and multiple numeric predictors.",
   inputType: "CSV, TSV, or Excel table",
@@ -52,7 +54,7 @@ export const multipleLinearRegressionMetadata = {
           id: "responseColumn",
           type: "text",
           label: "Response column",
-          defaultValue: "yield_ng",
+          defaultValue: regressionDefaultRoles.responseColumn,
           suggestionsFrom: "table-numeric-columns",
           help: "The numeric outcome to model. Blank, NA, N/A, null, and - values are excluded row-wise before fitting."
         },
@@ -60,7 +62,7 @@ export const multipleLinearRegressionMetadata = {
           id: "predictorColumns",
           type: "text",
           label: "Predictor columns",
-          defaultValue: "input_ng,fragment_kb,gc_percent",
+          defaultValue: regressionDefaultRoles.predictorColumns,
           suggestionsFrom: "table-numeric-columns",
           help: "Enter one or more numeric predictor columns separated by commas. The browser tool refuses more than 12 predictors."
         },
@@ -68,7 +70,7 @@ export const multipleLinearRegressionMetadata = {
           id: "labelColumn",
           type: "text",
           label: "Row labels",
-          defaultValue: "sample_id",
+          defaultValue: regressionDefaultRoles.labelColumn,
           suggestionsFrom: "table-columns",
           help: "Labels are used in fitted/residual output and residual-plot tooltips."
         }
@@ -86,9 +88,9 @@ export const multipleLinearRegressionMetadata = {
       label: "Output format",
       options: [
         { id: "outputFormat", type: "radio", label: "Format", defaultValue: "coefficient-tsv", choices: [
-          { showcase: false, value: "coefficient-tsv", label: "Coefficient table" },
-          { showcase: false, value: "model-tsv", label: "Model summary table" },
-          { showcase: false, value: "fit-tsv", label: "Fitted/residual table" },
+          { showcase: false, value: "coefficient-tsv", label: "Coefficient table", resultView: { kind: "table", streamId: "coefficientTable" } },
+          { showcase: false, value: "model-tsv", label: "Model summary table", resultView: { kind: "table", streamId: "modelTable" } },
+          { showcase: false, value: "fit-tsv", label: "Fitted/residual table", resultView: { kind: "table", streamId: "fitTable" } },
           { showcase: "residual-plot", value: "residual-plot-svg", label: "Residual plot" },
           { showcase: false, value: "report", label: "Summary report" }
         ] }

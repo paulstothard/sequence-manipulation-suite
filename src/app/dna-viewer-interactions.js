@@ -214,11 +214,11 @@ export function getViewerTrackItems(track, state) {
   return items.filter((item) => !hidden.has(getViewerItemTypeKey(item)));
 }
 
-export function getViewerFeatureTypeStyle(item, fallback = "#2563eb") {
-  const stroke = getViewerFeatureTypeColor(item, fallback);
+export function getViewerFeatureTypeStyle(item, fallback = "#2563eb", categoryColors, fillOpacity = 0.18) {
+  const stroke = getViewerFeatureTypeColor(item, fallback, categoryColors);
   return {
     stroke,
-    fill: colorWithAlpha(stroke, 0.18) || colorWithAlpha(fallback, 0.18) || "#dbeafe"
+    fill: colorWithAlpha(stroke, fillOpacity) || colorWithAlpha(fallback, fillOpacity) || "#dbeafe"
   };
 }
 
@@ -243,6 +243,7 @@ export function makeViewerItemTargetDetails(item = {}) {
     referenceCoordinates: item.referenceCoordinates,
     percentIdentity: item.percentIdentity,
     mismatches: item.mismatches,
+    editDistance: item.editDistance,
     gaps: item.gaps,
     vectorConfidence: item.vectorConfidence,
     variantId: item.variantId,
@@ -771,7 +772,7 @@ export function renderRangePanel(panel, range, actions = {}) {
   rangeRows.className = "dna-viewer-selection-details dna-viewer-range-details";
   if (range.ready) {
     for (const [label, value] of [
-      ["Forward range", range.label],
+      [actions.windowRelativeCoordinates ? "Window-relative range" : "Forward range", range.label],
       ["Length", `${Number(range.length).toLocaleString()} ${actions.unitLabel || "bp"}`],
       ["Wraps origin", range.wraps ? "yes" : "no"]
     ]) {
@@ -786,8 +787,8 @@ export function renderRangePanel(panel, range, actions = {}) {
   const buttons = document.createElement("div");
   buttons.className = "dna-viewer-selection-actions";
   if (range.ready) {
-    addAction(buttons, "Copy coordinates", () => actions.copyCoordinates?.(), true);
-    addAction(buttons, actions.copySequenceLabel || "Copy forward DNA", () => actions.copyForwardDna?.(), true);
+    addAction(buttons, actions.windowRelativeCoordinates ? "Copy window-relative coordinates" : "Copy coordinates", () => actions.copyCoordinates?.(), true);
+    addAction(buttons, actions.copySequenceLabel || "Copy forward DNA", () => actions.copyForwardDna?.(), actions.showSequence !== false);
     if (actions.showReverseComplement !== false) {
       addAction(buttons, "Copy reverse complement", () => actions.copyReverseComplement?.(), true);
     }
@@ -844,7 +845,7 @@ export function renderSelectionPanel(panel, target, actions = {}) {
 
   const rows = document.createElement("dl");
   rows.className = "dna-viewer-selection-details";
-  for (const [label, value] of makeDetailRows(target)) {
+  for (const [label, value] of makeDetailRows(target, actions)) {
     if (value === undefined || value === null || value === "") continue;
     const term = document.createElement("dt");
     term.textContent = label;
@@ -856,8 +857,13 @@ export function renderSelectionPanel(panel, target, actions = {}) {
   const featureSequences = actions.featureSequenceControls?.(target);
   const buttons = document.createElement("div");
   buttons.className = "dna-viewer-selection-actions";
-  addAction(buttons, "Copy coordinates", () => actions.copyText?.(formatCoordinates(target)), Boolean(target.position || target.start || target.end));
-  addAction(buttons, "Copy sequence", () => actions.copySequence?.(target), !featureSequences && Boolean(target.start || target.end || target.position));
+  const genomicCoordinates = actions.windowRelativeCoordinates && target.genomicCoordinates;
+  const coordinateButtonLabel = actions.coordinateCopyLabel || (genomicCoordinates ? "Copy genomic coordinates"
+    : actions.windowRelativeCoordinates ? "Copy window-relative coordinates" : "Copy coordinates");
+  addAction(buttons, coordinateButtonLabel, () => actions.copyText?.(genomicCoordinates || formatCoordinates(target)),
+    Boolean(genomicCoordinates || target.position || target.start || target.end));
+  addAction(buttons, "Copy sequence", () => actions.copySequence?.(target),
+    actions.showSequence !== false && !featureSequences && Boolean(target.start || target.end || target.position));
   const translation = getSelectionTranslation(target);
   const canCopyTranslation = !featureSequences && (actions.canCopyTranslation
     ? actions.canCopyTranslation(target, translation)
@@ -1063,10 +1069,17 @@ function addAction(container, label, handler, enabled) {
   container.append(button);
 }
 
+// Hover is an identification summary. The selection panel keeps original values.
+function compactHoverValue(value, limit = 160) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  const characters = Array.from(text);
+  return characters.length > limit ? `${characters.slice(0, limit - 1).join("")}…` : text;
+}
+
 export function makeTooltipText(target) {
   switch (target.kind) {
     case "search-result":
-      return target.label || `Search result ${formatCoordinates(target)}`;
+      return compactHoverValue(target.label) || `Search result ${formatCoordinates(target)}`;
     case "coordinate":
       return `Coordinate ${Number(target.position).toLocaleString()}`;
     case "restriction-site":
@@ -1079,7 +1092,7 @@ export function makeTooltipText(target) {
       if (target.cdsResidueIndex) return [target.label || 'CDS', target.aminoAcid === '*' ? `Stop after residue ${target.cdsResidueIndex - 1}` : `${target.aminoAcid}${target.cdsResidueIndex}`,
         target.codon, `bases ${target.cdsPositions.join(', ')}`, target.cdsSplitCodon ? 'split codon across CDS segments' : ''].filter(Boolean).join(' | ');
       return [
-        target.label || target.type || "Feature",
+        compactHoverValue(target.label || target.type || "Feature"),
         target.modelRegion || (target.featureType && target.featureType !== target.label ? `Type: ${target.featureType}` : ""),
         target.genomicCoordinates || `coordinates ${formatCoordinates(target)}`,
         target.strand ? `${target.strand} strand` : "",
@@ -1096,19 +1109,20 @@ export function makeTooltipText(target) {
 
 export function makeTooltipDetailRows(target) {
   if (!["interval", "search-result"].includes(target?.kind)) return [];
-  // Descriptions explain generic annotations such as misc_feature. Keep the
-  // original values intact, including repeated qualifiers and punctuation.
-  const rows = normalizeViewerDetailRows(target.details);
-  if (target.note && !rows.some(([key]) => key.toLowerCase() === "note")) rows.push(["Note", target.note]);
-  const priority = ["product", "note", "description", "function", "gene", "locus_tag", "db_xref"];
-  const redundant = new Set(["genome", "feature type", "location", "translation"]);
-  return rows.filter(([key]) => !redundant.has(key.toLowerCase())).sort(([a], [b]) => {
-    const rank = key => {
-      const index = priority.indexOf(key.toLowerCase());
-      return index < 0 ? priority.length : index;
-    };
-    return rank(a) - rank(b);
-  });
+  const details = normalizeViewerDetailRows(target.details);
+  const detail = label => details.find(([key]) => key.toLowerCase() === label)?.[1];
+  const localLocation = detail("local location");
+  const genomicStrand = target.genomicStrand || detail("genomic strand");
+  return [
+    // The main interval summary already includes the genomic (or local) range.
+    [localLocation ? "Local location" : "Viewer coordinates", localLocation ||
+      (target.genomicCoordinates || target.kind === "search-result" ? formatCoordinates(target) : "")],
+    ["Genomic coordinates", target.kind === "search-result" ? target.genomicCoordinates : ""],
+    ["Genomic strand", genomicStrand !== target.strand ? genomicStrand : ""],
+    ["Partial feature", detail("partial feature")],
+    ["Details", "Click feature or press Enter in viewer"]
+  ].filter(([, value]) => value !== undefined && value !== null && value !== "")
+    .map(([key, value]) => [key, compactHoverValue(value)]);
 }
 
 function makeTitle(target) {
@@ -1123,7 +1137,7 @@ function makeTitle(target) {
   }
 }
 
-export function makeDetailRows(target) {
+export function makeDetailRows(target, options = {}) {
   const rawType = target.type || target.kind;
   const genericFeatureType = target.featureType &&
     ["feature", "features", "integron components"].includes(
@@ -1147,6 +1161,7 @@ export function makeDetailRows(target) {
     ["Reference coordinates", target.referenceCoordinates],
     ["Percent identity", target.percentIdentity],
     ["Mismatches", target.mismatches],
+    ["Edit distance", target.editDistance],
     ["Gaps", target.gaps],
     ["Confidence", target.vectorConfidence],
     ["Variant ID", target.variantId],
@@ -1195,7 +1210,7 @@ export function makeDetailRows(target) {
     ["Product size", target.productSize],
     ["Cut after base", target.kind === "restriction-site" ? formatRestrictionCut(target) : undefined],
     ["Recognition coordinates", target.kind === "restriction-site" ? formatRestrictionRecognitionCoordinates(target) : undefined],
-    ["Coordinates", formatCoordinates(target)],
+    [options.windowRelativeCoordinates ? "Window-relative coordinates" : "Coordinates", formatCoordinates(target)],
     ["Strand", target.strand],
     ["Frame", target.frame],
     ["Translation table", target.translationTable],

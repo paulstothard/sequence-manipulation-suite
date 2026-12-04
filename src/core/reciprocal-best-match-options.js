@@ -1,14 +1,14 @@
 import { effectiveToolLimit, normalizeDisabledToolLimitIds } from './tool-limit-policy.js';
 import { PAIRWISE_ALIGNMENT_ENGINES } from './pairwise-alignment.js';
 
-const COMMON = Object.freeze({ separator:'---', minSharedKmers:1, topCandidatesPerProtein:5, maxPairwiseAlignments:500, maxProteinsPerProteome:500, minIdentityPercent:0, minCoveragePercent:0, nearTiePercent:5, verificationEngine:PAIRWISE_ALIGNMENT_ENGINES.seqAlign, alignmentMode:'local', matchScore:5, similarScore:1, mismatchScore:-4, gapOpen:10, gapExtend:1, outputFormat:'reciprocal-tsv' });
+const COMMON = Object.freeze({ separator:'---', minSharedKmers:1, topCandidatesPerProtein:5, maxPairwiseAlignments:500, maxProteinsPerProteome:500, minIdentityPercent:0, minCoveragePercent:0, nearTiePercent:5, verificationEngine:PAIRWISE_ALIGNMENT_ENGINES.seqAlign, alignmentMode:'local', gapOpen:10, gapExtend:1, outputFormat:'reciprocal-tsv' });
 export const RECIPROCAL_DEFAULTS = Object.freeze({
- 'dna-rna':Object.freeze({...COMMON,kmerSize:11,maxSequenceLength:10000}),
- protein:Object.freeze({...COMMON,kmerSize:4,maxSequenceLength:1500})
+ 'dna-rna':Object.freeze({...COMMON,matchScore:5,similarScore:1,mismatchScore:-4,kmerSize:11,maxSequenceLength:10000}),
+ protein:Object.freeze({...COMMON,scoringMatrix:'blosum62',kmerSize:4,maxSequenceLength:1500})
 });
-const COMMON_RULES = { minSharedKmers:[0,10000,true],topCandidatesPerProtein:[1,50,true],maxPairwiseAlignments:[1,10000,true],maxProteinsPerProteome:[1,5000,true],maxSequenceLength:[10,20000,true],minIdentityPercent:[0,100],minCoveragePercent:[0,100],nearTiePercent:[0,100],matchScore:[-100,100],similarScore:[-100,100],mismatchScore:[-100,100],gapOpen:[0.1,100],gapExtend:[0.01,50] };
+const COMMON_RULES = { minSharedKmers:[0,10000,true],topCandidatesPerProtein:[1,50,true],maxPairwiseAlignments:[1,10000,true],maxProteinsPerProteome:[1,5000,true],maxSequenceLength:[10,20000,true],minIdentityPercent:[0,100],minCoveragePercent:[0,100],nearTiePercent:[0,100],gapOpen:[0.1,100],gapExtend:[0.01,50] };
 export const RECIPROCAL_NUMBER_RULES = Object.freeze({
- 'dna-rna':Object.freeze({...COMMON_RULES,kmerSize:[4,100,true]}),
+ 'dna-rna':Object.freeze({...COMMON_RULES,matchScore:[-100,100],similarScore:[-100,100],mismatchScore:[-100,100],kmerSize:[4,100,true]}),
  protein:Object.freeze({...COMMON_RULES,kmerSize:[2,8,true]})
 });
 export const RECIPROCAL_OUTPUT_FORMATS = Object.freeze(['report','reciprocal-tsv','candidates-tsv','unmatched-tsv','heatmap-svg']);

@@ -1387,7 +1387,7 @@ export default {
       "id": "dbsnp",
       "name": "dbSNP",
       "homepage": "https://www.ncbi.nlm.nih.gov/snp/",
-      "documentation": "https://www.ncbi.nlm.nih.gov/snp/docs/",
+      "documentation": "https://www.ncbi.nlm.nih.gov/snp/docs/entrez_help/",
       "get": [],
       "send": [
         "variant"

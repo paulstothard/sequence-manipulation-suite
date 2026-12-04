@@ -1,4 +1,9 @@
-import { vcfInfoTagColumns } from "../../core/vcf-genotype-table.js";
+import {
+  vcfInfoTagColumns,
+  VCF_EXTRACTOR_DEFAULT_MAX_VARIANTS,
+  VCF_EXTRACTOR_MAX_VARIANTS
+} from "../../core/vcf-genotype-table.js";
+import { makeVcfExtractorLimitOptions } from "../../core/vcf-extractor-limits.js";
 import { makeOptionalReferenceGenomeOptionGroup } from "../reference-genome-options.js";
 import {
   VCF_GENOTYPE_VIEWER_MAX_RECORDS,
@@ -10,16 +15,19 @@ export const vcfGenotypeTableMetadata = {
   name: "VCF Extractor",
   category: "High-Throughput Sequencing",
   tags: ["table", "VCF", "coordinates", "format conversion"],
-  summary: "Extract VCF header definitions, sample names, variant tables, split-INFO tables, region-filtered genotype tables, Excel workbooks, or variant region viewer data.",
+  summary: "Extract VCF definitions, sample names, variants or per-sample genotypes as tables, reports, workbooks or a variant region viewer. Scan VCF/VCF.GZ or query a local indexed VCF.GZ region.",
+  whenToUse: "Inspect VCF annotations and sample calls, extract a reference interval, or export selected VCF fields for a spreadsheet or downstream workflow.",
+  citations: [{ text: "Variant Call Format specification (VCF 4.5). https://samtools.github.io/hts-specs/VCFv4.5.pdf" }],
   inputType: "VCF text, VCF.GZ, or indexed VCF.GZ plus TBI/CSI",
   outputType: "VCF table, Excel workbook, report, or variant region viewer",
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },
-      { id: "report", kind: "text", mediaType: "text/plain" },
-      { id: "table", kind: "table", schema: "vcf-extractor", columns: vcfInfoTagColumns },
-      { id: "viewer", kind: "viewer", viewerType: "dna-sequence-viewer" },
+      { id: "report", kind: "text", mediaType: "text/plain", outputFormat: "report" },
+      { id: "table", kind: "table", schema: "vcf-extractor", columns: vcfInfoTagColumns, outputFormat: "tsv" },
+      { id: "viewer", kind: "viewer", viewerType: "dna-sequence-viewer", outputFormat: "interactive-viewer" },
       { id: "warnings", kind: "warnings" }
     ]
   },
@@ -176,17 +184,18 @@ export const vcfGenotypeTableMetadata = {
           id: "maxVariants",
           type: "number",
           label: "Maximum variants to display",
-          defaultValue: 500,
+          defaultValue: VCF_EXTRACTOR_DEFAULT_MAX_VARIANTS,
           min: 1,
-          max: 10000,
+          max: VCF_EXTRACTOR_MAX_VARIANTS,
           step: 100,
-          help: "Caps materialized region rows and variant glyphs. Indexed mode reads only the requested region; paste/upload mode may still need to scan the file."
+          help: "Keeps the first matching variant records, in input order, for tables and viewer glyphs. A genotype table can show several sample rows per variant. Paste/upload mode still scans the supplied file."
         },
         {
           id: "variantViewerLimitNote",
           type: "note",
-          text: `Variant region viewer output is capped at ${VCF_GENOTYPE_VIEWER_MAX_RECORDS.toLocaleString()} contigs/chromosomes and ${VCF_GENOTYPE_VIEWER_MAX_REGION_SPAN.toLocaleString()} bp per displayed region. Table output contains the full selected row set up to the visible Maximum variants to display setting.`
-        }
+          text: `Variant region viewer output is capped at ${VCF_GENOTYPE_VIEWER_MAX_RECORDS.toLocaleString()} contigs/chromosomes and ${VCF_GENOTYPE_VIEWER_MAX_REGION_SPAN.toLocaleString()} bp per displayed region. Table output contains the selected rows subject to the limits below.`
+        },
+        ...makeVcfExtractorLimitOptions()
       ]
     },
     {

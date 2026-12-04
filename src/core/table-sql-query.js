@@ -1,5 +1,5 @@
-import { convertTableDataFormat, tableToDelimited } from "./table-data-format-converter.js";
-import { findColumn, parseDelimitedTable } from "./table.js";
+import { convertTableDataFormat, tableToDelimited, tableToJson } from "./table-data-format-converter.js";
+import { aggregateTableNumbers, findColumnByLabel, parseDelimitedTable } from "./table.js";
 import { effectiveToolLimit } from "./tool-limit-policy.js";
 
 const INPUT_FORMATS = new Set(["auto", "csv", "tsv", "json"]);
@@ -70,7 +70,8 @@ function stripOuterIdentifierQuotes(value) {
     (text.startsWith('"') && text.endsWith('"')) ||
     (text.startsWith("[") && text.endsWith("]"))
   ) {
-    return text.slice(1, -1).replace(/``/g, "`").replace(/""/g, '"');
+    const delimiter = text.endsWith("]") ? "]" : text[0];
+    return text.slice(1, -1).replaceAll(delimiter + delimiter, delimiter);
   }
   return text;
 }
@@ -103,8 +104,8 @@ function splitTopLevel(text, separator = ",") {
       }
       continue;
     }
-    if (character === "'" || character === '"' || character === "`") {
-      quote = character;
+    if (character === "'" || character === '"' || character === "`" || character === "[") {
+      quote = character === "[" ? "]" : character;
       current += character;
       continue;
     }
@@ -134,6 +135,7 @@ function splitTopLevel(text, separator = ",") {
 function findKeyword(sql, keyword, start = 0) {
   const lower = sql.toLowerCase();
   const target = keyword.toLowerCase();
+  const symbolic = /^[<>=!]+$/.test(target);
   let quote = "";
   let depth = 0;
   for (let index = start; index <= sql.length - target.length; index += 1) {
@@ -148,8 +150,8 @@ function findKeyword(sql, keyword, start = 0) {
       }
       continue;
     }
-    if (character === "'" || character === '"' || character === "`") {
-      quote = character;
+    if (character === "'" || character === '"' || character === "`" || character === "[") {
+      quote = character === "[" ? "]" : character;
       continue;
     }
     if (character === "(") {
@@ -165,7 +167,7 @@ function findKeyword(sql, keyword, start = 0) {
     }
     const before = index === 0 ? " " : lower[index - 1];
     const after = index + target.length >= lower.length ? " " : lower[index + target.length];
-    if (!/[a-z0-9_]/.test(before) && !/[a-z0-9_]/.test(after)) {
+    if (symbolic || (!/[a-z0-9_]/.test(before) && !/[a-z0-9_]/.test(after))) {
       return index;
     }
   }
@@ -224,7 +226,7 @@ function parseAlias(expression) {
 
 function resolveColumn(columns, name) {
   const cleaned = stripOuterIdentifierQuotes(name).replace(/^table\./i, "");
-  return findColumn(columns, cleaned) ??
+  return findColumnByLabel(columns, cleaned) ??
     columns.find((column) => normalizeIdentifier(column.label) === normalizeIdentifier(cleaned)) ??
     columns.find((column) => normalizeIdentifier(column.id) === normalizeIdentifier(cleaned)) ??
     null;
@@ -288,7 +290,9 @@ function unquoteLiteral(value) {
 }
 
 function parseLiteral(value) {
-  const text = unquoteLiteral(value);
+  const raw = String(value ?? "").trim();
+  const text = unquoteLiteral(raw);
+  if (raw.startsWith("'") || raw.startsWith('"')) return text;
   if (/^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(text)) {
     return Number(text);
   }
@@ -299,68 +303,22 @@ function parseLiteral(value) {
 }
 
 function splitWhereConditions(whereText) {
-  if (!whereText) {
-    return [];
-  }
+  if (!whereText) return [];
   const parts = [];
-  let current = "";
-  let quote = "";
-  let depth = 0;
-  const source = String(whereText);
-  for (let index = 0; index < source.length; index += 1) {
-    const character = source[index];
-    if (quote) {
-      current += character;
-      if (character === quote) {
-        if (source[index + 1] === quote) {
-          current += source[index + 1];
-          index += 1;
-        } else {
-          quote = "";
-        }
-      }
-      continue;
-    }
-    if (character === "'" || character === '"') {
-      quote = character;
-      current += character;
-      continue;
-    }
-    if (character === "(") {
-      depth += 1;
-      current += character;
-      continue;
-    }
-    if (character === ")") {
-      depth = Math.max(0, depth - 1);
-      current += character;
-      continue;
-    }
-    if (depth === 0 && /^and\b/i.test(source.slice(index).trimStart())) {
-      const leading = source.slice(index).match(/^\s*/)[0].length;
-      const wordStart = index + leading;
-      if (/^and\b/i.test(source.slice(wordStart))) {
-        parts.push(current.trim());
-        current = "";
-        index = wordStart + 2;
-        continue;
-      }
-    }
-    current += character;
+  let start = 0;
+  let index;
+  while ((index = findKeyword(whereText, "and", start)) >= 0) {
+    parts.push(whereText.slice(start, index).trim());
+    start = index + 3;
   }
-  if (current.trim()) {
-    parts.push(current.trim());
-  }
+  parts.push(whereText.slice(start).trim());
   return parts;
 }
 
 function parseCondition(text, columns) {
   const condition = String(text ?? "").trim();
   for (const operator of COMPARISON_OPERATORS) {
-    let index = findKeyword(condition, operator);
-    if (index < 0 && /^[<>=!]+$/.test(operator)) {
-      index = condition.indexOf(operator);
-    }
+    const index = findKeyword(condition, operator);
     if (index < 0) {
       continue;
     }
@@ -391,12 +349,33 @@ function parseWhere(whereText, columns) {
   return splitWhereConditions(whereText).map((condition) => parseCondition(condition, columns));
 }
 
+function matchesLike(value, pattern) {
+  const text = Array.from(value.toLowerCase());
+  const tokens = Array.from(String(pattern).toLowerCase());
+  let pos = 0, token = 0, lastPercent = -1, nextStart = 0;
+  while (pos < text.length) {
+    if (tokens[token] === "%") {
+      lastPercent = token++;
+      nextStart = pos;
+    } else if (tokens[token] === "_" || tokens[token] === text[pos]) {
+      pos++;
+      token++;
+    } else if (lastPercent >= 0) {
+      token = lastPercent + 1;
+      pos = ++nextStart;
+    } else return false;
+  }
+  while (tokens[token] === "%") token++;
+  return token === tokens.length;
+}
+
 function compareCell(row, condition) {
   const rawValue = row[condition.column.id] ?? "";
   const leftText = String(rawValue);
-  const leftNumber = Number(leftText);
+  const leftNumber = leftText.trim() ? Number(leftText) : NaN;
+  if (!leftText.trim() && !["is", "is not"].includes(condition.operator)) return false;
   const rightNumber = Number(condition.value);
-  const bothNumeric = Number.isFinite(leftNumber) && Number.isFinite(rightNumber);
+  const bothNumeric = Number.isFinite(leftNumber) && typeof condition.value === "number" && Number.isFinite(rightNumber);
   const compare = bothNumeric
     ? leftNumber - rightNumber
     : leftText.localeCompare(String(condition.value ?? ""), undefined, { numeric: true });
@@ -415,13 +394,13 @@ function compareCell(row, condition) {
     case "<=":
       return compare <= 0;
     case "like":
-      return leftText.toLowerCase().includes(String(condition.value ?? "").replaceAll("%", "").toLowerCase());
+      return matchesLike(leftText, condition.value);
     case "not like":
-      return !leftText.toLowerCase().includes(String(condition.value ?? "").replaceAll("%", "").toLowerCase());
+      return !matchesLike(leftText, condition.value);
     case "in":
       return condition.value.some((item) => {
         const itemNumber = Number(item);
-        return Number.isFinite(leftNumber) && Number.isFinite(itemNumber)
+        return Number.isFinite(leftNumber) && typeof item === "number" && Number.isFinite(itemNumber)
           ? leftNumber === itemNumber
           : leftText === String(item ?? "");
       });
@@ -449,13 +428,14 @@ function aggregateValue(fn, column, rows) {
     return rows.filter((row) => String(row[column.id] ?? "").trim() !== "").length;
   }
   const values = rows
-    .map((row) => Number(row[column.id]))
+    .map((row) => String(row[column.id] ?? "").trim())
+    .filter(Boolean)
+    .map(Number)
     .filter((value) => Number.isFinite(value));
   if (values.length === 0) {
     return "";
   }
-  if (fn === "sum") return values.reduce((sum, value) => sum + value, 0);
-  if (fn === "avg") return values.reduce((sum, value) => sum + value, 0) / values.length;
+  if (fn === "sum" || fn === "avg") return aggregateTableNumbers(values, fn === "avg" ? "mean" : "sum");
   if (fn === "min") return Math.min(...values);
   if (fn === "max") return Math.max(...values);
   return "";
@@ -499,7 +479,7 @@ function buildOutputColumns(selectItems) {
     return {
       id: makeUniqueColumnId(label, index, usedIds),
       label,
-      type: item.kind === "aggregate" && item.fn !== "count" ? "number" : item.column?.type ?? "string"
+      type: item.kind === "aggregate" ? "number" : item.column?.type ?? "string"
     };
   });
 }
@@ -541,6 +521,7 @@ function runProjection(rows, columns, selectItems, groupColumns, maxOutputRows) 
   const grouped = groupRows(rows, groupColumns);
   const outputColumns = buildOutputColumns(selectItems);
   const outputRows = [];
+  let overflowCount = 0;
   for (const group of grouped) {
     const out = {};
     for (let index = 0; index < selectItems.length; index += 1) {
@@ -549,7 +530,13 @@ function runProjection(rows, columns, selectItems, groupColumns, maxOutputRows) 
       if (item.kind === "column") {
         out[outputColumn.id] = group.rows[0]?.[item.column.id] ?? "";
       } else if (item.kind === "aggregate") {
-        out[outputColumn.id] = formatAggregateValue(aggregateValue(item.fn, item.column, group.rows));
+        const value = aggregateValue(item.fn, item.column, group.rows);
+        if (typeof value === "number" && !Number.isFinite(value)) {
+          overflowCount++;
+          out[outputColumn.id] = "";
+        } else {
+          out[outputColumn.id] = formatAggregateValue(value);
+        }
       }
     }
     outputRows.push(out);
@@ -557,7 +544,7 @@ function runProjection(rows, columns, selectItems, groupColumns, maxOutputRows) 
       break;
     }
   }
-  return { columns: outputColumns, rows: outputRows, truncated: grouped.length > outputRows.length };
+  return { columns: outputColumns, rows: outputRows, overflowCount, truncated: grouped.length > outputRows.length };
 }
 
 function parseOrderBy(orderByText, outputColumns) {
@@ -660,6 +647,7 @@ export function runTableSqlQueryCore(input, options = {}, context = {}) {
   const limit = parseLimit(clauses.limit, maxOutputRows);
   const rows = sortedRows.slice(0, limit);
   const requestedLimit = clauses.limit ? parseLimit(clauses.limit, Infinity) : Infinity;
+  if (projected.overflowCount) warnings.push(`${projected.overflowCount} aggregate value(s) exceeded the numeric range and were left blank.`);
   if (projected.truncated) {
     warnings.push(`Group calculation stopped at the ${maxOutputRows.toLocaleString()}-row output limit. Additional groups were omitted before sorting and LIMIT; query results may be incomplete.`);
   } else if (sortedRows.length > maxOutputRows && requestedLimit > maxOutputRows) {
@@ -667,9 +655,7 @@ export function runTableSqlQueryCore(input, options = {}, context = {}) {
   }
   const tsv = tableToDelimited(projected.columns, rows, "\t");
   const csv = tableToDelimited(projected.columns, rows, ",");
-  const json = JSON.stringify(rows.map((row) =>
-    Object.fromEntries(projected.columns.map((column) => [column.label, row[column.id] ?? ""]))
-  ), null, 2);
+  const json = tableToJson(projected.columns, rows);
   const result = {
     inputFormat: parsed.inputFormat,
     inputRows: parsed.rows.length,

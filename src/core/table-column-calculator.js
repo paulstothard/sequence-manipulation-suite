@@ -1,6 +1,6 @@
 import {
   exportDelimitedTable,
-  findColumn,
+  findColumnByLabel,
   parseDelimitedTable
 } from "./table.js";
 
@@ -36,7 +36,9 @@ function normalizeColumnId(label, usedIds) {
 }
 
 function toNumber(value) {
-  const number = Number(String(value ?? "").trim());
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  const number = Number(text);
   return Number.isFinite(number) ? number : null;
 }
 
@@ -89,8 +91,8 @@ function calculateValue(left, right, operation) {
 export function calculateTableColumn(input, options = {}) {
   const parsed = coerceTableInput(input, options);
   const warnings = [...parsed.warnings];
-  const leftColumn = findColumn(parsed.columns, options.leftColumn);
-  const rightColumn = findColumn(parsed.columns, options.rightColumn);
+  const leftColumn = findColumnByLabel(parsed.columns, options.leftColumn);
+  const rightColumn = findColumnByLabel(parsed.columns, options.rightColumn);
   const operation = ["add", "subtract", "multiply", "divide", "percent", "log2", "log10", "zscore"].includes(options.operation)
     ? options.operation
     : "divide";
@@ -110,20 +112,23 @@ export function calculateTableColumn(input, options = {}) {
   };
   const outputColumns = [...parsed.columns, resultColumn];
   const leftValues = parsed.rows.map((row) => toNumber(leftColumn ? row[leftColumn.id] : ""));
-  const zMean = leftValues.filter((value) => value !== null).reduce((sum, value) => sum + value, 0) / Math.max(1, leftValues.filter((value) => value !== null).length);
-  const zSd = sampleSd(leftValues.filter((value) => value !== null), zMean);
-  const constant = toNumber(options.constant);
+  // Scale before summing or squaring to retain finite z-scores near numeric limits.
+  const values = operation === "zscore" ? leftValues.filter(value => value !== null) : [];
+  const scale = values.reduce((largest, value) => Math.max(largest, Math.abs(value)), 0) || 1;
+  const scaled = values.map(value => value / scale);
+  const zMean = scaled.reduce((sum, value) => sum + value, 0) / Math.max(1, scaled.length);
+  const zSd = sampleSd(scaled, zMean);
+  const constant = String(options.rightColumn ?? "").trim() ? null : toNumber(options.constant);
   let invalidRows = 0;
   const outputRows = parsed.rows.map((row, rowIndex) => {
     const left = leftValues[rowIndex];
     const right = rightColumn ? toNumber(row[rightColumn.id]) : constant;
-    let value = operation === "zscore"
-      ? left !== null && zSd ? (left - zMean) / zSd : ""
+    const rawValue = operation === "zscore"
+      ? left !== null && zSd ? (left / scale - zMean) / zSd : ""
       : calculateValue(left, right, operation);
+    const value = roundNumber(rawValue);
     if (value === "") {
       invalidRows += 1;
-    } else {
-      value = roundNumber(value);
     }
     return { ...row, [resultColumn.id]: value };
   });

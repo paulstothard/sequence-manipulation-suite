@@ -12,7 +12,7 @@ export const volcanoPlotMetadata = {
   workflow: {
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
+      { id: "primary", kind: "text" },
       { id: "pointTable", kind: "table", schema: "volcano-points", columns: volcanoPlotColumns },
       { id: "warnings", kind: "warnings" }
     ]
@@ -48,7 +48,7 @@ export const volcanoPlotMetadata = {
         { id: "foldChangeColumn", type: "text", label: "log2 fold-change column", defaultValue: "log2_fold_change", suggestionsFrom: "table-numeric-columns" },
         { id: "pValueColumn", type: "text", label: "p-value column", defaultValue: "adjusted_p_value", suggestionsFrom: "table-numeric-columns" },
         { id: "labelColumn", type: "text", label: "Point labels", defaultValue: "gene_id", suggestionsFrom: "table-columns" },
-        { id: "foldChangeCutoff", type: "number", label: "|log2 fold-change| threshold", defaultValue: 1, min: 0, max: 20, step: 0.1 },
+        { id: "foldChangeCutoff", type: "number", label: "|log2 fold-change| threshold", help: "Zero admits any nonzero effect. An effect of zero has no up or down direction.", defaultValue: 1, min: 0, max: 20, step: 0.1 },
         { id: "pValueCutoff", type: "number", label: "p-value threshold", defaultValue: 0.05, min: 0.000001, max: 1, step: 0.001 },
         { id: "title", type: "text", label: "Plot title", defaultValue: "Differential expression volcano plot" }
       ]

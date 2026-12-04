@@ -93,8 +93,8 @@ export const twoGroupPermutationTestMetadata = {
       options: [
         { id: "outputFormat", type: "radio", label: "Format", defaultValue: "svg", choices: [
           { showcase: false, value: "report", label: "Summary report" },
-          { showcase: false, value: "result-tsv", label: "Result table" },
-          { showcase: false, value: "null-tsv", label: "Null distribution table" },
+          { showcase: false, value: "result-tsv", label: "Result table", resultView: { kind: "table", streamId: "resultTable" } },
+          { showcase: false, value: "null-tsv", label: "Null distribution table", resultView: { kind: "table", streamId: "nullDistribution" } },
           { showcase: "null-distribution-plot", value: "svg", label: "Null distribution plot" }
         ] }
       ]

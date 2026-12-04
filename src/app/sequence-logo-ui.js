@@ -47,6 +47,33 @@ function addText(parent, attributes, text) {
   }, text));
 }
 
+let textMetricsContext;
+function measureFigureText(text, size, weight = 400) {
+  textMetricsContext ??= document.createElement("canvas").getContext("2d");
+  if (!textMetricsContext) return [...String(text)].length * size * 0.65;
+  textMetricsContext.font = `${weight} ${size}px ${FIGURE_FONT}`;
+  return textMetricsContext.measureText(String(text)).width;
+}
+
+function wrapFigureText(text, width, size, weight = 400) {
+  const lines = [];
+  let line = "";
+  for (const word of String(text).split(/\s+/).filter(Boolean)) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (measureFigureText(candidate, size, weight) <= width) { line = candidate; continue; }
+    if (line) lines.push(line);
+    line = "";
+    for (const character of word) {
+      if (line && measureFigureText(line + character, size, weight) > width) {
+        lines.push(line); line = "";
+      }
+      line += character;
+    }
+  }
+  if (line || !lines.length) lines.push(line);
+  return lines;
+}
+
 function measureLogoGlyph(symbol) {
   if (glyphMetricsCache.has(symbol)) return glyphMetricsCache.get(symbol);
   if (!glyphMetricsContext) {
@@ -56,7 +83,9 @@ function measureLogoGlyph(symbol) {
   const measured = glyphMetricsContext?.measureText(symbol);
   const metrics = {
     ascent: Number(measured?.actualBoundingBoxAscent) || LOGO_GLYPH_HEIGHT,
-    descent: Number(measured?.actualBoundingBoxDescent) || 0
+    descent: Number(measured?.actualBoundingBoxDescent) || 0,
+    width: (Number(measured?.actualBoundingBoxLeft) + Number(measured?.actualBoundingBoxRight)) || 72,
+    centerOffset: measured ? (measured.actualBoundingBoxRight - measured.actualBoundingBoxLeft - measured.width) / 2 : 0
   };
   glyphMetricsCache.set(symbol, metrics);
   return metrics;
@@ -238,9 +267,10 @@ function addLetterStack(svg, column, logo, state, geometry) {
     const value = values[symbol];
     const pixelHeight = Math.max(0, (value / yMax) * plotHeight);
     if (pixelHeight < 0.35) continue;
-    const { ascent, descent } = measureLogoGlyph(symbol);
+    const { ascent, descent, width: inkWidth, centerOffset } = measureLogoGlyph(symbol);
     const measuredHeight = ascent + descent > 0 ? ascent + descent : LOGO_GLYPH_HEIGHT;
     const fill = colorForSymbol(symbol, state, logo.symbols);
+    // Preserve narrow letter proportions while fitting wide ink within its stack.
     const text = svgElement("text", {
       class: "sequence-logo-letter",
       x: 0,
@@ -254,7 +284,7 @@ function addLetterStack(svg, column, logo, state, geometry) {
       "data-logo-bottom": bottom,
       "data-logo-width": glyphWidth,
       "data-logo-height": pixelHeight,
-      transform: `translate(${centerX} ${bottom}) scale(${glyphWidth / 72} ${pixelHeight / measuredHeight}) translate(0 ${-descent})`,
+      transform: `translate(${centerX} ${bottom}) scale(${glyphWidth / Math.max(72, inkWidth)} ${pixelHeight / measuredHeight}) translate(${-centerOffset} ${-descent})`,
       "aria-hidden": "true"
     }, symbol);
     group.append(text);
@@ -379,12 +409,12 @@ function addFrequencyInformationCiTrack(svg, columns, rowGeometry, logo) {
 function buildLogoSvg(logo, state) {
   const columns = rangeColumns(logo, state);
   const cellWidth = state.stackWidth === "compact" ? 20 : state.stackWidth === "wide" ? 32 : 26;
-  const left = 62;
-  const right = 18;
+  let left = 62;
+  const right = Math.max(18, ...columns.map(column => measureFigureText(column.position, 8.2) / 2 + 5));
   const perRow = Math.max(1, state.wrapColumns);
   const rows = [];
   for (let index = 0; index < columns.length; index += perRow) rows.push(columns.slice(index, index + perRow));
-  const titleHeight = state.showTitle ? 58 : 22;
+
   const plotHeight = 112;
   const axisHeight = state.showNumbering ? 28 : 12;
   const tracks = [];
@@ -392,10 +422,34 @@ function buildLogoSvg(logo, state) {
   if (state.showLocalComplexity) tracks.push({ id: "complexity", label: "Complexity", value: (column) => column.localComplexity, color: "#629641" });
   if (state.showLocalRelativeConservation) tracks.push({ id: "relative", label: "Local Δ", value: (column) => column.localRelativeConservation, color: "#8a60a8", domain: "symmetric" });
   const frequencyCiTrack = state.showConfidenceInterval && state.mode === "frequency" && logo.bootstrap;
+  left = Math.max(left, ...tracks.map(track => measureFigureText(track.label, 8.2, 600) + 14),
+    frequencyCiTrack ? measureFigureText("Information CI", 8.2, 600) + 14 : 0);
   const trackHeight = (tracks.length + (frequencyCiTrack ? 1 : 0)) * 31;
   const rowHeight = plotHeight + axisHeight + trackHeight + 24;
   const width = Math.max(360, left + right + Math.min(perRow, Math.max(1, columns.length)) * cellWidth);
-  const height = titleHeight + Math.max(1, rows.length) * rowHeight + 42;
+  const details = [
+    `${logo.alphabet === "protein" ? "Protein" : logo.alphabet.toUpperCase()} · ${columns.length.toLocaleString()} displayed columns`,
+    logo.sequenceCount ? `${logo.sequenceCount.toLocaleString()} sequences` : `${logo.sourceType} input`,
+    logo.weighting === "henikoff" ? "Henikoff weighted" : "equal weights",
+    logo.bootstrap ? `${Math.round(logo.bootstrap.confidenceLevel * 100)}% bootstrap intervals` : ""
+  ].filter(Boolean).join(" · ");
+  const titleLines = wrapFigureText(state.title || logo.title, width - 36, 16, 700);
+  const detailLines = wrapFigureText(details, width - 36, 9.5);
+  const titleHeight = state.showTitle ? 25 + titleLines.length * 20 + detailLines.length * 12 + 1 : 22;
+  const footnote = [
+    "Gaps are excluded from letter frequencies.",
+    logo.ambiguousPolicy === "fractional" ? "Ambiguous symbols are fractionally distributed." : "Ambiguous symbols are excluded.",
+    state.mode === "information"
+      ? (logo.correction === "schneider"
+        ? "Letter height = frequency × information after Schneider–Stormo correction."
+        : "Letter height = frequency × Shannon information.")
+      : (logo.correction === "schneider"
+        ? "Letter height = residue frequency. Reported information uses Schneider–Stormo correction."
+        : "Letter height = residue frequency.")
+  ].join(" ");
+  const footnoteLines = wrapFigureText(footnote, width - 36, 8.4);
+  const footerTop = titleHeight + Math.max(1, rows.length) * rowHeight + 25;
+  const height = footerTop + (footnoteLines.length - 1) * 11 + 17;
   const svg = svgElement("svg", {
     xmlns: SVG_NS,
     viewBox: `0 0 ${width} ${height}`,
@@ -406,18 +460,12 @@ function buildLogoSvg(logo, state) {
     role: "img",
     tabindex: "0",
     "data-sms3-inspection-highlight": "none",
-    "aria-label": `${logo.title}; ${state.mode === "frequency" ? "frequency" : "information-content"} sequence logo`
+    "aria-label": `${state.title || logo.title}; ${state.mode === "frequency" ? "frequency" : "information-content"} sequence logo`
   });
   svg.append(svgElement("rect", { x: 0, y: 0, width, height, fill: "#ffffff" }));
   if (state.showTitle) {
-    addText(svg, { x: 18, y: 25, fill: "#172026", "font-family": FIGURE_FONT, "font-size": 16, "font-weight": 700 }, state.title || logo.title);
-    const details = [
-      `${logo.alphabet === "protein" ? "Protein" : logo.alphabet.toUpperCase()} · ${columns.length.toLocaleString()} displayed columns`,
-      logo.sequenceCount ? `${logo.sequenceCount.toLocaleString()} sequences` : `${logo.sourceType} input`,
-      logo.weighting === "henikoff" ? "Henikoff weighted" : "equal weights",
-      logo.bootstrap ? `${Math.round(logo.bootstrap.confidenceLevel * 100)}% bootstrap intervals` : ""
-    ].filter(Boolean).join(" · ");
-    addText(svg, { x: 18, y: 43, fill: "#59666f", "font-family": FIGURE_FONT, "font-size": 9.5 }, details);
+    titleLines.forEach((line, index) => addText(svg, { x: 18, y: 25 + index * 20, fill: "#172026", "font-family": FIGURE_FONT, "font-size": 16, "font-weight": 700 }, line));
+    detailLines.forEach((line, index) => addText(svg, { x: 18, y: 25 + titleLines.length * 20 - 2 + index * 12, fill: "#59666f", "font-family": FIGURE_FONT, "font-size": 9.5 }, line));
   }
   const yMax = state.mode === "frequency" ? 1 : Math.log2(logo.symbols.length);
   const maxCoverage = Math.max(0, ...columns.map((column) => Number(column.contributingWeight) || 0));
@@ -481,6 +529,7 @@ function buildLogoSvg(logo, state) {
         "stroke-width": 0.8
       }));
     }
+    let previousLabelRight = -Infinity;
     row.forEach((column, index) => {
       const centerX = left + (index + 0.5) * cellWidth;
       addLetterStack(svg, column, logo, state, { centerX, baselineY, plotHeight, yMax, cellWidth, maxCoverage });
@@ -490,7 +539,9 @@ function buildLogoSvg(logo, state) {
         || index === row.length - 1
         || (Number.isFinite(position) && position % positionTickStep === 0)
       );
-      if (showPositionTick) {
+      const labelWidth = measureFigureText(String(column.position), 8.2);
+      if (showPositionTick && centerX - labelWidth / 2 > previousLabelRight + 5) {
+        previousLabelRight = centerX + labelWidth / 2;
         svg.append(svgElement("line", {
           class: "sequence-logo-x-tick",
           x1: centerX,
@@ -518,12 +569,7 @@ function buildLogoSvg(logo, state) {
       nextTrackOffset += 31;
     });
   });
-  const footnote = [
-    "Gaps are excluded from letter frequencies.",
-    logo.ambiguousPolicy === "fractional" ? "Ambiguous symbols are fractionally distributed." : "Ambiguous symbols are excluded.",
-    state.mode === "information" ? "Letter height = frequency × Shannon information." : "Letter height = residue frequency."
-  ].join(" ");
-  addText(svg, { x: 18, y: height - 17, fill: "#64727a", "font-family": FIGURE_FONT, "font-size": 8.4 }, footnote);
+  footnoteLines.forEach((line, index) => addText(svg, { x: 18, y: footerTop + index * 11, fill: "#64727a", "font-family": FIGURE_FONT, "font-size": 8.4 }, line));
   return svg;
 }
 

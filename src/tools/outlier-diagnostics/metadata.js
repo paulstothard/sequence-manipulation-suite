@@ -2,6 +2,7 @@ import {
   outlierDiagnosticsColumns,
   outlierGroupSummaryColumns
 } from "../../core/outlier-diagnostics.js";
+import { makeAxisLimitsGroup } from "../plot-axis-options.js";
 
 export const outlierDiagnosticsMetadata = {
   id: "outlier-diagnostics",
@@ -60,6 +61,7 @@ export const outlierDiagnosticsMetadata = {
         { id: "modifiedZCutoff", type: "number", label: "Absolute modified Z cutoff", defaultValue: 3.5, min: 0, step: 0.1 }
       ]
     },
+    makeAxisLimitsGroup({ x: false, y: true }),
     {
       type: "group",
       label: "Output format",

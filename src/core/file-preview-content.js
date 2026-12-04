@@ -35,7 +35,7 @@ export function sampleStartsAtLineBoundary(bytes, previous, encoding, offset) {
 
 export function decodeFileSample(bytes, encoding, offset = 0, complete = false) {
   const start = sampleStart(bytes, encoding, offset);
-  return new TextDecoder(encoding, { fatal: true }).decode(bytes.subarray(start), { stream: !complete });
+  return new TextDecoder(encoding, { fatal: true, ignoreBOM: offset !== 0 }).decode(bytes.subarray(start), { stream: !complete });
 }
 
 export function hasBinaryCharacters(text) {

@@ -148,11 +148,11 @@ function remapFeature(feature, mapping, pseudomoleculeId, featureIndex) {
           strand: feature.parsedLocation.strand
         }]
       : [];
-  if (!sourceRanges.length) return null;
+  if (feature.parsedLocation?.supported === false || !sourceRanges.length ||
+      sourceRanges.some(range => ![range.start, range.end].every(position =>
+        Number.isSafeInteger(position) && position >= 1 && position <= mapping.source_length))) return null;
   const localRanges = sourceRanges.map((range) => {
-    const start = Math.max(1, Math.min(mapping.source_length, Number(range.start)));
-    const end = Math.max(1, Math.min(mapping.source_length, Number(range.end)));
-    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+    const {start, end} = range;
     if (mapping.orientation === "-") {
       return {
         start: mapping.source_length - Math.max(start, end) + 1,
@@ -270,6 +270,7 @@ export async function buildPseudomolecule(records, options = {}, context = {}) {
   const mappingRows = [];
   const sequenceParts = [];
   const remappedFeatures = [];
+  const warnings = [];
   let nextStart = 1;
 
   for (const [index, record] of ordered.entries()) {
@@ -303,6 +304,7 @@ export async function buildPseudomolecule(records, options = {}, context = {}) {
       for (const [featureIndex, feature] of record.features.entries()) {
         const remapped = remapFeature(feature, row, pseudomoleculeId, featureIndex);
         if (remapped) remappedFeatures.push(remapped);
+        else warnings.push(`${row.source_id}: omitted ${feature.feature} at ${feature.location || "unknown location"} from the annotated export because its source interval cannot be mapped.`);
       }
       if (gapAfter) {
         remappedFeatures.push(makeGapFeature(
@@ -317,7 +319,6 @@ export async function buildPseudomolecule(records, options = {}, context = {}) {
     await context.yieldIfNeeded?.();
   }
 
-  const warnings = [];
   const notes = [];
   for (const id of reverseIds) {
     if (!matchedReverseIds.has(id)) warnings.push(`No input sequence matched reverse-complement ID "${id}".`);
@@ -346,6 +347,8 @@ export async function buildPseudomolecule(records, options = {}, context = {}) {
     sequence,
     record,
     mappingRows,
+    gapLength,
+    recordOrder: order,
     warnings,
     notes,
     sourceRecords: ordered
@@ -407,14 +410,13 @@ export function makePseudomoleculeRecordJson(result) {
   return result.record ? serializeBiologicalRecords([result.record], "parsed-json") : "";
 }
 
-export function makePseudomoleculeReport(result, options = {}) {
-  const gapLength = Math.max(0, Number.parseInt(options.gapLength ?? 100, 10) || 0);
+export function makePseudomoleculeReport(result) {
   return [
     "Pseudomolecule builder",
     `Output ID: ${result.id}`,
     `Source sequences: ${result.mappingRows.length}`,
     `Pseudomolecule length: ${result.length}`,
-    `Gap between sequences: ${gapLength} N base(s)`,
+    `Gap between sequences: ${result.gapLength} N base(s)`,
     `Reverse-complemented sequences: ${result.mappingRows.filter((row) => row.orientation === "-").length}`,
     "Coordinates: 1-based inclusive; mapping rows preserve each source interval and orientation.",
     ...(result.notes ?? [])

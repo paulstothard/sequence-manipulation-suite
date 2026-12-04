@@ -17,6 +17,7 @@ export const tableColumnComparisonMetadata = {
     dropLabel: "Drop CSV, TSV, JSON, Excel workbook, or plain-text table here"
   },
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [
       { id: "input", kind: "text", mediaType: "text/plain" },
       { id: "table", kind: "table" }
@@ -24,9 +25,9 @@ export const tableColumnComparisonMetadata = {
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },
       { id: "plot", kind: "text", mediaType: "image/svg+xml", label: "Comparison plot" },
-      { id: "comparisonTable", kind: "table", schema: "table-column-comparison", columns: tableColumnComparisonColumns },
-      { id: "pairTable", kind: "table", schema: "table-column-comparison-pairs", columns: tableColumnComparisonPairColumns },
-      { id: "report", kind: "text", mediaType: "text/plain" },
+      { id: "comparisonTable", outputFormat: "comparison-table", kind: "table", schema: "table-column-comparison", columns: tableColumnComparisonColumns },
+      { id: "pairTable", outputFormat: "pair-table", kind: "table", schema: "table-column-comparison-pairs", columns: tableColumnComparisonPairColumns },
+      { id: "report", outputFormat: "report", kind: "text", mediaType: "text/plain" },
       { id: "warnings", kind: "warnings" }
     ]
   },

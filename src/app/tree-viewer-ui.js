@@ -109,6 +109,7 @@ async function readMetadataFile(file, host, signal) {
     panel.append(error);
     const cleanup = () => {
       signal.removeEventListener("abort", abort);
+      panel.close();
       panel.remove();
     };
     const abort = () => {

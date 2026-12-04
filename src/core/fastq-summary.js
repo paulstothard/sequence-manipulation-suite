@@ -2,7 +2,7 @@ import {
   makeCategoricalBarPlotSpec,
   makeLinePlotSpec
 } from "./plot-renderer.js";
-import { streamTextLines } from "./compressed-text-reader.js";
+import { streamTextLineSegments } from "./compressed-text-reader.js";
 import { exportDelimitedTable } from "./table.js";
 import { DISABLED_TOOL_LIMIT_IDS_OPTION, effectiveToolLimit } from "./tool-limit-policy.js";
 
@@ -34,19 +34,59 @@ export const fastqDistributionColumns = [
   { id: "percent", label: "Percent", type: "number" }
 ];
 
-export const defaultFastqSummaryLimits = {
+export const defaultFastqSummaryLimits = Object.freeze({
   maxReads: 100000,
   maxInputCharacters: 50000000,
   maxPerBasePositions: 1000,
   maxDuplicateSequences: 50000
-};
+});
+
+export const defaultFastqSummaryOptions = Object.freeze({ ...defaultFastqSummaryLimits, readLayout: "single", outputFormat: "report" });
+export const fastqSummaryOptionBounds = Object.freeze({ maxReads: [1, 10000000], maxInputCharacters: [100, 2000000000], maxPerBasePositions: [1, 100000], maxDuplicateSequences: [0, 1000000] });
+export const fastqSummaryOutputFormats = new Set(["report", "tsv", "per-base-quality-tsv", "length-distribution-tsv", "gc-distribution-tsv", "read-quality-distribution-tsv", "n-distribution-tsv", "quality-svg", "read-quality-svg", "base-composition-svg", "length-svg", "gc-svg", "n-distribution-svg"]);
+
+export const FASTQ_SUMMARY_HARD_LIMITS = Object.freeze({
+  maxSourceCharacters: 100_000_000,
+  maxDecodedBytes: 100_000_000,
+  maxReadLength: 1_000_000,
+  maxTitleCharacters: 65_536,
+  maxReads: 1_000_000,
+  maxBases: 50_000_000,
+  maxHistogramCells: 1_000_000,
+  maxTrackedSequenceCharacters: 20_000_000,
+  maxPlotRows: 5_000,
+  maxOutputCharacters: 10_000_000
+});
+
+async function* fastqLines(chunks, context = {}) {
+  let parts = [], length = 0, sourceCharacters = 0;
+  async function* boundedChunks() {
+    for await (const chunk of chunks) {
+      context.throwIfCancelled?.();
+      const text = String(chunk ?? "");
+      sourceCharacters += text.length;
+      if (sourceCharacters > FASTQ_SUMMARY_HARD_LIMITS.maxSourceCharacters) throw new Error(`FASTQ source exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxSourceCharacters.toLocaleString()} character limit per source.`);
+      // Bound segmentation work even for a caller providing one large chunk.
+      for (let offset = 0; offset < text.length; offset += 65_536) yield text.slice(offset, offset + 65_536);
+    }
+  }
+  for await (const segment of streamTextLineSegments(boundedChunks(), { signal: context.signal, maxSegmentCharacters: 65_536 })) {
+    length += segment.text.length;
+    if (length > FASTQ_SUMMARY_HARD_LIMITS.maxReadLength) throw new Error(`FASTQ line exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxReadLength.toLocaleString()} character limit. Use shorter reads.`);
+    parts.push(segment.text);
+    if (segment.endOfLine) {
+      yield parts.join("");
+      parts = []; length = 0;
+    }
+  }
+}
 
 function clampInteger(value, fallback, min, max) {
-  const parsed = Number.parseInt(value, 10);
+  const parsed = value === null || value === undefined || String(value).trim() === "" ? NaN : Number(value);
   if (!Number.isFinite(parsed)) {
     return fallback;
   }
-  return Math.min(max, Math.max(min, parsed));
+  return Math.min(max, Math.max(min, Math.floor(parsed)));
 }
 
 function looksLikeWorkerContext(value) {
@@ -64,26 +104,13 @@ function looksLikeWorkerContext(value) {
 
 export function normalizeFastqSummaryOptions(options = {}) {
   const normalized = {
-    maxReads: effectiveToolLimit(options, "maxReads", clampInteger(options.maxReads, defaultFastqSummaryLimits.maxReads, 1, 10000000)),
-    maxInputCharacters: effectiveToolLimit(options, "maxInputCharacters", clampInteger(
-      options.maxInputCharacters,
-      defaultFastqSummaryLimits.maxInputCharacters,
-      100,
-      2000000000
-    )),
-    maxPerBasePositions: clampInteger(
-      options.maxPerBasePositions,
-      defaultFastqSummaryLimits.maxPerBasePositions,
-      1,
-      100000
-    ),
-    maxDuplicateSequences: effectiveToolLimit(options, "maxDuplicateSequences", clampInteger(
-      options.maxDuplicateSequences,
-      defaultFastqSummaryLimits.maxDuplicateSequences,
-      0,
-      1000000
-    ))
+    readLayout: options.readLayout === "paired" ? "paired" : defaultFastqSummaryOptions.readLayout,
+    outputFormat: fastqSummaryOutputFormats.has(options.outputFormat) ? options.outputFormat : defaultFastqSummaryOptions.outputFormat
   };
+  for (const [id, bounds] of Object.entries(fastqSummaryOptionBounds)) {
+    const value = clampInteger(options[id], defaultFastqSummaryOptions[id], ...bounds);
+    normalized[id] = id === "maxPerBasePositions" ? value : effectiveToolLimit(options, id, value);
+  }
   if (Array.isArray(options[DISABLED_TOOL_LIMIT_IDS_OPTION])) {
     normalized[DISABLED_TOOL_LIMIT_IDS_OPTION] = options[DISABLED_TOOL_LIMIT_IDS_OPTION];
   }
@@ -96,50 +123,69 @@ function checkCancelled(context, counter = 0, interval = 1024) {
   }
 }
 
+// Both text and streamed sources use the same four-line record validator.
+export function createFastqRecordParser(sourceLabel = "FASTQ") {
+  let pending = [];
+  let lineNumber = 0;
+  let recordNumber = 0;
+  const fail = (message) => { throw new Error(`${sourceLabel} record ${recordNumber + 1}, line ${lineNumber}: ${message}`); };
+  return {
+    push(line) {
+      lineNumber += 1;
+      if (line.length > FASTQ_SUMMARY_HARD_LIMITS.maxReadLength) fail(`line exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxReadLength.toLocaleString()} character limit.`);
+      if ((pending.length === 0 || pending.length === 2) && line.length > FASTQ_SUMMARY_HARD_LIMITS.maxTitleCharacters) fail(`title/separator exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxTitleCharacters.toLocaleString()} character limit.`);
+      if (pending.length === 0 && line === "") return null;
+      pending.push(line);
+      if (pending.length === 1 && !line.startsWith("@")) fail("title must start with @. Expected unwrapped four-line FASTQ.");
+      if (pending.length < 4) return null;
+      const [title, sequence, plus, quality] = pending;
+      if (!title.slice(1).trim()) fail("read title is empty.");
+      if (!sequence.length) fail("sequence is empty; provide nonempty reads.");
+      if (!/^[ACGTURYSWKMBDHVNX]+$/iu.test(sequence)) fail("sequence contains unsupported symbols; use IUPAC nucleotide letters (or X).");
+      if (!plus.startsWith("+")) fail("separator must start with +. Expected unwrapped four-line FASTQ.");
+      if (plus.length > 1 && plus.slice(1) !== title.slice(1)) fail("separator title differs from the read title.");
+      if (sequence.length !== quality.length) fail(`sequence length (${sequence.length}) differs from quality length (${quality.length}).`);
+      for (let index = 0; index < quality.length; index += 1) {
+        const ascii = quality.charCodeAt(index);
+        if (ascii < 33 || ascii > 126) fail(`quality at position ${index + 1} is outside Phred+33 ASCII 33–126.`);
+      }
+      pending = [];
+      recordNumber += 1;
+      return { title: title.slice(1), sequence, quality };
+    },
+    finish() {
+      if (pending.length) fail(`incomplete record (${pending.length} of 4 lines). Expected unwrapped four-line FASTQ.`);
+    }
+  };
+}
+
 function parseFastq(input, options = {}, context = {}) {
   const normalized = normalizeFastqSummaryOptions(options);
   const text = String(input ?? "");
+  if (text.length > FASTQ_SUMMARY_HARD_LIMITS.maxSourceCharacters) throw new Error(`FASTQ source exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxSourceCharacters.toLocaleString()} character limit per source.`);
   if (text.length > normalized.maxInputCharacters) {
-    throw new Error(
-      `FASTQ text is larger than the current ${normalized.maxInputCharacters.toLocaleString()} character browser-local summary limit. Use the FASTQ file input or lower the input size.`
-    );
+    throw new Error(`FASTQ text is larger than the current ${normalized.maxInputCharacters.toLocaleString()} character browser-local summary limit. Use the FASTQ file input or lower the input size.`);
   }
-  const lines = text.replace(/\r\n?/g, "\n").split("\n").filter((line) => line.length > 0);
+  const parser = createFastqRecordParser();
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  if (lines.at(-1) === "") lines.pop();
   const records = [];
   const warnings = [];
-  if (lines.length % 4 !== 0) {
-    warnings.push(`FASTQ input has ${lines.length} non-empty line(s), which is not divisible by 4.`);
-  }
-  for (let index = 0; index + 3 < lines.length; index += 4) {
-    checkCancelled(context, index / 4, 1024);
-    if (records.length >= normalized.maxReads) {
+  for (const line of lines) {
+    checkCancelled(context, records.length, 1024);
+    if (records.length >= normalized.maxReads && line !== "") {
       warnings.push(`Only the first ${normalized.maxReads.toLocaleString()} FASTQ record(s) were summarized.`);
-      break;
+      return { records, warnings };
     }
-    const title = lines[index];
-    const sequence = lines[index + 1];
-    const plus = lines[index + 2];
-    const quality = lines[index + 3];
-    const recordNumber = records.length + 1;
-    if (!title.startsWith("@")) {
-      warnings.push(`Record ${recordNumber} title line does not start with @.`);
-    }
-    if (!plus.startsWith("+")) {
-      warnings.push(`Record ${recordNumber} separator line does not start with +.`);
-    }
-    if (sequence.length !== quality.length) {
-      warnings.push(`Record ${recordNumber} sequence length (${sequence.length}) differs from quality length (${quality.length}).`);
-    }
-    records.push({ title: title.replace(/^@/, ""), sequence, quality });
+    const record = parser.push(line);
+    if (record) records.push(record);
   }
+  parser.finish();
   return { records, warnings };
 }
 
-function roundNumber(value, digits = 6) {
-  if (!Number.isFinite(value)) {
-    return "";
-  }
-  return Number(value.toFixed(digits));
+function finiteNumber(value) {
+  return Number.isFinite(value) ? value : "";
 }
 
 function quantile(sortedValues, probability) {
@@ -165,7 +211,7 @@ function median(values) {
 
 function baseCompositionForCounts(counts) {
   const total = counts.A + counts.C + counts.G + counts.TU + counts.N + counts.other;
-  const percent = (value) => total > 0 ? roundNumber((value / total) * 100, 2) : 0;
+  const percent = (value) => total > 0 ? finiteNumber((value / total) * 100) : 0;
   return {
     a_percent: percent(counts.A),
     c_percent: percent(counts.C),
@@ -237,10 +283,10 @@ function makePerBaseQualityRowsFromPositionStats(positionStats) {
   return positionStats.map((stats, index) => ({
     position: index + 1,
     read_count: stats.count,
-    mean_quality: stats.count > 0 ? roundNumber(stats.qualitySum / stats.count, 3) : 0,
-    q25_quality: roundNumber(quantileFromQualityCounts(stats.qualityCounts, stats.count, 0.25), 3),
-    median_quality: roundNumber(quantileFromQualityCounts(stats.qualityCounts, stats.count, 0.5), 3),
-    q75_quality: roundNumber(quantileFromQualityCounts(stats.qualityCounts, stats.count, 0.75), 3),
+    mean_quality: stats.count > 0 ? finiteNumber(stats.qualitySum / stats.count) : 0,
+    q25_quality: finiteNumber(quantileFromQualityCounts(stats.qualityCounts, stats.count, 0.25)),
+    median_quality: finiteNumber(quantileFromQualityCounts(stats.qualityCounts, stats.count, 0.5)),
+    q75_quality: finiteNumber(quantileFromQualityCounts(stats.qualityCounts, stats.count, 0.75)),
     ...baseCompositionForCounts(stats.baseCounts)
   }));
 }
@@ -253,14 +299,15 @@ function makeLengthDistribution(lengths) {
   const total = Math.max(1, lengths.length);
   return [...counts.entries()]
     .sort((left, right) => Number(left[0]) - Number(right[0]))
-    .map(([bin, count]) => ({ bin, count, percent: roundNumber((count / total) * 100, 2) }));
+    .map(([bin, count]) => ({ bin, count, percent: finiteNumber((count / total) * 100) }));
 }
 
 function makeBinnedDistribution(values, { min = 0, max = 100, step = 10 } = {}) {
+  if (!values.length) return [];
   const bins = [];
   for (let start = min; start < max; start += step) {
     const end = Math.min(max, start + step);
-    bins.push({ start, end, label: end === max ? `${start}-${end}` : `${start}-${end - 1}`, count: 0 });
+    bins.push({ start, end, label: end === max ? `${start}–${end}` : `${start}–<${end}`, count: 0 });
   }
   for (const value of values) {
     const bounded = Math.max(min, Math.min(max, value));
@@ -271,22 +318,42 @@ function makeBinnedDistribution(values, { min = 0, max = 100, step = 10 } = {}) 
   return bins.map((bin) => ({
     bin: bin.label,
     count: bin.count,
-    percent: roundNumber((bin.count / total) * 100, 2)
+    percent: finiteNumber((bin.count / total) * 100)
   }));
 }
 
+export const FASTQ_ASSESSMENT_THRESHOLDS = Object.freeze({
+  meanQuality: { goodMin: 30, reviewMin: 20 },
+  q30Percent: { goodMin: 80, reviewMin: 50 },
+  duplicatePercent: { lowMax: 10, reviewMax: 30 },
+  readsWithNPercent: { lowMax: 5, reviewMax: 20 }
+});
+
+export function fastqAssessmentDescription() {
+  const t = FASTQ_ASSESSMENT_THRESHOLDS;
+  return `Heuristic flags: mean Q good at ≥${t.meanQuality.goodMin}, review at ≥${t.meanQuality.reviewMin}; Q30% good at ≥${t.q30Percent.goodMin}, review at ≥${t.q30Percent.reviewMin}; duplicate% low at ≤${t.duplicatePercent.lowMax}, review at ≤${t.duplicatePercent.reviewMax}; reads-with-N% low at ≤${t.readsWithNPercent.lowMax}, review at ≤${t.readsWithNPercent.reviewMax}. Remaining values are low quality or high duplicate/N fractions. Interpret against the experiment and library design.`;
+}
+
+export const fastqSummaryInterpretation = Object.freeze({
+  qualitySummary: "Phred+33; arithmetic base-weighted mean of Phred scores. Q20/Q30 count bases with scores at least 20/30.",
+  gcDefinition: "Overall GC uses G+C / all sequence positions. Per-read GC uses G+C / A+C+G+T+U; reads without canonical bases have unavailable read GC and are omitted from that distribution/median.",
+  ambiguityDefinition: "N statistics count N only. Other IUPAC ambiguity letters and X appear under Other in per-base composition.",
+  quartileMethod: "Per-position quality quantiles use linear interpolation at rank (n−1)p among reads covering that position.",
+  duplicateDefinition: "Exact nucleotide-letter sequence matches ignoring case, with U and T distinct. Duplicates count observations beyond the first; repeated-sequence counts require at least two observations and do not test enrichment. Paired reads are pooled individually."
+});
+
 function assessmentForMetric(metric, value) {
   if (metric === "mean_phred_quality") {
-    return value >= 30 ? "good" : value >= 20 ? "review" : "low";
+    return value >= FASTQ_ASSESSMENT_THRESHOLDS.meanQuality.goodMin ? "good" : value >= FASTQ_ASSESSMENT_THRESHOLDS.meanQuality.reviewMin ? "review" : "low";
   }
   if (metric === "q30_bases_percent") {
-    return value >= 80 ? "good" : value >= 50 ? "review" : "low";
+    return value >= FASTQ_ASSESSMENT_THRESHOLDS.q30Percent.goodMin ? "good" : value >= FASTQ_ASSESSMENT_THRESHOLDS.q30Percent.reviewMin ? "review" : "low";
   }
   if (metric === "duplicate_reads_percent") {
-    return value <= 10 ? "low" : value <= 30 ? "review" : "high";
+    return value <= FASTQ_ASSESSMENT_THRESHOLDS.duplicatePercent.lowMax ? "low" : value <= FASTQ_ASSESSMENT_THRESHOLDS.duplicatePercent.reviewMax ? "review" : "high";
   }
   if (metric === "reads_with_n_percent") {
-    return value <= 5 ? "low" : value <= 20 ? "review" : "high";
+    return value <= FASTQ_ASSESSMENT_THRESHOLDS.readsWithNPercent.lowMax ? "low" : value <= FASTQ_ASSESSMENT_THRESHOLDS.readsWithNPercent.reviewMax ? "review" : "high";
   }
   return "";
 }
@@ -308,36 +375,42 @@ function makeSummaryRows({
   duplicateReads,
   overrepresentedSequences,
   minAscii,
-  maxAscii
+  maxAscii,
+  duplicateTrackingStatus
 }) {
   const rows = [];
-  const add = (metric, value, unit = "", assessment = assessmentForMetric(metric, Number(value))) => {
+  const add = (metric, value, unit = "", assessment = value === "" ? "" : assessmentForMetric(metric, Number(value))) => {
     rows.push({ metric, value, unit, assessment });
   };
   add("read_count", readCount, "reads");
   add("total_bases", totalBases, "bases");
-  add("min_read_length", lengths[0] ?? 0, "bases");
-  add("mean_read_length", readCount > 0 ? roundNumber(totalBases / readCount) : 0, "bases");
-  add("median_read_length", roundNumber(quantile(lengths, 0.5)), "bases");
-  add("max_read_length", lengths[lengths.length - 1] ?? 0, "bases");
-  add("gc_percent", totalBases > 0 ? roundNumber((gc / totalBases) * 100, 2) : 0, "%");
-  add("median_read_gc_percent", roundNumber(median(readGcPercents), 2), "%");
+  add("min_read_length", lengths[0] ?? "", "bases");
+  add("mean_read_length", readCount > 0 ? finiteNumber(totalBases / readCount) : "", "bases");
+  add("median_read_length", finiteNumber(quantile(lengths, 0.5)), "bases");
+  add("max_read_length", lengths[lengths.length - 1] ?? "", "bases");
+  add("gc_percent", totalBases > 0 ? finiteNumber((gc / totalBases) * 100) : "", "%");
+  add("median_read_gc_percent", finiteNumber(median(readGcPercents)), "%");
+  add("reads_with_defined_gc", readGcPercents.length, "reads");
   add("n_count", n, "bases");
-  add("reads_with_n_percent", readCount > 0 ? roundNumber((readsWithN / readCount) * 100, 2) : 0, "%");
-  add("median_read_n_percent", roundNumber(median(readNPercentages), 2), "%");
-  add("mean_phred_quality", qualityCount > 0 ? roundNumber(qualitySum / qualityCount) : 0, "Phred+33");
-  add("median_read_mean_quality", roundNumber(median(readMeanQualities), 3), "Phred+33");
-  add("q20_bases_percent", qualityCount > 0 ? roundNumber((q20Bases / qualityCount) * 100, 2) : 0, "%");
-  add("q30_bases_percent", qualityCount > 0 ? roundNumber((q30Bases / qualityCount) * 100, 2) : 0, "%");
-  add("duplicate_reads", duplicateReads, "reads");
-  add("duplicate_reads_percent", readCount > 0 ? roundNumber((duplicateReads / readCount) * 100, 2) : 0, "%");
-  add("overrepresented_sequence_count", overrepresentedSequences.length, "sequences");
+  add("reads_with_n_percent", readCount > 0 ? finiteNumber((readsWithN / readCount) * 100) : "", "%");
+  add("median_read_n_percent", finiteNumber(median(readNPercentages)), "%");
+  add("mean_phred_quality", qualityCount > 0 ? finiteNumber(qualitySum / qualityCount) : "", "Phred+33");
+  add("median_read_mean_quality", finiteNumber(median(readMeanQualities)), "Phred+33");
+  add("q20_bases_percent", qualityCount > 0 ? finiteNumber((q20Bases / qualityCount) * 100) : "", "%");
+  add("q30_bases_percent", qualityCount > 0 ? finiteNumber((q30Bases / qualityCount) * 100) : "", "%");
+  const duplicateAssessment = duplicateTrackingStatus === "partial" ? "lower bound; tracking incomplete" : duplicateTrackingStatus === "disabled" ? "not tracked" : "";
+  add("duplicate_reads", duplicateTrackingStatus === "disabled" ? "" : duplicateReads, "reads", duplicateAssessment);
+  const duplicatePercent = readCount > 0 ? finiteNumber((duplicateReads / readCount) * 100) : "";
+  add("duplicate_reads_percent", duplicateTrackingStatus === "disabled" ? "" : duplicatePercent, "%", duplicateAssessment || (duplicatePercent === "" ? "" : assessmentForMetric("duplicate_reads_percent", duplicatePercent)));
+  add("overrepresented_sequence_count", duplicateTrackingStatus === "disabled" ? "" : overrepresentedSequences.length, "sequences", duplicateAssessment || "sequences observed more than once");
+  add("duplicate_tracking_status", duplicateTrackingStatus);
   add("quality_encoding_assumption", "Phred+33", "", "assumed from standard Sanger/Illumina 1.8+ FASTQ");
   add("quality_ascii_range", qualityCount > 0 ? `${minAscii}-${maxAscii}` : "", "ASCII");
   return rows;
 }
 
 function makeReport(result) {
+  if (result.recordCount === 0) return "FASTQ summary / analysis\n\nReads: 0\nTotal bases: 0\nNo reads were supplied or retained. Length, quality and composition statistics are unavailable.";
   const byMetric = Object.fromEntries(result.rows.map((row) => [row.metric, row]));
   const lines = [
     "FASTQ summary / analysis",
@@ -349,12 +422,11 @@ function makeReport(result) {
     `Mean Phred quality: ${byMetric.mean_phred_quality.value} (${byMetric.mean_phred_quality.assessment})`,
     `Q30 bases: ${byMetric.q30_bases_percent.value}% (${byMetric.q30_bases_percent.assessment})`,
     `Reads containing N: ${byMetric.reads_with_n_percent.value}%`,
-    `Duplicate reads: ${byMetric.duplicate_reads_percent.value}%`,
+    `Duplicate reads: ${byMetric.duplicate_tracking_status.value === "disabled" ? "not tracked" : `${byMetric.duplicate_tracking_status.value === "partial" ? "at least " : ""}${byMetric.duplicate_reads_percent.value}%${byMetric.duplicate_tracking_status.value === "partial" ? " (tracking incomplete)" : ""}`}`,
     "",
     "Assessment notes:",
-    "- Quality scores are interpreted as Phred+33.",
-    "- Duplicate/overrepresented sequence checks are exact sequence checks on the provided reads.",
-    "- Plots summarize the reads provided in the input; this is not a full FastQC replacement."
+    ...Object.values(fastqSummaryInterpretation).map((note) => `- ${note}`),
+    `- ${fastqAssessmentDescription()}`
   ];
   if (result.overrepresentedSequences.length > 0) {
     lines.push("");
@@ -363,6 +435,7 @@ function makeReport(result) {
       lines.push(`- ${item.count} reads (${item.percent}%): ${item.sequence.slice(0, 60)}${item.sequence.length > 60 ? "..." : ""}`);
     }
   }
+  if (result.warnings.length) lines.push("", "Scope and limits:", ...result.warnings.map((warning) => `- ${warning}`));
   return lines.join("\n");
 }
 
@@ -370,6 +443,7 @@ function createFastqAccumulator(options = {}) {
   const normalized = normalizeFastqSummaryOptions(options);
   return {
     options: normalized,
+    requestedOutputs: new Set(options.requestedFastqOutputs ?? []),
     readCount: 0,
     lengths: [],
     totalBases: 0,
@@ -388,12 +462,16 @@ function createFastqAccumulator(options = {}) {
     sequenceCounts: new Map(),
     positionStats: [],
     perBaseLimitExceeded: false,
-    duplicateTrackingLimitExceeded: false
+    duplicateTrackingLimitExceeded: false,
+    trackedSequenceCharacters: 0,
+    histogramCells: 0
   };
 }
 
 function addFastqRecordToAccumulator(accumulator, record, context = {}) {
   checkCancelled(context, accumulator.readCount, 512);
+  if (accumulator.readCount >= FASTQ_SUMMARY_HARD_LIMITS.maxReads) throw new Error(`FASTQ QC exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxReads.toLocaleString()} processed-read limit.`);
+  if (accumulator.totalBases + record.sequence.length > FASTQ_SUMMARY_HARD_LIMITS.maxBases) throw new Error(`FASTQ QC exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxBases.toLocaleString()} processed-base limit.`);
   accumulator.readCount += 1;
   accumulator.lengths.push(record.sequence.length);
   accumulator.totalBases += record.sequence.length;
@@ -421,13 +499,15 @@ function addFastqRecordToAccumulator(accumulator, record, context = {}) {
   if (hasN) {
     accumulator.readsWithN += 1;
   }
-  accumulator.readGcPercents.push(readAcgtu > 0 ? (readGc / readAcgtu) * 100 : 0);
+  if (readAcgtu > 0) accumulator.readGcPercents.push((readGc / readAcgtu) * 100);
   accumulator.readNPercentages.push(record.sequence.length > 0 ? (readN / record.sequence.length) * 100 : 0);
+  const duplicateKey = record.sequence.toUpperCase();
   if (
-    accumulator.sequenceCounts.has(record.sequence) ||
-    accumulator.sequenceCounts.size < accumulator.options.maxDuplicateSequences
+    accumulator.sequenceCounts.has(duplicateKey) ||
+    (accumulator.sequenceCounts.size < accumulator.options.maxDuplicateSequences && accumulator.trackedSequenceCharacters + duplicateKey.length <= FASTQ_SUMMARY_HARD_LIMITS.maxTrackedSequenceCharacters)
   ) {
-    accumulator.sequenceCounts.set(record.sequence, (accumulator.sequenceCounts.get(record.sequence) ?? 0) + 1);
+    if (!accumulator.sequenceCounts.has(duplicateKey)) accumulator.trackedSequenceCharacters += duplicateKey.length;
+    accumulator.sequenceCounts.set(duplicateKey, (accumulator.sequenceCounts.get(duplicateKey) ?? 0) + 1);
   } else {
     accumulator.duplicateTrackingLimitExceeded = true;
   }
@@ -454,6 +534,7 @@ function addFastqRecordToAccumulator(accumulator, record, context = {}) {
       const stats = accumulator.positionStats[index];
       stats.count += 1;
       stats.qualitySum += score;
+      if (!stats.qualityCounts.has(score) && ++accumulator.histogramCells > FASTQ_SUMMARY_HARD_LIMITS.maxHistogramCells) throw new Error(`FASTQ per-base quality exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxHistogramCells.toLocaleString()} histogram-cell limit. Reduce per-base positions or summarize fewer reads.`);
       stats.qualityCounts.set(score, (stats.qualityCounts.get(score) ?? 0) + 1);
       addBaseToPositionStats(stats, record.sequence[index]);
     } else if (index >= accumulator.options.maxPerBasePositions) {
@@ -474,7 +555,7 @@ function finalizeFastqSummary(accumulator, warnings, records = []) {
   }
   if (accumulator.duplicateTrackingLimitExceeded) {
     warnings.push(
-      `Duplicate and overrepresented sequence tracking was limited to the first ${accumulator.options.maxDuplicateSequences.toLocaleString()} unique read sequence(s).`
+      `Duplicate and overrepresented sequence tracking was limited to ${accumulator.sequenceCounts.size.toLocaleString()} unique read sequence(s) within the configured count and fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxTrackedSequenceCharacters.toLocaleString()} tracked-letter budget; duplicate metrics are lower bounds.`
     );
   }
   const lengths = [...accumulator.lengths].sort((left, right) => left - right);
@@ -485,14 +566,15 @@ function finalizeFastqSummary(accumulator, warnings, records = []) {
     .map(([sequence, count]) => ({
       sequence,
       count,
-      percent: readCount > 0 ? roundNumber((count / readCount) * 100, 2) : 0
+      percent: readCount > 0 ? finiteNumber((count / readCount) * 100) : 0
     }))
     .sort((left, right) => right.count - left.count || left.sequence.localeCompare(right.sequence));
   const duplicateReads = overrepresentedSequences.reduce((sum, item) => sum + item.count - 1, 0);
   const perBaseQualityRows = makePerBaseQualityRowsFromPositionStats(accumulator.positionStats);
   const lengthDistributionRows = makeLengthDistribution(lengths);
   const gcDistributionRows = makeBinnedDistribution(accumulator.readGcPercents, { min: 0, max: 100, step: 10 });
-  const readQualityDistributionRows = makeBinnedDistribution(accumulator.readMeanQualities, { min: 0, max: 50, step: 5 });
+  const qualityMax = Math.max(50, Math.min(93, Math.ceil(accumulator.readMeanQualities.reduce((max, value) => Math.max(max, value), 0) / 5) * 5));
+  const readQualityDistributionRows = makeBinnedDistribution(accumulator.readMeanQualities, { min: 0, max: qualityMax, step: 5 });
   const nDistributionRows = makeBinnedDistribution(accumulator.readNPercentages, { min: 0, max: 100, step: 10 });
 
   const rows = makeSummaryRows({
@@ -512,7 +594,8 @@ function finalizeFastqSummary(accumulator, warnings, records = []) {
     duplicateReads,
     overrepresentedSequences,
     minAscii: Number.isFinite(accumulator.minAscii) ? accumulator.minAscii : "",
-    maxAscii: Number.isFinite(accumulator.maxAscii) ? accumulator.maxAscii : ""
+    maxAscii: Number.isFinite(accumulator.maxAscii) ? accumulator.maxAscii : "",
+    duplicateTrackingStatus: accumulator.options.maxDuplicateSequences === 0 ? "disabled" : accumulator.duplicateTrackingLimitExceeded ? "partial" : "complete"
   });
   const result = {
     records,
@@ -522,13 +605,14 @@ function finalizeFastqSummary(accumulator, warnings, records = []) {
     perBaseQualityRows,
     lengthDistributionRows,
     gcDistributionRows,
+    gcEligibleReadCount: accumulator.readGcPercents.length,
     readQualityDistributionRows,
     nDistributionRows,
     overrepresentedSequences,
     report: "",
     warnings
   };
-  result.report = makeReport(result);
+  if (accumulator.options.outputFormat === "report" || accumulator.requestedOutputs.has("report")) result.report = makeReport(result);
   return result;
 }
 
@@ -547,60 +631,97 @@ export async function summarizeFastqChunks(chunks, optionsOrContext = {}, maybeC
   const options = looksLikeWorkerContext(optionsOrContext) ? {} : optionsOrContext;
   const context = looksLikeWorkerContext(optionsOrContext) ? optionsOrContext : maybeContext;
   const normalized = normalizeFastqSummaryOptions(options);
-  const accumulator = createFastqAccumulator(normalized);
+  const accumulator = createFastqAccumulator(options);
   const warnings = [];
-  const pending = [];
-  let nonEmptyLines = 0;
-  let recordNumber = 0;
-
-  for await (const rawLine of streamTextLines(chunks, { signal: context.signal })) {
+  const parser = createFastqRecordParser();
+  let basesAtYield = 0;
+  for await (const rawLine of fastqLines(chunks, context)) {
     const line = String(rawLine ?? "");
-    if (line.length === 0) {
-      continue;
-    }
-    pending.push(line);
-    nonEmptyLines += 1;
-    if (pending.length < 4) {
-      continue;
-    }
-    if (recordNumber >= normalized.maxReads) {
+    if (accumulator.readCount >= normalized.maxReads && line !== "") {
       warnings.push(`Only the first ${normalized.maxReads.toLocaleString()} FASTQ record(s) were summarized.`);
-      break;
+      return finalizeFastqSummary(accumulator, warnings, []);
     }
-    recordNumber += 1;
-    const [title, sequence, plus, quality] = pending.splice(0, 4);
-    if (!title.startsWith("@")) {
-      warnings.push(`Record ${recordNumber} title line does not start with @.`);
-    }
-    if (!plus.startsWith("+")) {
-      warnings.push(`Record ${recordNumber} separator line does not start with +.`);
-    }
-    if (sequence.length !== quality.length) {
-      warnings.push(`Record ${recordNumber} sequence length (${sequence.length}) differs from quality length (${quality.length}).`);
-    }
-    addFastqRecordToAccumulator(accumulator, { title: title.replace(/^@/, ""), sequence, quality }, context);
-    if (recordNumber % 1000 === 0) {
-      context.reportProgress?.({ phase: "summarizing-fastq", recordsProcessed: recordNumber });
+    const record = parser.push(line);
+    if (!record) continue;
+    addFastqRecordToAccumulator(accumulator, record, context);
+    if (accumulator.readCount % 1000 === 0 || accumulator.totalBases - basesAtYield >= 65_536) {
+      context.reportProgress?.({ phase: "summarizing-fastq", recordsProcessed: accumulator.readCount });
       await context.yieldIfNeeded?.();
+      context.throwIfCancelled?.();
+      basesAtYield = accumulator.totalBases;
     }
   }
-
-  if (nonEmptyLines % 4 !== 0) {
-    warnings.push(`FASTQ input has ${nonEmptyLines} non-empty line(s), which is not divisible by 4.`);
-  }
+  parser.finish();
   return finalizeFastqSummary(accumulator, warnings, []);
 }
 
+async function* fastqRecordStream(chunks, context, label) {
+  const parser = createFastqRecordParser(label);
+  for await (const line of fastqLines(chunks, context)) {
+    context.throwIfCancelled?.();
+    const record = parser.push(line);
+    if (record) yield record;
+  }
+  parser.finish();
+}
+
+function mateIdentity(title) {
+  const [name, mateField] = title.split(/\s+/u);
+  const suffix = name.match(/\/([12])$/u);
+  return { key: name.replace(/\/[12]$/u, ""), mate: suffix?.[1] ?? mateField?.match(/^([12]):/u)?.[1] };
+}
+
+export async function summarizePairedFastqChunks(read1Chunks, read2Chunks, options = {}, context = {}) {
+  const normalized = normalizeFastqSummaryOptions(options);
+  const maxPairs = Math.floor(normalized.maxReads / 2);
+  if (maxPairs < 1) throw new Error("Paired FASTQ QC requires Maximum reads of at least 2 to summarize a complete pair.");
+  const accumulator = createFastqAccumulator(options);
+  const warnings = [];
+  const left = fastqRecordStream(read1Chunks, context, "R1 FASTQ")[Symbol.asyncIterator]();
+  const right = fastqRecordStream(read2Chunks, context, "R2 FASTQ")[Symbol.asyncIterator]();
+  let pairs = 0, basesAtYield = 0;
+  try {
+    while (true) {
+      const [r1, r2] = await Promise.all([left.next(), right.next()]);
+      if (r1.done && r2.done) break;
+      if (pairs >= maxPairs) {
+        warnings.push(`Only the first ${maxPairs.toLocaleString()} complete FASTQ pair(s) (${(pairs * 2).toLocaleString()} reads) were summarized.`);
+        break;
+      }
+      if (r1.done || r2.done) throw new Error(`Paired FASTQ inputs have different numbers of records at pair ${pairs + 1}.`);
+      const a = mateIdentity(r1.value.title), b = mateIdentity(r2.value.title);
+      if (a.key !== b.key || (a.mate && a.mate !== "1") || (b.mate && b.mate !== "2")) {
+        throw new Error(`FASTQ pair ${pairs + 1} has mismatched mate names or order: ${r1.value.title} / ${r2.value.title}.`);
+      }
+      addFastqRecordToAccumulator(accumulator, r1.value, context);
+      addFastqRecordToAccumulator(accumulator, r2.value, context);
+      pairs += 1;
+      if (pairs % 500 === 0 || accumulator.totalBases - basesAtYield >= 65_536) {
+        context.reportProgress?.({ phase: "summarizing-fastq", recordsProcessed: pairs * 2 });
+        await context.yieldIfNeeded?.();
+        context.throwIfCancelled?.();
+        basesAtYield = accumulator.totalBases;
+      }
+    }
+  } finally {
+    await Promise.all([left.return?.(), right.return?.()]);
+  }
+  const result = finalizeFastqSummary(accumulator, warnings);
+  result.pairCount = pairs;
+  result.report = result.report.replace(/^FASTQ summary \/ analysis/u, "FASTQ paired-end summary / analysis");
+  return result;
+}
+
 export function makeFastqSummaryTsv(rows) {
-  return exportDelimitedTable(fastqSummaryColumns, rows, "\t");
+  return exportDelimitedTable(fastqSummaryColumns.map((column) => ({ ...column, label: column.id })), rows, "\t");
 }
 
 export function makeFastqPerBaseQualityTsv(rows) {
-  return exportDelimitedTable(fastqPerBaseQualityColumns, rows, "\t");
+  return exportDelimitedTable(fastqPerBaseQualityColumns.map((column) => ({ ...column, label: column.id })), rows, "\t");
 }
 
 export function makeFastqDistributionTsv(rows) {
-  return exportDelimitedTable(fastqDistributionColumns, rows, "\t");
+  return exportDelimitedTable(fastqDistributionColumns.map((column) => ({ ...column, label: column.id })), rows, "\t");
 }
 
 export function makeFastqQualityPlotSpec(result) {
@@ -608,9 +729,9 @@ export function makeFastqQualityPlotSpec(result) {
     title: "FASTQ per-base quality",
     xLabel: "Base position",
     yLabel: "Phred quality",
-    yDomain: [0, Math.max(40, ...result.perBaseQualityRows.map((row) => row.q75_quality || 0))],
+    yDomain: [0, result.perBaseQualityRows.reduce((max, row) => Math.max(max, row.q25_quality, row.q75_quality, row.median_quality, row.mean_quality), 40)],
     showLegend: true,
-    pointMarkers: "hide",
+    pointMarkers: result.perBaseQualityRows.length === 1 ? "show" : "hide",
     bands: [
       {
         id: "iqr",
@@ -693,7 +814,8 @@ export function makeFastqGcPlotSpec(result) {
   return makeCategoricalBarPlotSpec({
     title: "FASTQ read GC distribution",
     xLabel: "Read GC %",
-    yLabel: "Reads",
+    yLabel: "Reads with defined GC",
+    notes: ["Read GC uses G+C divided by A+C+G+T+U; reads with no canonical bases have unavailable GC and are omitted. Percentages use eligible reads."],
     showLegend: false,
     xTickLabelMode: "horizontal",
     barWidthMode: "histogram",
@@ -715,7 +837,7 @@ export function makeFastqReadQualityDistributionPlotSpec(result) {
     xLabel: "Mean Phred quality",
     yLabel: "Reads",
     showLegend: false,
-    xTickLabelMode: "horizontal",
+    xTickLabelMode: "auto",
     barWidthMode: "histogram",
     barFillOpacity: 0.86,
     categories: result.readQualityDistributionRows.map((row) => ({ id: row.bin, label: row.bin })),
@@ -744,7 +866,7 @@ export function makeFastqBaseCompositionPlotSpec(result) {
     yLabel: "Reads at position (%)",
     yDomain: [0, 100],
     showLegend: true,
-    pointMarkers: "hide",
+    pointMarkers: result.perBaseQualityRows.length === 1 ? "show" : "hide",
     series: baseSeries.map(([field, label, color]) => ({
       id: field,
       label,
@@ -759,9 +881,9 @@ export function makeFastqBaseCompositionPlotSpec(result) {
   });
 }
 
-export function makeFastqAmbiguousDistributionPlotSpec(result) {
+export function makeFastqNDistributionPlotSpec(result) {
   return makeCategoricalBarPlotSpec({
-    title: "FASTQ read N/ambiguous-base distribution",
+    title: "FASTQ read N distribution",
     xLabel: "N bases per read (%)",
     yLabel: "Reads",
     showLegend: false,

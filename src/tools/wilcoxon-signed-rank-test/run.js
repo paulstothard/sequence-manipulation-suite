@@ -14,7 +14,7 @@ export async function runWilcoxonSignedRankTestTool(input, options = {}, context
 
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "result-tsv";
   const result = runWilcoxonSignedRankTest(input, options);
-  const report = result.report ?? "Wilcoxon Signed-Rank Test\nNo test result was calculated.\n";
+  const report = result.report ?? ["Wilcoxon Signed-Rank Test", "No test result was calculated.", ...(result.warnings ?? [])].join("\n") + "\n";
   const tsv = wilcoxonSignedRankRowsToTsv(result.rows);
   const output = outputFormat === "report" ? report : tsv;
 

@@ -18,16 +18,14 @@ export async function runOutlierDiagnostics(input, options = {}, context = {}) {
   const result = calculateOutlierDiagnostics(input, options);
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "plot-svg";
   const report = makeOutlierDiagnosticsReport(result);
-  const outlierTsv = outlierRowsToTsv(outlierDiagnosticsColumns, result.rows);
-  const summaryTsv = outlierRowsToTsv(outlierGroupSummaryColumns, result.summaries);
   const svg = outputFormat === "plot-svg" ? renderOutlierDiagnosticsSvg(result, options) : "";
   const output = outputFormat === "report"
     ? report
     : outputFormat === "summary-tsv"
-      ? summaryTsv
+      ? outlierRowsToTsv(outlierGroupSummaryColumns, result.summaries)
       : outputFormat === "plot-svg"
         ? svg
-        : outlierTsv;
+        : outlierRowsToTsv(outlierDiagnosticsColumns, result.rows);
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({

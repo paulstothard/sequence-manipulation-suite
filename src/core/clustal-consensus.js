@@ -7,7 +7,7 @@ export function makeClustalConsensus(aligned, alphabet) {
   const columns = [];
   for (let index = 0; index < (aligned[0]?.length ?? 0); index += 1) {
     const symbols = aligned.map(sequence => sequence[index]?.toUpperCase());
-    if (symbols.some(symbol => !symbol || symbol === '-' || symbol === '.')) columns.push(' ');
+    if (symbols.some(symbol => !symbol || symbol === '-' || symbol === '.' || symbol === '~')) columns.push(' ');
     else if (symbols.every(symbol => symbol === symbols[0])) columns.push('*');
     else if (alphabet === 'protein' && STRONG_GROUPS.some(group => symbols.every(symbol => group.includes(symbol)))) columns.push(':');
     else if (alphabet === 'protein' && WEAK_GROUPS.some(group => symbols.every(symbol => group.includes(symbol)))) columns.push('.');

@@ -15,6 +15,7 @@ export const resolveMixedSangerTraceMetadata = {
   ] },
   runInWorker:true, workerModule:'../tools/resolve-mixed-sanger-trace/run.js', workerExport:'runResolveMixedSangerTrace',
   workflow:{
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs:[{ id:'input', kind:'text', mediaType:'text/plain' }],
     outputs:[
       { id:'primary', kind:'text', mediaType:'text/plain' },

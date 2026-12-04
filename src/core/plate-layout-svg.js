@@ -1,4 +1,4 @@
-import { plateDimensions, plateAssignmentRows, unassignedPlateItems } from "./plate-layout.js";
+import { plateDimensions, plateAssignmentRows } from "./plate-layout.js";
 
 export const plateRoleStyle = {
   sample: { fill: "#dff5f2", stroke: "#0f766e", label: "Sample", code: "S" },
@@ -56,6 +56,12 @@ export function renderPlateSvg(layout, plateIndex = 0, { interactive = false, se
 }
 export function renderPlatePrintHtml(layout) {
   const e = escapePlateText, rows = plateAssignmentRows(layout);
-  const unassigned = unassignedPlateItems(layout);
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><title>${e(layout.title)}</title><style>body{font:12px Arial,sans-serif;color:#172026;margin:24px}svg{width:100%;height:auto}table{border-collapse:collapse;width:100%;margin:16px 0}th,td{text-align:left;border:1px solid #cfd8df;padding:5px;overflow-wrap:anywhere}th{background:#eef2f5}button{padding:10px}section{break-before:page}section:first-of-type{break-before:auto}tr{break-inside:avoid}@page{size:landscape;margin:12mm}@media print{button{display:none}body{margin:0}*{print-color-adjust:exact}}</style><button onclick="window.print()">Print / Save as PDF</button><h1>${e(layout.title)}</h1>${unassigned.length ? `<p>${unassigned.length} sample replicates are unassigned; see the final table.</p>` : ""}${layout.plates.map((p, i) => `<section>${renderPlateSvg(layout, i)}<table><thead><tr><th>Well</th><th>Assignment ID</th><th>Sample</th><th>Replicate</th><th>Group</th><th>Role / status</th><th>Notes</th></tr></thead><tbody>${rows.filter(row => row.plate === i + 1 && row.status !== "empty").map(row => `<tr>${[row.well, row.assignment_id, row.sample, row.replicate, row.group, row.role || row.status, row.notes].map(v => `<td>${e(v)}</td>`).join("")}</tr>`).join("")}</tbody></table></section>`).join("")}${unassigned.length ? `<section><h2>Unassigned replicates</h2><table>${unassigned.map(item => `<tr><td>${e(item.id)}</td><td>${e(item.sample)}</td><td>Replicate ${item.replicate}</td></tr>`).join("")}</table></section>` : ""}</html>`;
+  const pending = rows.filter(row => row.status === "unassigned");
+  const columns = [
+    ["well", "Well"], ["assignment_id", "Assignment ID"], ["sample", "Sample"],
+    ["replicate", "Replicate"], ["group", "Group"], ["role", "Role / status"],
+    ["notes", "Notes"], ["metadata", "Additional metadata"]
+  ];
+  const table = entries => `<table><thead><tr>${columns.map(([, label]) => `<th>${label}</th>`).join("")}</tr></thead><tbody>${entries.map(row => `<tr>${columns.map(([key]) => `<td>${e(key === "role" ? row.role || row.status : row[key])}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><title>${e(layout.title)}</title><style>body{font:12px Arial,sans-serif;color:#172026;margin:24px;overflow-wrap:anywhere}svg{width:100%;height:auto}table{border-collapse:collapse;width:100%;margin:16px 0}th,td{text-align:left;border:1px solid #cfd8df;padding:5px;overflow-wrap:anywhere}th{background:#eef2f5}td{white-space:pre-wrap}button{padding:10px}section{break-before:page}section:first-of-type{break-before:auto}tr{break-inside:avoid}@page{size:landscape;margin:12mm}@media print{button{display:none}body{margin:0}*{print-color-adjust:exact}}</style><button onclick="window.print()">Print / Save as PDF</button><h1>${e(layout.title)}</h1>${pending.length ? `<p>${pending.length} sample replicates are unassigned; see the final table.</p>` : ""}${layout.plates.map((p, i) => `<section>${renderPlateSvg(layout, i)}${table(rows.filter(row => row.plate === i + 1 && row.status !== "empty"))}</section>`).join("")}${pending.length ? `<section><h2>Unassigned replicates</h2>${table(pending)}</section>` : ""}</html>`;
 }

@@ -152,7 +152,7 @@ export const genomeComparisonPosterMetadata = {
           max: 40,
           step: 1,
           visibleWhen: { option: "outputFormat", value: "wrapped-plot" },
-          help: "For wrapped linear plots, split the reference into this many coordinate sections. More sections make each section shorter and rows thinner."
+          help: "For wrapped linear plots, split the reference into shorter coordinate sections. Dense figures expand vertically to keep rows and labels separate."
         },
         {
           id: "alignmentBlockStyle",

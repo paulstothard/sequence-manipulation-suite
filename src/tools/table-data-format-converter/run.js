@@ -21,6 +21,12 @@ export async function runTableDataFormatConverter(input, options = {}, context =
 
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "tsv";
   const result = convertTableDataFormat(input, options);
+  if (outputFormat === "json") {
+    const labels = result.columns.map(column => column.label);
+    if (new Set(labels).size !== labels.length) {
+      throw new Error("JSON output requires unique column labels. Rename duplicate headers, or choose TSV or CSV output.");
+    }
+  }
   const output = outputFormat === "report" || outputFormat === "xlsx" ? result.report : result.outputs[outputFormat] ?? result.outputs.tsv ?? "";
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
@@ -39,7 +45,7 @@ export async function runTableDataFormatConverter(input, options = {}, context =
     recordsProcessed: result.rows.length,
     streams: {
       report: makeTextStream(result.report, "text/plain"),
-      table: makeTableStream(result.columns, result.rows, "generic-table")
+      table: makeTableStream(result.columns.map(column => ({ ...column, preserveCellText: true })), result.rows, "generic-table")
     }
   });
 }

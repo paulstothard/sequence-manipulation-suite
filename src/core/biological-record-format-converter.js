@@ -164,11 +164,6 @@ function makeInsdcLocation(ranges, strand = "+") {
   return strand === "-" ? `complement(${body})` : body;
 }
 
-function flatfileInputPart(input) {
-  const parts = splitPairedAnnotationAndFasta(input);
-  return parts.hasMarker && !parts.fastaPart.trim() ? parts.annotationPart : String(input ?? "");
-}
-
 function looksLikeGtf(text) {
   return /\b(?:gene_id|transcript_id)\s+"[^"]*"\s*;?/u.test(String(text ?? ""));
 }
@@ -660,13 +655,17 @@ function formatEmblFeature(feature) {
   return lines.join("\n");
 }
 
-function formatOriginSequence(sequence) {
+function formatOriginSequence(sequence, format = "genbank") {
   const clean = String(sequence ?? "").toLowerCase();
   const lines = [];
   for (let offset = 0; offset < clean.length; offset += 60) {
     const chunk = clean.slice(offset, offset + 60);
     const grouped = chunk.match(/.{1,10}/g)?.join(" ") ?? "";
-    lines.push(`${String(offset + 1).padStart(9, " ")} ${grouped}`);
+    if (format === "embl") {
+      lines.push(`     ${grouped.padEnd(65)} ${String(offset + chunk.length).padStart(9)}`);
+    } else {
+      lines.push(`${String(offset + 1).padStart(9)} ${grouped}`);
+    }
   }
   return lines.join("\n");
 }
@@ -682,14 +681,15 @@ function sequenceComposition(sequence) {
   };
 }
 
-function makeGenbankLikeFlatfile(records, { flavor = "GenBank" } = {}) {
+function makeGenbankLikeFlatfile(records) {
   return records.map((record) => {
     const sequenceLength = record.sequence?.length ?? 0;
-    const molecule = record.molecule === "protein" ? "aa" : (record.molecule || "DNA");
+    const protein = record.molecule === "protein";
+    const unit = protein ? "aa" : "bp";
+    const molecule = protein ? "" : (record.molecule || "DNA");
     const topology = record.topology || "linear";
-    const source = flavor === "DDBJ" ? "DDBJ" : "SMS3";
     return [
-      `LOCUS       ${String(record.accession || "SMS3_RECORD").slice(0, 16).padEnd(16, " ")} ${String(sequenceLength).padStart(11, " ")} ${String(molecule).padEnd(6, " ")} ${topology.padEnd(8, " ")} ${source} ${todayInsdcDate()}`,
+      `LOCUS       ${String(record.accession || "SMS3_RECORD").slice(0, 16).padEnd(16)} ${String(sequenceLength).padStart(11)} ${unit}    ${molecule.padEnd(7)} ${topology.padEnd(8)} UNK ${todayInsdcDate()}`,
       `DEFINITION  ${record.title || record.accession || "Converted SMS3 record"}`,
       `ACCESSION   ${record.accession || "SMS3_RECORD"}`,
       `SOURCE      ${record.organism || "."}`,
@@ -703,31 +703,41 @@ function makeGenbankLikeFlatfile(records, { flavor = "GenBank" } = {}) {
 }
 
 function makeEmblFlatfile(records) {
+  if (records.some(record => record.molecule === "protein")) return null;
   return records.map((record) => {
     const sequenceLength = record.sequence?.length ?? 0;
-    const molecule = record.molecule === "protein" ? "AA" : `${record.molecule || "DNA"}`;
+    const molecule = record.molecule || "DNA";
     const topology = record.topology || "linear";
     const counts = sequenceComposition(record.sequence);
+    const identifier = record.accession || "SMS3_RECORD";
+    const versioned = /^(.+)\.(\d+)$/u.exec(identifier);
+    const accession = versioned?.[1] ?? identifier;
+    const version = versioned?.[2] ?? record.sequenceVersion ?? "1";
     return [
-      `ID   ${record.accession || "SMS3_RECORD"}; SV 1; ${topology}; ${molecule}; STD; UNC; ${sequenceLength} BP.`,
+      `ID   ${accession}; SV ${version}; ${topology}; ${molecule}; STD; UNC; ${sequenceLength} BP.`,
       `DE   ${record.title || record.accession || "Converted SMS3 record"}`,
-      `AC   ${record.accession || "SMS3_RECORD"};`,
+      `AC   ${accession};`,
       `OS   ${record.organism || "."}`,
       "XX",
       "FH   Key             Location/Qualifiers",
       "FH",
       ...record.features.map((feature) => formatEmblFeature(feature)),
       `SQ   Sequence ${sequenceLength} BP; ${counts.a} A; ${counts.c} C; ${counts.g} G; ${counts.t} T; ${counts.other} other;`,
-      formatOriginSequence(record.sequence),
+      formatOriginSequence(record.sequence, "embl"),
       "//"
     ].filter(Boolean).join("\n");
   }).join("\n");
 }
 
+function requireNucleotideExport(text, format) {
+  if (text === null) throw new Error(`${format} nucleotide export requires DNA or RNA records. Choose Protein FASTA or a feature table for protein input.`);
+  return text;
+}
+
 export function serializeBiologicalRecords(records, outputFormat) {
-  if (outputFormat === "genbank") return makeGenbankLikeFlatfile(records, { flavor: "GenBank" });
-  if (outputFormat === "embl") return makeEmblFlatfile(records);
-  if (outputFormat === "ddbj") return makeGenbankLikeFlatfile(records, { flavor: "DDBJ" });
+  if (outputFormat === "genbank") return makeGenbankLikeFlatfile(records);
+  if (outputFormat === "embl") return requireNucleotideExport(makeEmblFlatfile(records), "EMBL");
+  if (outputFormat === "ddbj") return requireNucleotideExport(records.some(record => record.molecule === "protein") ? null : makeGenbankLikeFlatfile(records), "DDBJ");
   if (outputFormat === "gff3-bundle" || outputFormat === "gff3-fasta") {
     return makeGff3Fasta(records, makeGff3Rows(records));
   }
@@ -805,9 +815,11 @@ export function parseBiologicalRecordInput(input, options = {}) {
     warnings: [], sourceFormat: "workflow records"
   };
   const requestedInputFormat = options.inputFormat && options.inputFormat !== "auto" ? options.inputFormat : "auto";
-  const flatfileInput = flatfileInputPart(input);
+  const parts = splitPairedAnnotationAndFasta(input);
+  const flatfileInput = parts.hasMarker && !parts.fastaPart.trim() ? parts.annotationPart : String(input ?? "");
+  const autoPaired = requestedInputFormat === "auto" && parts.paired && parts.fastaPart.trimStart().startsWith(">");
   const requestedPaired = requestedInputFormat === "gff3-fasta" || requestedInputFormat === "gtf-fasta" || requestedInputFormat === "bed-fasta";
-  const parsed = requestedPaired
+  const parsed = requestedPaired || autoPaired
     ? { records: [], warnings: [] }
     : parseFlatfileRecords(flatfileInput);
   const gffWarnings = [];
@@ -849,8 +861,8 @@ export function convertBiologicalRecord(input, options = {}) {
   const gff3Fasta = serializeBiologicalRecords(records, "gff3-bundle");
   const bedFasta = serializeBiologicalRecords(records, "bed-bundle");
   const genbankFlatfile = serializeBiologicalRecords(records, "genbank");
-  const ddbjFlatfile = serializeBiologicalRecords(records, "ddbj");
-  const emblFlatfile = serializeBiologicalRecords(records, "embl");
+  const ddbjFlatfile = records.some(record => record.molecule === "protein") ? null : genbankFlatfile;
+  const emblFlatfile = makeEmblFlatfile(records);
   const hasProteinOnly = records.length > 0 && records.every((record) => record.molecule === "protein");
   const viewer = makeDnaViewerData(makeBiologicalRecordViewerRecords(records), {
     title: "Converted biological record",
@@ -907,8 +919,8 @@ export function makeBiologicalRecordOutput(result, outputFormat) {
   if (outputFormat === "gff3") return result.gff3;
   if (outputFormat === "gff3-bundle" || outputFormat === "gff3-fasta") return result.gff3Fasta;
   if (outputFormat === "genbank") return result.genbankFlatfile;
-  if (outputFormat === "embl") return result.emblFlatfile;
-  if (outputFormat === "ddbj") return result.ddbjFlatfile;
+  if (outputFormat === "embl") return requireNucleotideExport(result.emblFlatfile, "EMBL");
+  if (outputFormat === "ddbj") return requireNucleotideExport(result.ddbjFlatfile, "DDBJ");
   if (outputFormat === "bed") return result.bed;
   if (outputFormat === "bed-bundle" || outputFormat === "bed-fasta") return result.bedFasta;
   if (outputFormat === "viewer-json") return result.viewerJson;

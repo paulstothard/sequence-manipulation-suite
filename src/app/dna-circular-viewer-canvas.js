@@ -1,12 +1,12 @@
 import { installViewerGestureHint } from "./viewer-gesture-hint.js";
-import { viewerViewportHeight, allocateViewerLanes, viewerDensityDecision } from '../core/viewer-viewport-layout.js';
+import { viewerViewportHeight, circularViewerHeightForLegend, allocateViewerLanes, viewerDensityDecision } from '../core/viewer-viewport-layout.js';
 import { VIEWER_VISIBILITY_FOOTER_HEIGHT } from '../core/viewer-feature-visibility.js';
 import { drawViewerFeatureVisibility } from './viewer-feature-visibility.js';
 import { featureDensityBins } from '../core/feature-density.js';
 import { chooseViewerTrackPresentation } from "../core/viewer-track-presentation.js";
 import { drawFeatureFocusGlow, traceCircularFeatureShape } from "./feature-focus-glow.js";
 import { hasCdsTranslations, CDS_TRANSLATION_HELP, drawCircularCdsTranslation } from './viewer-cds-translation.js';
-import { createViewerGeneModelKey, layoutViewerFeatureLegend, drawViewerFeatureLegend } from './viewer-gene-model-key.js';
+import { createViewerGeneModelKey, getViewerCategoryColors, layoutViewerFeatureLegend, drawViewerFeatureLegend } from './viewer-gene-model-key.js';
 import { viewerAlignmentPosition, drawViewerAlignmentGuide } from './viewer-alignment-guide.js';
 import { createFeatureSequenceControls } from './viewer-feature-sequence-ui.js';
 import { createViewerFeatureGroupControls } from './viewer-feature-group-controls.js';
@@ -1908,7 +1908,7 @@ function drawIntervalTrack(ctx, track, cx, cy, outerRadius, innerRadius, state, 
   for (const connector of connectors) {
     const radius = slotLayout ? innerRadius + FEATURE_RING_WIDTH / 2 + connector.slot * (FEATURE_RING_WIDTH + FEATURE_RING_GAP) : (outerRadius + innerRadius) / 2;
     for (const copy of getVisibleIntervalCopies({ start: connector.start + 1, end: connector.end }, state, record.length)) {
-      drawArc(ctx, cx, cy, radius, absToAngle(copy.start, state, arc), absToAngle(copy.end, state, arc), getViewerFeatureTypeStyle(connector.item, stroke).stroke, 1);
+      drawArc(ctx, cx, cy, radius, absToAngle(copy.start, state, arc), absToAngle(copy.end, state, arc), getViewerFeatureTypeStyle(connector.item, stroke, getViewerCategoryColors(record)).stroke, 1);
     }
   }
   for (const placement of placements) {
@@ -1922,7 +1922,7 @@ function drawIntervalTrack(ctx, track, cx, cy, outerRadius, innerRadius, state, 
     const slotOuterRadius = slotLayout ? slotCenterRadius + bandWidth / 2 : outerRadius;
     const startAngle = absToAngle(placement.start, state, arc);
     const endAngle = absToAngle(placement.end, state, arc);
-    const itemStyle = track.type === "digest-fragments" ? { fill, stroke } : getViewerFeatureTypeStyle(item, stroke);
+    const itemStyle = track.type === "digest-fragments" ? { fill, stroke } : getViewerFeatureTypeStyle(item, stroke, getViewerCategoryColors(record));
     const target = {
       kind: "interval",
       type: track.label || track.type || "Feature",
@@ -2706,6 +2706,13 @@ function cloneViewerStateForExport(state, record) {
 function installCircularViewer(panel, record, options = {}) {
   const preserved = reusableCircularViewerSnapshot(options.initialState, record);
   const hideSequenceInterpretationControls = record.hideSequenceInterpretationControls === true;
+  const sequenceAvailable = record.referenceSequenceUnavailable !== true;
+  if (!sequenceAvailable) {
+    const note = document.createElement("p");
+    note.className = "dna-viewer-selection-empty dna-viewer-source-unavailable-note";
+    note.textContent = "Reference sequence unavailable. Annotations and coordinates remain available.";
+    panel.append(note);
+  }
   const toolbar = document.createElement("div");
   toolbar.className = "dna-viewer-toolbar";
   const leftControls = document.createElement("div");
@@ -2849,10 +2856,13 @@ function installCircularViewer(panel, record, options = {}) {
   }
 
   function resize() {
-    state.viewportHeight = viewerViewportHeight(window.innerHeight);
+    canvas.style.minWidth = '0';
+    const availableWidth = canvas.getBoundingClientRect().width;
+    const legendLayout = layoutViewerFeatureLegend(ctx, record, availableWidth);
+    const legendReserve = (legendLayout.height ? legendLayout.height + 12 : 0) + VIEWER_VISIBILITY_FOOTER_HEIGHT;
+    state.viewportHeight = circularViewerHeightForLegend(window.innerHeight, availableWidth, legendReserve);
     stage.style.setProperty('--viewer-height', `${state.viewportHeight}px`);
     stage.closest('.interactive-sequence-viewer-workspace')?.style.setProperty('--viewer-height', `${state.viewportHeight}px`);
-    canvas.style.minWidth = '0';
     canvas.style.height = `${state.viewportHeight}px`;
     const rect = canvas.getBoundingClientRect();
     const previousSize = state.canvasSize;
@@ -3241,6 +3251,7 @@ function installCircularViewer(panel, record, options = {}) {
         renderCurrentRange({ redraw: true });
       },
       copyText: copyViewerText,
+      showSequence: sequenceAvailable,
       copySequence: (selected) => copyViewerText(getCircularSequence(record, selected)),
       canCopyTranslation: (selected, translation = getSelectionTranslation(selected)) =>
         selected?.alphabet !== "protein" && Boolean(translation || getCircularSequence(record, selected).length >= 3),

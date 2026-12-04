@@ -1,5 +1,8 @@
+import { SAM_HARD_LIMITS, SamResourceLimitError, checkSamCancelled, checkSamTextSize, guardedSamChunks } from "./sam-summary-limits.js";
+import { exportDelimitedTable } from "./table.js";
+import { normalizeSamAnalysisOptions } from "./sam-summary-options.js";
 import { isolateSvgStyles } from "./svg-style-scope.js";
-import { streamTextLines } from "./compressed-text-reader.js";
+import { streamTextLineSegments } from "./compressed-text-reader.js";
 
 export const samAlignmentColumns = [
   { id: "qname", label: "Read name" },
@@ -23,7 +26,8 @@ export const samReferenceColumns = [
   { id: "length", label: "Length" },
   { id: "alignments", label: "Alignments" },
   { id: "mapped_alignments", label: "Mapped alignments" },
-  { id: "mean_mapq", label: "Mean MAPQ" },
+  { id: "mean_mapq", label: "Mean available MAPQ" },
+  { id: "mapq_available_alignments", label: "Alignments with MAPQ" },
   { id: "covered_min", label: "Covered min" },
   { id: "covered_max", label: "Covered max" }
 ];
@@ -69,6 +73,7 @@ const FLAG_DEFINITIONS = [
 
 export const OUTPUT_ROW_LIMIT = 10000;
 const ZERO_COVERAGE_EXAMPLE_LIMIT = 8;
+export const SAM_REPORT_REFERENCE_LIMIT = 8;
 
 function escapeXml(value) {
   return String(value ?? "")
@@ -89,13 +94,12 @@ function formatNumber(value, digits = 2) {
   return Number.isInteger(number) ? String(number) : number.toFixed(digits);
 }
 
-function parseHeaderFields(fields) {
+function parseHeaderFields(fields, lineNumber) {
   const parsed = {};
   for (const field of fields) {
-    const match = /^([^:\t]+):(.+)$/.exec(field);
-    if (match) {
-      parsed[match[1]] = match[2];
-    }
+    const match = /^([A-Za-z][A-Za-z0-9]):(.+)$/.exec(field);
+    if (!match || Object.hasOwn(parsed, match[1])) throw new Error(`SAM line ${lineNumber}: invalid or repeated header field.`);
+    parsed[match[1]] = match[2];
   }
   return parsed;
 }
@@ -122,11 +126,13 @@ export function parseSamCigar(cigar) {
   let referenceSpan = 0;
   let queryLength = 0;
   let consumed = "";
+  let validLengths = true;
   const regex = /(\d+)([MIDNSHP=X])/g;
   let match = regex.exec(cigar);
   while (match) {
     const length = Number.parseInt(match[1], 10);
     const op = match[2];
+    if (!Number.isSafeInteger(length) || length < 1 || length > 2147483647) validLengths = false;
     consumed += match[0];
     if ("MDN=X".includes(op)) referenceSpan += length;
     if ("MIS=X".includes(op)) queryLength += length;
@@ -135,7 +141,7 @@ export function parseSamCigar(cigar) {
   return {
     referenceSpan,
     queryLength,
-    valid: consumed.length === cigar.length
+    valid: validLengths && Number.isSafeInteger(referenceSpan) && Number.isSafeInteger(queryLength) && consumed.length === cigar.length
   };
 }
 
@@ -145,6 +151,7 @@ function parseSamCigarOperations(cigar) {
   const regex = /(\d+)([MIDNSHP=X])/g;
   let match = regex.exec(cigar);
   while (match) {
+    if (operations.length >= SAM_HARD_LIMITS.cigarOperationsPerRecord) throw new SamResourceLimitError("CIGAR operations per record", SAM_HARD_LIMITS.cigarOperationsPerRecord);
     operations.push({
       length: Number.parseInt(match[1], 10),
       op: match[2]
@@ -154,6 +161,46 @@ function parseSamCigarOperations(cigar) {
   return operations;
 }
 
+const SAM_REFERENCE_NAME = /^[0-9A-Za-z!#$%&+.\/:;?@^_|~-][0-9A-Za-z!#$%&*+.\/:;=?@^_|~-]*$/;
+
+function samInteger(value, label, lineNumber, min = 0, max = 2147483647) {
+  const number = Number(value);
+  if (!/^-?\d+$/.test(value) || !Number.isSafeInteger(number) || number < min || number > max) {
+    throw new Error(`SAM line ${lineNumber}: ${label} must be an integer from ${min} to ${max}.`);
+  }
+  return number;
+}
+
+function validateSamAlignment(fields, lineNumber) {
+  const fail = message => { throw new Error(`SAM line ${lineNumber}: ${message}`); };
+  if (fields.length < 11) fail("expected at least 11 tab-separated fields.");
+  if (!/^[!-?A-~]{1,254}$/.test(fields[0])) fail("invalid read name.");
+  if (fields[2] !== "*" && !SAM_REFERENCE_NAME.test(fields[2])) fail("invalid RNAME.");
+  if (!["*", "="].includes(fields[6]) && !SAM_REFERENCE_NAME.test(fields[6])) fail("invalid RNEXT.");
+  const flag = samInteger(fields[1], "FLAG", lineNumber, 0, 65535);
+  const pos = samInteger(fields[3], "POS", lineNumber);
+  const mapq = samInteger(fields[4], "MAPQ", lineNumber, 0, 255);
+  samInteger(fields[7], "PNEXT", lineNumber);
+  const tlen = samInteger(fields[8], "TLEN", lineNumber, -2147483647);
+  const cigarInfo = parseSamCigar(fields[5]);
+  if (!cigarInfo.valid) fail("invalid or unsupported CIGAR.");
+  const operations = parseSamCigarOperations(fields[5]);
+  if (operations.some(({op}, index) => op === "H" && index !== 0 && index !== operations.length - 1)) fail("hard clipping must be at a CIGAR end.");
+  if (operations.some(({op}, index) => op === "S" && operations.slice(0, index).some(item => item.op !== "H") && operations.slice(index + 1).some(item => item.op !== "H"))) fail("soft clipping must be at a CIGAR end, optionally inside hard clipping.");
+  if (fields[9] !== "*" && !/^[A-Za-z=.]+$/.test(fields[9])) fail("invalid SEQ characters.");
+  if (fields[10] !== "*" && (!/^[!-~]+$/.test(fields[10]) || fields[9] === "*" || fields[10].length !== fields[9].length)) fail("QUAL must be * or printable Phred+33 characters matching SEQ length.");
+  if (!(flag & 4) && fields[5] !== "*" && fields[9] !== "*" && cigarInfo.queryLength !== fields[9].length) fail("CIGAR query length does not match SEQ length.");
+  if (pos + Math.max(1, cigarInfo.referenceSpan) - 1 > 2147483647) fail("alignment end exceeds the supported SAM coordinate range.");
+  const seenTags = new Set();
+  for (const field of fields.slice(11)) {
+    const match = /^([A-Za-z][A-Za-z0-9]):([AifZHB]):([\s\S]*)$/.exec(field);
+    if (!match || seenTags.has(match[1])) fail("invalid or repeated optional tag.");
+    seenTags.add(match[1]);
+    if (match[1] === "RG" && match[2] !== "Z") fail("RG must have type Z.");
+  }
+  return {flag, pos, mapq, tlen, cigarInfo, operationCount: operations.length};
+}
+
 function describeFlag(flag) {
   const labels = FLAG_DEFINITIONS
     .filter(([bit]) => (flag & bit) !== 0)
@@ -161,15 +208,18 @@ function describeFlag(flag) {
   return labels.length > 0 ? labels.join("; ") : "primary mapped/unpaired";
 }
 
-function ensureReference(referenceMap, name, length = "") {
+function ensureReference(referenceMap, name, length = "", topology = "linear") {
   if (!name || name === "*") return null;
   if (!referenceMap.has(name)) {
+    if (referenceMap.size >= SAM_HARD_LIMITS.references) throw new SamResourceLimitError("SAM reference count", SAM_HARD_LIMITS.references);
     referenceMap.set(name, {
       reference: name,
+      topology,
       length: length ? parseInteger(length) : "",
       alignments: 0,
       mapped_alignments: 0,
       mapqSum: 0,
+      mapqAvailable: 0,
       covered_min: "",
       covered_max: ""
     });
@@ -185,7 +235,8 @@ function updateReferenceStats(referenceStats, row) {
   stats.alignments += 1;
   if (row.status.includes("unmapped")) return;
   stats.mapped_alignments += 1;
-  stats.mapqSum += Number(row.mapq) || 0;
+  if (row.mapq !== 255) { stats.mapqSum += row.mapq; stats.mapqAvailable += 1; }
+  if (row.start === "" || row.end === "") return;
   stats.covered_min = stats.covered_min === "" ? row.start : Math.min(stats.covered_min, row.start);
   stats.covered_max = stats.covered_max === "" ? row.end : Math.max(stats.covered_max, row.end);
 }
@@ -204,12 +255,13 @@ function ensureCoverageStats(coverageStats, reference) {
   return coverageStats.get(reference);
 }
 
-function addCoverageEvent(events, position, delta) {
+function addCoverageEvent(events, position, delta, budget) {
+  if (!events.has(position) && ++budget.count > SAM_HARD_LIMITS.coverageEvents) throw new SamResourceLimitError("Coverage event positions", SAM_HARD_LIMITS.coverageEvents);
   events.set(position, (events.get(position) ?? 0) + delta);
 }
 
-function updateCoverageStats(coverageStats, row) {
-  if (!row || row.status.includes("unmapped") || !row.reference || row.reference === "*") return;
+function updateCoverageStats(coverageStats, row, budget) {
+  if (!row || row.start === "" || row.status.includes("unmapped") || !row.reference || row.reference === "*") return;
   const stats = ensureCoverageStats(coverageStats, row.reference);
   if (!stats) return;
   stats.mappedAlignments += 1;
@@ -221,8 +273,8 @@ function updateCoverageStats(coverageStats, row) {
     if (op === "M" || op === "=" || op === "X") {
       const start = referencePosition;
       const end = referencePosition + length - 1;
-      addCoverageEvent(stats.events, start, 1);
-      addCoverageEvent(stats.events, end + 1, -1);
+      addCoverageEvent(stats.events, start, 1, budget);
+      addCoverageEvent(stats.events, end + 1, -1, budget);
       stats.minCovered = stats.minCovered === "" ? start : Math.min(stats.minCovered, start);
       stats.maxCovered = stats.maxCovered === "" ? end : Math.max(stats.maxCovered, end);
       referencePosition += length;
@@ -233,7 +285,7 @@ function updateCoverageStats(coverageStats, row) {
 }
 
 function overlapsRegion(row, region) {
-  if (!row || row.status.includes("unmapped")) return false;
+  if (!row || row.start === "" || row.status.includes("unmapped")) return false;
   if (region.reference && row.reference !== region.reference) return false;
   if (region.start && row.end < region.start) return false;
   if (region.end && row.start > region.end) return false;
@@ -250,7 +302,7 @@ function chooseRegion(rows, options) {
   const minStart = Math.min(...sameReference.map((row) => row.start).filter(Number.isFinite));
   const maxEnd = Math.max(...sameReference.map((row) => row.end).filter(Number.isFinite));
   const start = requestedStart > 0 ? requestedStart : (Number.isFinite(minStart) ? minStart : 1);
-  const end = requestedEnd > 0 ? Math.max(requestedEnd, start) : (Number.isFinite(maxEnd) ? maxEnd : start);
+  const end = requestedEnd > 0 ? Math.max(requestedEnd, start) : (Number.isFinite(maxEnd) ? Math.max(start, maxEnd) : start);
   return { reference, start, end };
 }
 
@@ -262,15 +314,15 @@ function chooseRegionFromStats(referenceStats, firstMappedReference, options) {
   const requestedEnd = parseInteger(options.regionEnd, 0);
   const start = requestedStart > 0
     ? requestedStart
-    : (Number.isFinite(Number(stats?.covered_min)) ? Number(stats.covered_min) : 1);
+    : (stats?.covered_min !== "" && Number.isFinite(Number(stats?.covered_min)) ? Number(stats.covered_min) : 1);
   const end = requestedEnd > 0
     ? Math.max(requestedEnd, start)
-    : (Number.isFinite(Number(stats?.covered_max)) ? Number(stats.covered_max) : start);
+    : (stats?.covered_max !== "" && Number.isFinite(Number(stats?.covered_max)) ? Math.max(start, Number(stats.covered_max)) : start);
   return { reference, start, end };
 }
 
 function shouldKeepForRegionOutput(row, firstMappedReference, options) {
-  if (!row || row.status.includes("unmapped")) return false;
+  if (!row || row.start === "" || row.status.includes("unmapped")) return false;
   const requestedReference = String(options.chromosome ?? "").trim();
   const reference = requestedReference || firstMappedReference || row.reference;
   if (reference && row.reference !== reference) return false;
@@ -287,25 +339,23 @@ function addSamInputWarnings(warnings, {
   headerLines,
   alignmentLines,
   referenceStats,
-  options
+  options,
+  region
 }) {
   if (headerLines === 0 && alignmentLines > 0) {
     warnings.push("SAM file has no header; reference lengths, sort order, and read-group sample names may be unavailable.");
   }
-  const requestedReference = String(options.chromosome ?? "").trim();
+  if (options.samRegionRequired === false) return;
+  const requestedReference = String(region?.reference ?? options.chromosome ?? "").trim();
   if (requestedReference && referenceStats.size > 0 && !referenceStats.has(requestedReference)) {
     const examples = [...referenceStats.keys()].slice(0, 6).join(", ");
-    warnings.push(`Region reference "${requestedReference}" was not found in the SAM header or mapped alignments. Available references include: ${examples}.`);
+    throw new Error(`Region reference "${requestedReference}" was not found in the SAM header or mapped alignments. Available references include: ${examples}.`);
   }
   const stats = referenceStats.get(requestedReference);
-  const requestedStart = parseInteger(options.regionStart, 0);
-  const requestedEnd = parseInteger(options.regionEnd, 0);
-  if (stats?.length) {
-    if (requestedStart > stats.length) {
-      warnings.push(`Region start ${requestedStart.toLocaleString()} is beyond ${requestedReference} length ${Number(stats.length).toLocaleString()}.`);
-    } else if (requestedEnd > stats.length) {
-      warnings.push(`Region end ${requestedEnd.toLocaleString()} is beyond ${requestedReference} length ${Number(stats.length).toLocaleString()}.`);
-    }
+  const requestedStart = Number(region?.start ?? options.regionStart);
+  const requestedEnd = Number(region?.end ?? options.regionEnd);
+  if (stats?.length && (requestedStart > stats.length || requestedEnd > stats.length)) {
+    throw new Error(`Region ${requestedReference}:${requestedStart}-${requestedEnd} exceeds reference length ${Number(stats.length).toLocaleString('en-US')}.`);
   }
 }
 
@@ -389,7 +439,7 @@ function chooseCoverageScope(reference, coverageStats, referenceStats, options =
       lengthSource: "SAM @SQ LN"
     };
   }
-  if (coverageStats?.minCovered !== "" && coverageStats?.maxCovered !== "") {
+  if (Number.isFinite(coverageStats?.minCovered) && Number.isFinite(coverageStats?.maxCovered)) {
     return {
       scope: "observed span",
       start: Number(coverageStats.minCovered),
@@ -447,8 +497,8 @@ function buildCoverageRows(coverageStats, referenceStats, options = {}, warnings
       scope_length: scopeLength,
       mapped_alignments: coverage?.mappedAlignments ?? referenceRow?.mapped_alignments ?? 0,
       covered_bases: summary.coveredBases,
-      breadth_percent: formatNumber(breadth),
-      mean_depth: formatNumber(meanDepth),
+      breadth_percent: breadth,
+      mean_depth: meanDepth,
       max_depth: summary.maxDepth,
       total_depth: summary.totalDepth,
       zero_coverage_region_count: summary.zeroCoverageRegionCount,
@@ -465,275 +515,106 @@ function buildCoverageRows(coverageStats, referenceStats, options = {}, warnings
   return rows;
 }
 
-export function analyzeSam(input, options = {}, context = {}) {
-  context.throwIfCancelled?.();
-  const text = String(input ?? "");
-  const warnings = [];
-  if (!text.trim()) {
-    return makeEmptySamResult(["No SAM text was supplied."]);
-  }
-  if (text.startsWith("BAM\u0001")) {
-    return makeEmptySamResult([
-      "Binary BAM cannot be pasted into the text area. Choose Indexed BAM region file mode, then provide a BAM file and matching BAI/CSI index so SMS3 can query the requested region."
-    ]);
-  }
-
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  const headerCounts = new Map();
-  const readGroups = new Map();
-  const referenceStats = new Map();
-  const coverageStats = new Map();
-  const alignments = [];
-  const flagCounts = new Map(FLAG_DEFINITIONS.map(([bit]) => [bit, 0]));
-  let headerLines = 0;
-  let malformed = 0;
-  let alignmentLines = 0;
-  let mapped = 0;
-  let unmapped = 0;
-  let truncatedRows = 0;
-  let firstMappedReference = "";
-  const maxAlignments = Math.min(1000, Math.max(1, parseInteger(options.maxAlignments, 200)));
-  const regionRows = [];
-  let regionOverlapCount = 0;
-
-  for (let index = 0; index < lines.length; index += 1) {
-    if (index % 2000 === 0) {
-      context.throwIfCancelled?.();
-      context.reportProgress?.({ phase: "parsing-sam", progress: Math.min(0.65, index / Math.max(1, lines.length)) });
-    }
-    const line = lines[index];
-    if (!line.trim()) continue;
-    if (line.startsWith("@")) {
-      headerLines += 1;
-      const fields = line.split("\t");
-      const type = fields[0].slice(1);
-      headerCounts.set(type, (headerCounts.get(type) ?? 0) + 1);
-      const parsedFields = parseHeaderFields(fields.slice(1));
-      if (type === "SQ" && parsedFields.SN) {
-        ensureReference(referenceStats, parsedFields.SN, parsedFields.LN);
-      }
-      if (type === "RG" && parsedFields.ID) {
-        readGroups.set(parsedFields.ID, parsedFields.SM || "");
-      }
-      continue;
-    }
-
-    const fields = line.split("\t");
-    if (fields.length < 11) {
-      malformed += 1;
-      continue;
-    }
-    alignmentLines += 1;
-    const flag = parseInteger(fields[1], 0);
-    const pos = parseInteger(fields[3], 0);
-    const mapq = parseInteger(fields[4], 0);
-    const tlen = parseInteger(fields[8], 0);
-    const cigarInfo = parseSamCigar(fields[5]);
-    if (!cigarInfo.valid) {
-      warnings.push(`Read ${fields[0]} has a CIGAR string that was not fully parsed: ${fields[5]}.`);
-    }
-    const optional = parseOptionalFields(fields.slice(11));
-    const status = describeFlag(flag);
-    const isUnmapped = (flag & 0x4) !== 0 || fields[2] === "*" || pos <= 0;
-    const readSequence = fields[9] === "*" ? "" : fields[9];
-    const readQuality = fields[10] === "*" ? "" : fields[10];
-    const referenceSpan = isUnmapped ? 0 : Math.max(1, cigarInfo.referenceSpan || (readSequence ? readSequence.length : 1));
-    const row = {
-      qname: fields[0],
-      flag,
-      reference: fields[2],
-      start: isUnmapped ? "" : pos,
-      end: isUnmapped ? "" : pos + referenceSpan - 1,
-      strand: (flag & 0x10) !== 0 ? "-" : "+",
-      mapq,
-      cigar: fields[5],
-      read_length: readSequence ? readSequence.length : cigarInfo.queryLength,
-      read_sequence: readSequence,
-      read_quality: readQuality,
-      reference_span: referenceSpan,
-      template_length: tlen,
-      read_group: optional.RG || "",
-      sample: optional.RG ? readGroups.get(optional.RG) || "" : "",
-      status
-    };
-    for (const [bit] of FLAG_DEFINITIONS) {
-      if ((flag & bit) !== 0) flagCounts.set(bit, (flagCounts.get(bit) ?? 0) + 1);
-    }
-    if (isUnmapped) {
-      unmapped += 1;
-    } else {
-      mapped += 1;
-      if (!firstMappedReference) {
-        firstMappedReference = row.reference;
-      }
-      updateReferenceStats(referenceStats, row);
-      updateCoverageStats(coverageStats, row);
-      if (shouldKeepForRegionOutput(row, firstMappedReference, options)) {
-        regionOverlapCount += 1;
-        if (regionRows.length < maxAlignments) {
-          regionRows.push(row);
-        }
-      }
-    }
-    if (alignments.length < OUTPUT_ROW_LIMIT) {
-      alignments.push(row);
-    } else {
-      truncatedRows += 1;
-    }
-  }
-
-  if (malformed > 0) {
-    warnings.push(`${malformed.toLocaleString()} malformed alignment line(s) were skipped because they had fewer than 11 SAM fields.`);
-  }
-  if (truncatedRows > 0) {
-    warnings.push(`Alignment table materialization was capped at ${OUTPUT_ROW_LIMIT.toLocaleString()} rows; ${truncatedRows.toLocaleString()} additional row(s) were summarized but not retained for output.`);
-  }
-
-  const referenceRows = [...referenceStats.values()].map((stats) => ({
-    reference: stats.reference,
-    length: stats.length,
-    alignments: stats.alignments,
-    mapped_alignments: stats.mapped_alignments,
-    mean_mapq: stats.mapped_alignments > 0 ? formatNumber(stats.mapqSum / stats.mapped_alignments) : "",
-    covered_min: stats.covered_min,
-    covered_max: stats.covered_max
-  }));
-  addSamInputWarnings(warnings, {
-    headerLines,
-    alignmentLines,
-    referenceStats,
-    options
-  });
-  const flagRows = FLAG_DEFINITIONS.map(([flag, label]) => ({
-    flag,
-    label,
-    count: flagCounts.get(flag) ?? 0,
-    percent: alignmentLines > 0 ? formatNumber(((flagCounts.get(flag) ?? 0) / alignmentLines) * 100) : "0"
-  }));
-  const coverageRows = buildCoverageRows(coverageStats, referenceStats, options, warnings);
-  const region = referenceStats.size > 0
-    ? chooseRegionFromStats(referenceStats, firstMappedReference, options)
-    : chooseRegion(alignments, options);
-  const regionOmitted = Math.max(0, regionOverlapCount - regionRows.length);
-  if (regionOmitted > 0) {
-    warnings.push(`Region output was capped at ${maxAlignments.toLocaleString()} overlapping alignment(s); ${regionOmitted.toLocaleString()} additional overlapping alignment(s) were summarized but not drawn or emitted in the selected region table.`);
-  }
-  const report = makeSamReport({
-    lineCount: lines.length,
-    headerLines,
-    headerCounts,
-    alignmentLines,
-    mapped,
-    unmapped,
-    referenceRows,
-    coverageRows,
-    readGroups,
-    region,
-    regionRows,
-    regionOmitted,
-    warnings
-  });
-  return {
-    report,
-    warnings,
-    lineCount: lines.length,
-    headerLines,
-    alignmentLines,
-    mapped,
-    unmapped,
-    alignments,
-    referenceRows,
-    coverageRows,
-    flagRows,
-    region,
-    regionRows,
-    regionOmitted
-  };
-}
-
-export async function analyzeSamChunks(chunks, options = {}, context = {}) {
-  context.throwIfCancelled?.();
+function makeSamAccumulator(options, context) {
+  options = normalizeSamAnalysisOptions(options);
+  const wanted = Array.isArray(options.samOutputPlan) ? new Set(options.samOutputPlan) : null;
+  const needs = id => !wanted || wanted.has(id);
+  const retainRegion = (needs("report") && options.includeSamRegionPreview !== false) || ["alignments", "regionSvg", "viewer"].some(needs);
+  const retainCoverage = ['report', 'coverage', 'regionSvg'].some(needs);
   const warnings = [];
   const headerCounts = new Map();
   const readGroups = new Map();
+  const programIds = new Set();
   const referenceStats = new Map();
   const coverageStats = new Map();
+  const coverageBudget = {count: 0};
+  let cigarOperations = 0;
   const alignments = [];
   const flagCounts = new Map(FLAG_DEFINITIONS.map(([bit]) => [bit, 0]));
   let lineCount = 0;
+  let firstNonEmptyLine = "";
   let headerLines = 0;
-  let malformed = 0;
   let alignmentLines = 0;
   let mapped = 0;
   let unmapped = 0;
+  let unavailableCigar = 0;
+  let unavailablePosition = 0;
   let truncatedRows = 0;
   let firstMappedReference = "";
-  const maxAlignments = Math.min(1000, Math.max(1, parseInteger(options.maxAlignments, 200)));
+  const maxAlignments = options.maxAlignments;
   const regionRows = [];
   let regionOverlapCount = 0;
-  let firstNonEmptyLine = "";
 
-  for await (const line of streamTextLines(chunks)) {
+  function consume(line) {
     lineCount += 1;
-    if (lineCount % 2000 === 0) {
-      context.throwIfCancelled?.();
-      context.reportProgress?.({ phase: "parsing-sam", linesProcessed: lineCount });
-      await context.yieldIfNeeded?.();
-    }
-    if (!line.trim()) continue;
-    if (!firstNonEmptyLine) {
+    if (lineCount > SAM_HARD_LIMITS.lines) throw new SamResourceLimitError("SAM input lines", SAM_HARD_LIMITS.lines);
+    if (line.length > SAM_HARD_LIMITS.lineCharacters) throw new SamResourceLimitError("SAM line characters", SAM_HARD_LIMITS.lineCharacters);
+    if (line.trim() && !firstNonEmptyLine) {
       firstNonEmptyLine = line;
-      if (firstNonEmptyLine.startsWith("BAM\u0001")) {
-        return makeEmptySamResult([
-          "Binary BAM cannot be streamed as text. Choose Indexed BAM region file mode, then provide a BAM file and matching BAI/CSI index so SMS3 can query the requested region."
-        ]);
-      }
+      if (line.startsWith("BAM\u0001")) return;
     }
+    if (!line.trim()) return;
     if (line.startsWith("@")) {
       headerLines += 1;
       const fields = line.split("\t");
       const type = fields[0].slice(1);
       headerCounts.set(type, (headerCounts.get(type) ?? 0) + 1);
-      const parsedFields = parseHeaderFields(fields.slice(1));
-      if (type === "SQ" && parsedFields.SN) {
-        ensureReference(referenceStats, parsedFields.SN, parsedFields.LN);
+      if (alignmentLines > 0) throw new Error(`SAM line ${lineCount}: headers must precede alignments.`);
+      if (!["HD", "SQ", "RG", "PG", "CO"].includes(type)) throw new Error(`SAM line ${lineCount}: unsupported SAM header type.`);
+      const parsedFields = type === "CO" ? {} : parseHeaderFields(fields.slice(1), lineCount);
+      if (type === "HD" && (!/^\d+\.\d+$/.test(parsedFields.VN ?? "") || headerCounts.get("HD") > 1)) throw new Error(`SAM line ${lineCount}: @HD requires one valid VN header.`);
+      if (["RG", "PG"].includes(type) && !parsedFields.ID) throw new Error(`SAM line ${lineCount}: @${type} requires ID.`);
+      if (type === "PG") {
+        if (programIds.has(parsedFields.ID)) throw new Error(`SAM line ${lineCount}: repeated @PG ID.`);
+        programIds.add(parsedFields.ID);
+      }
+      if (type === "SQ") {
+        if (!parsedFields.SN || !parsedFields.LN || referenceStats.has(parsedFields.SN)) throw new Error(`SAM line ${lineCount}: @SQ requires a unique SN and a positive LN.`);
+        if (!SAM_REFERENCE_NAME.test(parsedFields.SN)) throw new Error(`SAM line ${lineCount}: invalid @SQ SN.`);
+        if (parsedFields.TP && !["linear", "circular"].includes(parsedFields.TP)) throw new Error(`SAM line ${lineCount}: unsupported @SQ topology.`);
+        samInteger(parsedFields.LN, "@SQ LN", lineCount, 1);
+        ensureReference(referenceStats, parsedFields.SN, parsedFields.LN, parsedFields.TP);
       }
       if (type === "RG" && parsedFields.ID) {
+        if (readGroups.has(parsedFields.ID)) throw new Error(`SAM line ${lineCount}: repeated @RG ID.`);
         readGroups.set(parsedFields.ID, parsedFields.SM || "");
       }
-      continue;
+      return;
     }
 
     const fields = line.split("\t");
-    if (fields.length < 11) {
-      malformed += 1;
-      continue;
-    }
-    alignmentLines += 1;
-    const flag = parseInteger(fields[1], 0);
-    const pos = parseInteger(fields[3], 0);
-    const mapq = parseInteger(fields[4], 0);
-    const tlen = parseInteger(fields[8], 0);
-    const cigarInfo = parseSamCigar(fields[5]);
-    if (!cigarInfo.valid) {
-      warnings.push(`Read ${fields[0]} has a CIGAR string that was not fully parsed: ${fields[5]}.`);
-    }
+    const {flag, pos, mapq, tlen, cigarInfo, operationCount} = validateSamAlignment(fields, lineCount);
+    if (++alignmentLines > SAM_HARD_LIMITS.alignments) throw new SamResourceLimitError("SAM alignment count", SAM_HARD_LIMITS.alignments);
+    if ((cigarOperations += operationCount) > SAM_HARD_LIMITS.cigarOperations) throw new SamResourceLimitError("SAM CIGAR operations", SAM_HARD_LIMITS.cigarOperations);
     const optional = parseOptionalFields(fields.slice(11));
-    const status = describeFlag(flag);
-    const isUnmapped = (flag & 0x4) !== 0 || fields[2] === "*" || pos <= 0;
+    const isUnmapped = (flag & 0x4) !== 0;
+    const hasPosition = !isUnmapped && fields[2] !== "*" && pos > 0;
+    if (headerCounts.get("SQ")) {
+      for (const reference of [fields[2], fields[6]]) {
+        if (!["*", "="].includes(reference) && !referenceStats.has(reference)) throw new Error(`SAM line ${lineCount}: reference ${reference} is absent from @SQ headers.`);
+      }
+    }
+    const declaredReference = referenceStats.get(fields[2]);
+    if (hasPosition && declaredReference?.length && pos + Math.max(1, cigarInfo.referenceSpan) - 1 > declaredReference.length) {
+      if (declaredReference.topology === "circular") throw new Error(`SAM line ${lineCount}: circular origin-spanning alignments require split SAM records for linear region summaries.`);
+      throw new Error(`SAM line ${lineCount}: alignment extends beyond the @SQ reference length.`);
+    }
+    const status = [describeFlag(flag), ...(!isUnmapped && !hasPosition ? ["mapping coordinates unavailable"] : []), ...(!isUnmapped && fields[5] === "*" ? ["CIGAR unavailable; position anchor only"] : [])].join("; ");
+    if (!isUnmapped && !hasPosition) unavailablePosition += 1;
+    if (!isUnmapped && fields[5] === "*") unavailableCigar += 1;
     const readSequence = fields[9] === "*" ? "" : fields[9];
     const readQuality = fields[10] === "*" ? "" : fields[10];
-    const referenceSpan = isUnmapped ? 0 : Math.max(1, cigarInfo.referenceSpan || (readSequence ? readSequence.length : 1));
+    const referenceSpan = hasPosition ? cigarInfo.referenceSpan : 0;
     const row = {
       qname: fields[0],
       flag,
       reference: fields[2],
-      start: isUnmapped ? "" : pos,
-      end: isUnmapped ? "" : pos + referenceSpan - 1,
+      start: hasPosition ? pos : "",
+      end: hasPosition ? pos + Math.max(1, referenceSpan) - 1 : "",
       strand: (flag & 0x10) !== 0 ? "-" : "+",
       mapq,
       cigar: fields[5],
-      read_length: readSequence ? readSequence.length : cigarInfo.queryLength,
+      read_length: readSequence ? readSequence.length : fields[5] !== "*" ? cigarInfo.queryLength : "",
       read_sequence: readSequence,
       read_quality: readQuality,
       reference_span: referenceSpan,
@@ -745,99 +626,145 @@ export async function analyzeSamChunks(chunks, options = {}, context = {}) {
     for (const [bit] of FLAG_DEFINITIONS) {
       if ((flag & bit) !== 0) flagCounts.set(bit, (flagCounts.get(bit) ?? 0) + 1);
     }
+    updateReferenceStats(referenceStats, row);
     if (isUnmapped) {
       unmapped += 1;
     } else {
       mapped += 1;
-      if (!firstMappedReference) {
+      if (!firstMappedReference && hasPosition) {
         firstMappedReference = row.reference;
       }
-      updateReferenceStats(referenceStats, row);
-      updateCoverageStats(coverageStats, row);
-      if (shouldKeepForRegionOutput(row, firstMappedReference, options)) {
+      if (retainCoverage) updateCoverageStats(coverageStats, row, coverageBudget);
+      if (retainRegion && shouldKeepForRegionOutput(row, firstMappedReference, options)) {
         regionOverlapCount += 1;
         if (regionRows.length < maxAlignments) {
           regionRows.push(row);
         }
       }
     }
-    if (alignments.length < OUTPUT_ROW_LIMIT) {
+    if (!wanted && alignments.length < OUTPUT_ROW_LIMIT) {
       alignments.push(row);
-    } else {
+    } else if (!wanted) {
       truncatedRows += 1;
     }
   }
+  function finish() {
+    if (firstNonEmptyLine.startsWith("BAM\u0001")) return makeEmptySamResult(["Binary BAM cannot be read as SAM text. Choose Indexed BAM region file mode and provide a matching BAI/CSI index."]);
+    if (!firstNonEmptyLine) return makeEmptySamResult(["No SAM text was supplied."]);
 
-  if (!firstNonEmptyLine) {
-    return makeEmptySamResult(["No SAM text was supplied."]);
-  }
-  if (malformed > 0) {
-    warnings.push(`${malformed.toLocaleString()} malformed alignment line(s) were skipped because they had fewer than 11 SAM fields.`);
-  }
-  if (truncatedRows > 0) {
-    warnings.push(`Alignment table materialization was capped at ${OUTPUT_ROW_LIMIT.toLocaleString()} rows; ${truncatedRows.toLocaleString()} additional row(s) were summarized but not retained for output.`);
-  }
+    if (unavailableCigar) warnings.push(`${unavailableCigar.toLocaleString()} mapped alignment(s) have unavailable CIGAR; only known position anchors are shown, with no inferred aligned depth or read bases.`);
+    if (unavailablePosition) warnings.push(`${unavailablePosition.toLocaleString()} FLAG-mapped alignment(s) have unavailable mapping coordinates and are excluded from region output and depth.`);
+    if (truncatedRows > 0) {
+      warnings.push(`Alignment table materialization was capped at ${OUTPUT_ROW_LIMIT.toLocaleString()} rows; ${truncatedRows.toLocaleString()} additional row(s) were summarized but not retained for output.`);
+    }
 
-  const referenceRows = [...referenceStats.values()].map((stats) => ({
-    reference: stats.reference,
-    length: stats.length,
-    alignments: stats.alignments,
-    mapped_alignments: stats.mapped_alignments,
-    mean_mapq: stats.mapped_alignments > 0 ? formatNumber(stats.mapqSum / stats.mapped_alignments) : "",
-    covered_min: stats.covered_min,
-    covered_max: stats.covered_max
-  }));
-  addSamInputWarnings(warnings, {
-    headerLines,
-    alignmentLines,
-    referenceStats,
-    options
-  });
-  const flagRows = FLAG_DEFINITIONS.map(([flag, label]) => ({
-    flag,
-    label,
-    count: flagCounts.get(flag) ?? 0,
-    percent: alignmentLines > 0 ? formatNumber(((flagCounts.get(flag) ?? 0) / alignmentLines) * 100) : "0"
-  }));
-  const coverageRows = buildCoverageRows(coverageStats, referenceStats, options, warnings);
-  const region = referenceStats.size > 0
-    ? chooseRegionFromStats(referenceStats, firstMappedReference, options)
-    : chooseRegion(alignments, options);
-  const regionOmitted = Math.max(0, regionOverlapCount - regionRows.length);
-  if (regionOmitted > 0) {
-    warnings.push(`Region output was capped at ${maxAlignments.toLocaleString()} overlapping alignment(s); ${regionOmitted.toLocaleString()} additional overlapping alignment(s) were summarized but not drawn or emitted in the selected region table.`);
+    const referenceRows = [...referenceStats.values()].map((stats) => ({
+      reference: stats.reference,
+      length: stats.length,
+      alignments: stats.alignments,
+      mapped_alignments: stats.mapped_alignments,
+      mean_mapq: stats.mapqAvailable > 0 ? stats.mapqSum / stats.mapqAvailable : "",
+      mapq_available_alignments: stats.mapqAvailable,
+      covered_min: stats.covered_min,
+      covered_max: stats.covered_max
+    }));
+    const region = referenceStats.size > 0
+      ? chooseRegionFromStats(referenceStats, firstMappedReference, options)
+      : chooseRegion(alignments, options);
+    addSamInputWarnings(warnings, {
+      headerLines,
+      alignmentLines,
+      referenceStats,
+      options,
+      region
+    });
+    const flagRows = needs("flags") ? FLAG_DEFINITIONS.map(([flag, label]) => ({
+      flag,
+      label,
+      count: flagCounts.get(flag) ?? 0,
+      percent: alignmentLines > 0 ? ((flagCounts.get(flag) ?? 0) / alignmentLines) * 100 : ""
+    })) : [];
+    const coverageRows = needs("coverage") || needs("report") ? buildCoverageRows(coverageStats, referenceStats, options, warnings) : [];
+    const regionOmitted = Math.max(0, regionOverlapCount - regionRows.length);
+    if (regionOmitted > 0) {
+      warnings.push(`Region output was capped at ${maxAlignments.toLocaleString()} overlapping alignment(s); ${regionOmitted.toLocaleString()} additional overlapping alignment(s) were summarized but not drawn or emitted in the selected region table.`);
+    }
+    const report = needs("report") ? makeSamReport({
+      lineCount: lineCount,
+      headerLines,
+      headerCounts,
+      alignmentLines,
+      mapped,
+      unmapped,
+      referenceRows,
+      coverageRows,
+      readGroups,
+      region,
+      regionRows,
+      regionOmitted,
+      includeRegionPreview: options.includeSamRegionPreview !== false,
+      warnings
+    }) : "";
+    return {
+      report,
+      warnings,
+      lineCount: lineCount,
+      headerLines,
+      alignmentLines,
+      mapped,
+      unmapped,
+      alignments,
+      referenceRows,
+      coverageRows,
+      flagRows,
+      region,
+      regionRows,
+      regionOmitted,
+      regionCoverageSegments: needs("regionSvg") ? computeCoverageSegments(coverageStats.get(region.reference)?.events ?? new Map(), region) : []
+    };
   }
-  const report = makeSamReport({
-    lineCount,
-    headerLines,
-    headerCounts,
-    alignmentLines,
-    mapped,
-    unmapped,
-    referenceRows,
-    coverageRows,
-    readGroups,
-    region,
-    regionRows,
-    regionOmitted,
-    warnings
-  });
-  return {
-    report,
-    warnings,
-    lineCount,
-    headerLines,
-    alignmentLines,
-    mapped,
-    unmapped,
-    alignments,
-    referenceRows,
-    coverageRows,
-    flagRows,
-    region,
-    regionRows,
-    regionOmitted
-  };
+  return { consume, finish };
+}
+
+export function analyzeSam(input, options = {}, context = {}) {
+  checkSamCancelled(context);
+  const text = String(input ?? "");
+  checkSamTextSize(text);
+  const accumulator = makeSamAccumulator(options, context);
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  if (lines.at(-1) === "") lines.pop();
+  for (let index = 0; index < lines.length; index += 1) {
+    if (index % 2000 === 0) {
+      checkSamCancelled(context);
+      context.reportProgress?.({ phase: "parsing-sam", progress: Math.min(0.65, index / Math.max(1, lines.length)) });
+    }
+    accumulator.consume(lines[index]);
+  }
+  return accumulator.finish();
+}
+
+export async function analyzeSamChunks(chunks, options = {}, context = {}) {
+  checkSamCancelled(context);
+  const accumulator = makeSamAccumulator(options, context);
+  let lineCount = 0, fragments = [], characters = 0;
+  for await (const segment of streamTextLineSegments(guardedSamChunks(chunks, context), {signal: context.signal, maxSegmentCharacters: 65536})) {
+    checkSamCancelled(context);
+    characters += segment.text.length;
+    if (characters > SAM_HARD_LIMITS.lineCharacters) throw new SamResourceLimitError("SAM line characters", SAM_HARD_LIMITS.lineCharacters);
+    fragments.push(segment.text);
+    if (segment.endOfLine) {
+      accumulator.consume(fragments.length === 1 ? fragments[0] : fragments.join(""));
+      lineCount++;
+      fragments = []; characters = 0;
+    }
+    if (lineCount % 2000 === 0 || !segment.endOfLine) {
+      context.reportProgress?.({ phase: "parsing-sam", linesProcessed: lineCount });
+      if (context.yieldIfNeeded) await context.yieldIfNeeded();
+      else await new Promise(resolve => setTimeout(resolve, 0));
+    }
+  }
+  checkSamCancelled(context);
+  return accumulator.finish();
 }
 
 function makeEmptySamResult(warnings = []) {
@@ -852,7 +779,7 @@ function makeEmptySamResult(warnings = []) {
     alignments: [],
     referenceRows: [],
     coverageRows: [],
-    flagRows: FLAG_DEFINITIONS.map(([flag, label]) => ({ flag, label, count: 0, percent: "0" })),
+    flagRows: FLAG_DEFINITIONS.map(([flag, label]) => ({ flag, label, count: 0, percent: "" })),
     region: { reference: "", start: 1, end: 1 },
     regionRows: [],
     regionOmitted: 0
@@ -878,18 +805,20 @@ function makeSamReport(result) {
     }
   }
   if (result.referenceRows.length > 0) {
-    lines.push("", "Top references:");
-    for (const row of result.referenceRows.slice(0, 8)) {
+    lines.push("", "Reference summaries:");
+    if (result.referenceRows.length > SAM_REPORT_REFERENCE_LIMIT) lines.push(`Showing the first ${SAM_REPORT_REFERENCE_LIMIT} of ${result.referenceRows.length} references in input order; ${result.referenceRows.length - SAM_REPORT_REFERENCE_LIMIT} omitted from this report.`);
+    for (const row of result.referenceRows.slice(0, SAM_REPORT_REFERENCE_LIMIT)) {
       lines.push(`- ${row.reference}: ${Number(row.mapped_alignments).toLocaleString()} mapped alignment(s)${row.length ? `, length ${Number(row.length).toLocaleString()}` : ""}`);
     }
   }
   if (result.coverageRows?.length > 0) {
     lines.push("", "Coverage summary:");
-    for (const row of result.coverageRows.slice(0, 8)) {
-      lines.push(`- ${row.reference} ${row.scope_start}-${row.scope_end} (${row.scope}): mean depth ${row.mean_depth}x, breadth ${row.breadth_percent}%, zero-coverage regions ${Number(row.zero_coverage_region_count).toLocaleString()}`);
+    if (result.coverageRows.length > SAM_REPORT_REFERENCE_LIMIT) lines.push(`Showing the first ${SAM_REPORT_REFERENCE_LIMIT} of ${result.coverageRows.length} coverage summaries; ${result.coverageRows.length - SAM_REPORT_REFERENCE_LIMIT} omitted. Choose Coverage statistics table for all references.`);
+    for (const row of result.coverageRows.slice(0, SAM_REPORT_REFERENCE_LIMIT)) {
+      lines.push(`- ${row.reference} ${row.scope_start}-${row.scope_end} (${row.scope}): mean depth ${formatNumber(row.mean_depth)}x, breadth ${formatNumber(row.breadth_percent)}%, zero-coverage regions ${Number(row.zero_coverage_region_count).toLocaleString()}`);
     }
   }
-  if (result.region.reference) {
+  if (result.region.reference && result.includeRegionPreview !== false) {
     lines.push(
       "",
       `Region preview: ${result.region.reference}:${Number(result.region.start).toLocaleString()}-${Number(result.region.end).toLocaleString()}`,
@@ -905,13 +834,7 @@ function makeSamReport(result) {
 }
 
 export function makeSamTableTsv(columns, rows) {
-  const header = columns.map((column) => column.label).join("\t");
-  const body = rows.map((row) => columns.map((column) => escapeTsv(row[column.id])).join("\t"));
-  return [header, ...body].join("\n");
-}
-
-function escapeTsv(value) {
-  return String(value ?? "").replace(/\r?\n/g, " ").replace(/\t/g, " ");
+  return exportDelimitedTable(columns.map(column => ({ ...column, label: column.id })), rows, "\t");
 }
 
 function scaleCoordinate(position, region, left, width) {
@@ -929,7 +852,9 @@ function scaleBoundary(position, region, left, width) {
   return left + ((Number(position) - start) / span) * width;
 }
 
-function assignReadLanes(rows, maxLanes = 14) {
+export const SAM_REGION_MAP_LANES = 14;
+
+function assignReadLanes(rows, maxLanes = SAM_REGION_MAP_LANES) {
   const laneEnds = [];
   const placed = [];
   let omitted = 0;
@@ -983,27 +908,14 @@ function makeRegionAxisTicks(region, left, width) {
     }));
 }
 
-function computeCoverageSegments(rows, region) {
+function computeCoverageSegments(events, region) {
   const start = Number(region.start);
   const end = Number(region.end);
-  const events = new Map();
-  const addEvent = (position, delta) => {
-    events.set(position, (events.get(position) ?? 0) + delta);
-  };
-  for (const row of rows) {
-    const segmentStart = Math.max(start, Number(row.start));
-    const segmentEndExclusive = Math.min(end + 1, Number(row.end) + 1);
-    if (segmentEndExclusive <= segmentStart) {
-      continue;
-    }
-    addEvent(segmentStart, 1);
-    addEvent(segmentEndExclusive, -1);
-  }
   const boundaries = [...new Set([start, end + 1, ...events.keys()])]
     .filter((position) => position >= start && position <= end + 1)
     .sort((leftValue, rightValue) => leftValue - rightValue);
   const segments = [];
-  let depth = 0;
+  let depth = [...events].reduce((sum, [position, delta]) => position < start ? sum + delta : sum, 0);
   for (let index = 0; index < boundaries.length - 1; index += 1) {
     const boundary = boundaries[index];
     depth += events.get(boundary) ?? 0;
@@ -1037,7 +949,11 @@ function renderSamRegionSvgUnscoped(result, options = {}) {
   const width = right - left;
   const { placed, omitted, laneCount } = assignReadLanes(rows);
   const totalOmitted = omitted + (result.regionOmitted ?? 0);
-  const coverageTop = 88;
+  const title = `${region.reference || "region"}:${Number(region.start).toLocaleString()}-${Number(region.end).toLocaleString()}`;
+  const caption = `${title}; ${placed.length.toLocaleString()} alignment(s) shown${totalOmitted ? `, ${totalOmitted.toLocaleString()} omitted` : ""}`;
+  // Conservative 80-character lines also fit wide ASCII reference names at12px.
+  const captionLines = caption.match(/.{1,80}/gu) ?? [""];
+  const coverageTop = 88 + (captionLines.length - 1) * 16;
   const coverageHeight = 54;
   const coverageBaseY = coverageTop + coverageHeight;
   const axisY = coverageBaseY + 34;
@@ -1046,7 +962,6 @@ function renderSamRegionSvgUnscoped(result, options = {}) {
   const laneGap = 19;
   const height = readTop + laneCount * laneGap + 76;
   const svgWidth = 1060;
-  const title = `${region.reference || "region"}:${Number(region.start).toLocaleString()}-${Number(region.end).toLocaleString()}`;
   const scope = '[data-sms3-plot="sam-region-map"]';
   const parts = [
     `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${svgWidth} ${height}" role="img" aria-label="SAM region map" data-sms3-plot="sam-region-map">`,
@@ -1063,18 +978,18 @@ function renderSamRegionSvgUnscoped(result, options = {}) {
     `${scope} .coverage{fill:#c7d2fe}`,
     `${scope} .read-forward{fill:#2563eb;stroke:#1d4ed8}`,
     `${scope} .read-reverse{fill:#dc2626;stroke:#b91c1c}`,
-    `${scope} .read-label{font:10px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#ffffff}`,
+    `${scope} .read-label{font:10px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#ffffff;pointer-events:none}`,
     "</style>",
     `<rect x="0" y="0" width="${svgWidth}" height="${height}" fill="#ffffff"></rect>`,
     `<text class="title" x="40" y="34">SAM region map</text>`,
-    `<text class="subtitle" x="40" y="58">${escapeXml(title)}; ${rows.length.toLocaleString()} alignment(s) shown${totalOmitted ? `, ${totalOmitted.toLocaleString()} omitted` : ""}</text>`,
+    `<text class="subtitle" x="40" y="58">${captionLines.map((line, index) => `<tspan x="40" y="${58 + index * 16}">${escapeXml(line)}</tspan>`).join("")}</text>`,
     `<rect class="read-forward" x="${right - 220}" y="23" width="18" height="8" rx="2"></rect>`,
     `<text class="legend" x="${right - 196}" y="31">forward read</text>`,
     `<rect class="read-reverse" x="${right - 100}" y="23" width="18" height="8" rx="2"></rect>`,
     `<text class="legend" x="${right - 76}" y="31">reverse read</text>`
   ];
 
-  const coverageSegments = computeCoverageSegments(rows, region);
+  const coverageSegments = result.regionCoverageSegments ?? [];
   const maxCoverage = Math.max(1, ...coverageSegments.map((segment) => segment.depth));
   parts.push(`<text class="section-label" x="${left - 62}" y="${coverageTop + 4}" text-anchor="end">Coverage depth</text>`);
   parts.push(`<line class="coverage-axis" x1="${left - 10}" y1="${coverageTop}" x2="${left - 10}" y2="${coverageBaseY}"></line>`);
@@ -1089,12 +1004,10 @@ function renderSamRegionSvgUnscoped(result, options = {}) {
     const x1 = scaleBoundary(segment.start, region, left, width);
     const x2 = scaleBoundary(segment.endExclusive, region, left, width);
     const y = coverageBaseY - barHeight;
-    const coverageScope = totalOmitted > 0 ? "; calculated from displayed alignments only" : "";
+    const coverageScope = "; calculated from all scanned alignments";
     parts.push(`<rect class="coverage" data-sms3-inspection-highlight="fill" data-start="${segment.start}" data-end-exclusive="${segment.endExclusive}" data-depth="${segment.depth}" x="${x1.toFixed(2)}" y="${y.toFixed(2)}" width="${Math.max(1, x2 - x1).toFixed(2)}" height="${barHeight.toFixed(2)}"><title>${escapeXml(`${region.reference}:${segment.start.toLocaleString()}–${(segment.endExclusive - 1).toLocaleString()}; coverage depth ${segment.depth}×${coverageScope}`)}</title></rect>`);
   });
-  if (totalOmitted > 0) {
-    parts.push(`<text class="note" x="${left}" y="${coverageTop - 14}">Coverage depth uses displayed alignments only.</text>`);
-  }
+
   parts.push(`<line class="axis" x1="${left}" y1="${axisY}" x2="${right}" y2="${axisY}"></line>`);
   for (const { x, label } of makeRegionAxisTicks(region, left, width)) {
     parts.push(`<line class="tick" x1="${x.toFixed(2)}" y1="${axisY - 6}" x2="${x.toFixed(2)}" y2="${axisY + 6}"></line>`);
@@ -1116,7 +1029,8 @@ function renderSamRegionSvgUnscoped(result, options = {}) {
     const readInspection = `${readName}; ${row.rname}:${Number(row.start).toLocaleString()}–${Number(row.end).toLocaleString()}; strand ${row.strand}; MAPQ ${row.mapq}; CIGAR ${row.cigar}`;
     parts.push(`<rect class="${className}" data-read-name="${escapedReadName}" x="${x.toFixed(2)}" y="${y}" width="${w.toFixed(2)}" height="${readHeight}" rx="2"><title>${escapeXml(readInspection)}</title></rect>`);
     if (w > 72) {
-      const label = readName.length > 34 ? `${readName.slice(0, 31)}...` : readName;
+      const labelCharacters = Math.min(34, Math.floor((w - 8) / 7));
+      const label = readName.length > labelCharacters ? `${readName.slice(0, labelCharacters - 3)}...` : readName;
       parts.push(`<text class="read-label" data-read-label="${escapedReadName}" x="${(x + w / 2).toFixed(2)}" y="${(y + readHeight / 2).toFixed(2)}" text-anchor="middle" dominant-baseline="middle">${escapeXml(label)}</text>`);
     }
   }

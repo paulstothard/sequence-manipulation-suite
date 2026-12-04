@@ -7,6 +7,7 @@ export const linePlotMetadata = {
   category: "Plots",
   tags: ["table", "CSV", "TSV", "Excel", "plot"],
   summary: "Create a line plot from numeric x and y table columns, optionally split into series.",
+  whenToUse: "Compare numeric measurements across ordered x values, using separate series when a grouping column is available.",
   inputType: "CSV, TSV, or Excel table",
   outputType: "Line plot or plotted-point table",
   workflow: {
@@ -39,11 +40,11 @@ export const linePlotMetadata = {
       type: "group",
       label: "Plot columns",
       options: [
-        { id: "xColumn", type: "text", label: "X column", defaultValue: "time_hr", suggestionsFrom: "table-numeric-columns" },
-        { id: "yColumn", type: "text", label: "Y column", defaultValue: "mean_tpm", suggestionsFrom: "table-numeric-columns" },
-        { id: "seriesColumn", type: "text", label: "Series", defaultValue: "condition", suggestionsFrom: "table-columns" },
-        { id: "labelColumn", type: "text", label: "Point labels", defaultValue: "sample_id", suggestionsFrom: "table-columns" },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "Expression time course" }
+        { id: "xColumn", type: "text", label: "X column", defaultValue: "time_hr", help: "Numeric values. Lines follow ascending x values within each series; equal x values retain their input order.", suggestionsFrom: "table-numeric-columns" },
+        { id: "yColumn", excludeSuggestedColumnsFrom: ["xColumn"], type: "text", label: "Y column", defaultValue: "mean_tpm", help: "Numeric values. Rows without finite x and y values are omitted and reported in warnings.", suggestionsFrom: "table-numeric-columns" },
+        { id: "seriesColumn", optionalColumn: true, excludeSuggestedColumnsFrom: ["xColumn","yColumn","labelColumn"], type: "text", label: "Series", defaultValue: "condition", suggestionsFrom: "table-columns" },
+        { id: "labelColumn", optionalColumn: true, excludeSuggestedColumnsFrom: ["xColumn","yColumn","seriesColumn"], type: "text", label: "Point labels", defaultValue: "sample_id", suggestionsFrom: "table-columns" },
+        { id: "title", type: "text", label: "Plot title", defaultValue: "", placeholder: "Automatic" }
       ]
     },
     makeAxisLimitsGroup({ x: true, y: true }),

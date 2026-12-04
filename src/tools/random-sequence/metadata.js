@@ -2,6 +2,13 @@ import { geneticCodes, getStartCodons } from "../../core/genetic-code.js";
 import { listCodonUsageReferences } from "../../core/codon-reference.js";
 import { codonUsageReferences } from "../../reference-data/codon-usage/references.js";
 import {
+  FRAGMENT_DEFAULTS,
+  SAMPLE_DEFAULTS,
+  REGION_DEFAULTS,
+  NUCLEOTIDE_GENERATOR_DEFAULTS,
+  PROTEIN_GENERATOR_DEFAULTS,
+  MUTATION_DEFAULTS,
+  DEFAULT_CODING_RECORD_COUNT,
   RANDOM_MAX_FRAGMENTS_PER_RECORD,
   RANDOM_MAX_GENERATED_CHARACTERS,
   RANDOM_MAX_GENERATED_RECORDS,
@@ -231,7 +238,7 @@ const mutationEventOptions = [
       id: "mutationCount",
       type: "number",
       label: "Substitutions per record",
-      defaultValue: 5,
+      defaultValue: MUTATION_DEFAULTS.mutationCount,
       min: 0,
       max: 50000,
       help: "Each substitution changes one mutable original position and is recorded in the event table."
@@ -260,7 +267,7 @@ const mutationEventOptions = [
       id: "substitutionProbability",
       type: "number",
       label: "Substitution probability (%)",
-      defaultValue: 1,
+      defaultValue: MUTATION_DEFAULTS.substitutionProbability,
       min: 0,
       max: 100,
       step: 0.1
@@ -433,8 +440,8 @@ const mutateDnaRnaOptions = (preserveLabel) => [
 
 const randomDnaRnaSequenceOptions = [
   nucleotideAlphabetOption,
-  { id: "sequenceLength", type: "number", label: "Sequence length", defaultValue: 1000000, min: 1, max: 5000000 },
-  { id: "sequenceCount", type: "number", label: "Number of sequences", defaultValue: 1, min: 1, max: 10000 },
+  { id: "sequenceLength", type: "number", label: "Sequence length", defaultValue: NUCLEOTIDE_GENERATOR_DEFAULTS.sequenceLength, min: 1, max: 5000000 },
+  { id: "sequenceCount", type: "number", label: "Number of sequences", defaultValue: NUCLEOTIDE_GENERATOR_DEFAULTS.sequenceCount, min: 1, max: 10000 },
   ...dnaRnaCompositionOptions("compositionMode", "Base composition"),
   randomSeedOption,
   ...fastaReportOutputOptions,
@@ -442,8 +449,8 @@ const randomDnaRnaSequenceOptions = [
 ];
 
 const randomProteinSequenceOptions = [
-  { id: "sequenceLength", type: "number", label: "Sequence length", defaultValue: 120, min: 1, max: 5000000 },
-  { id: "sequenceCount", type: "number", label: "Number of sequences", defaultValue: 3, min: 1, max: 10000 },
+  { id: "sequenceLength", type: "number", label: "Sequence length", defaultValue: PROTEIN_GENERATOR_DEFAULTS.sequenceLength, min: 1, max: 5000000 },
+  { id: "sequenceCount", type: "number", label: "Number of sequences", defaultValue: PROTEIN_GENERATOR_DEFAULTS.sequenceCount, min: 1, max: 10000 },
   {
     id: "proteinStartMode",
     type: "radio",
@@ -473,8 +480,8 @@ const randomProteinSequenceOptions = [
 ];
 
 const sampleOptions = [
-  { id: "sampleLength", type: "number", label: "Sample length", defaultValue: 120, min: 1, max: 5000000 },
-  { id: "samplesPerRecord", type: "number", label: "Number of sampled sequences", defaultValue: 2, min: 1, max: 10000 },
+  { id: "sampleLength", type: "number", label: "Sample length", defaultValue: SAMPLE_DEFAULTS.sampleLength, min: 1, max: 5000000 },
+  { id: "samplesPerRecord", type: "number", label: "Number of sampled sequences", defaultValue: SAMPLE_DEFAULTS.samplesPerRecord, min: 1, max: 10000 },
   {
     id: "sampleSource",
     type: "radio",
@@ -492,8 +499,8 @@ const sampleOptions = [
 ];
 
 const regionOptions = [
-  { id: "regionCount", type: "number", label: "Random regions per record", defaultValue: 3, min: 0, max: 50000 },
-  { id: "regionLength", type: "number", label: "Region length", defaultValue: 8, min: 1, max: 5000000 },
+  { id: "regionCount", type: "number", label: "Random regions per record", defaultValue: REGION_DEFAULTS.regionCount, min: 0, max: 50000 },
+  { id: "regionLength", type: "number", label: "Region length", defaultValue: REGION_DEFAULTS.regionLength, min: 1, max: 5000000 },
   {
     id: "regionTarget",
     type: "radio",
@@ -522,8 +529,8 @@ const regionOptions = [
 ];
 
 const dnaRnaRegionOptions = [
-  { id: "regionCount", type: "number", label: "Random regions per record", defaultValue: 3, min: 0, max: 50000 },
-  { id: "regionLength", type: "number", label: "Region length", defaultValue: 8, min: 1, max: 5000000 },
+  { id: "regionCount", type: "number", label: "Random regions per record", defaultValue: REGION_DEFAULTS.regionCount, min: 0, max: 50000 },
+  { id: "regionLength", type: "number", label: "Region length", defaultValue: REGION_DEFAULTS.regionLength, min: 1, max: 5000000 },
   {
     id: "regionTarget",
     type: "radio",
@@ -669,7 +676,7 @@ export const randomCodingDnaMetadata = {
       help: "Reference mode weights internal sense codons by a bundled codon usage table; the selected start and final stop codon are controlled separately."
     },
     codonUsageReferenceGroup("codonModelReferenceSettings", { option: "codonModel", value: "codon-usage-reference" }),
-    { id: "sequenceCount", type: "number", label: "Number of sequences", defaultValue: 3, min: 1, max: 10000 },
+    { id: "sequenceCount", type: "number", label: "Number of sequences", defaultValue: DEFAULT_CODING_RECORD_COUNT, min: 1, max: 10000 },
     randomSeedOption,
     ...fastaReportOutputOptions,
     generatedOutputLimitsGroup
@@ -794,7 +801,7 @@ export const randomDnaFragmenterMetadata = {
         id: "fragmentCount",
         type: "number",
         label: "Fragments per record",
-        defaultValue: 8,
+        defaultValue: FRAGMENT_DEFAULTS.fragmentCount,
         min: 1,
         max: 20000
       }
@@ -804,7 +811,7 @@ export const randomDnaFragmenterMetadata = {
         id: "targetSize",
         type: "number",
         label: "Target fragment size",
-        defaultValue: 120,
+        defaultValue: FRAGMENT_DEFAULTS.targetSize,
         min: 1,
         max: 5000000
       },
@@ -812,7 +819,7 @@ export const randomDnaFragmenterMetadata = {
         id: "sizeVariationPercent",
         type: "number",
         label: "Size variation percent",
-        defaultValue: 20,
+        defaultValue: FRAGMENT_DEFAULTS.sizeVariationPercent,
         min: 0,
         max: 90
       }

@@ -79,6 +79,7 @@ export function worksheetToDelimitedText(worksheet, {
 export async function readWorkbookFileAsDelimitedText(file, {
   ExcelJS = globalThis.ExcelJS,
   onMessage = () => {},
+  onWorksheet,
   maxRows = WORKBOOK_IMPORT_ROW_LIMIT,
   maxCells = WORKBOOK_IMPORT_CELL_LIMIT
 } = {}) {
@@ -102,7 +103,9 @@ export async function readWorkbookFileAsDelimitedText(file, {
   } else if (workbook.worksheets.length > 1) {
     onMessage(`${file.name}: loaded worksheet ${worksheetName}.`);
   }
-  return worksheetToDelimitedText(worksheet, { maxRows, maxCells });
+  const text = worksheetToDelimitedText(worksheet, { maxRows, maxCells });
+  onWorksheet?.(worksheet.name);
+  return text;
 }
 
 export async function readToolInputFileText(file, {
@@ -111,6 +114,7 @@ export async function readToolInputFileText(file, {
   onMessage = () => {},
   readText = readTextFile,
   maxDecodedBytes,
+  onWorksheet,
   workbookMaxRows,
   workbookMaxCells
 } = {}) {
@@ -129,7 +133,7 @@ export async function readToolInputFileText(file, {
     );
   }
   if (/\.xlsx$/i.test(file.name)) {
-    return readWorkbookFileAsDelimitedText(file, { ExcelJS, onMessage, maxRows: workbookMaxRows, maxCells: workbookMaxCells });
+    return readWorkbookFileAsDelimitedText(file, { ExcelJS, onMessage, onWorksheet, maxRows: workbookMaxRows, maxCells: workbookMaxCells });
   }
   return readText(file, maxDecodedBytes === undefined ? {} : { maxDecodedBytes });
 }

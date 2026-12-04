@@ -12,9 +12,13 @@ export async function runTableDescriptiveStatistics(input, options = {}, context
   context.reportProgress?.({ phase: "summarizing-table", progress: 0.1 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
+  context.throwIfCancelled?.();
 
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "summary-tsv";
   const result = summarizeDescriptiveStatistics(input, options);
+  context.throwIfCancelled?.();
+  await context.yieldIfNeeded?.();
+  context.throwIfCancelled?.();
   const report = makeDescriptiveStatisticsReport(result);
   const tsv = statisticsRowsToTsv(descriptiveStatisticsColumns, result.rows);
   const output = outputFormat === "report" ? report : tsv;

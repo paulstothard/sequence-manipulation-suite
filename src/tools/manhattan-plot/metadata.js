@@ -47,7 +47,7 @@ export const manhattanPlotMetadata = {
       label: "Plot columns",
       options: [
         { id: "chromosomeColumn", type: "text", label: "Chromosome column", defaultValue: "CHR", suggestionsFrom: "table-columns" },
-        { id: "pValueColumn", type: "text", label: "p-value column", defaultValue: "P", suggestionsFrom: "table-numeric-columns" },
+        { id: "pValueColumn", type: "text", label: "p-value column", defaultValue: "P", suggestionsFrom: "table-numeric-columns", help: "Values must be finite and greater than 0, up to 1. Zero and values below the numeric range are excluded." },
         { id: "positionColumn", type: "text", label: "Position column", defaultValue: "BP", suggestionsFrom: "table-numeric-columns", help: "Leave blank or use a missing column name to assign sequential positions within each chromosome." },
         { id: "markerColumn", type: "text", label: "Marker labels", defaultValue: "SNP", suggestionsFrom: "table-columns" }
       ]
@@ -56,7 +56,7 @@ export const manhattanPlotMetadata = {
       type: "group",
       label: "Manhattan plot",
       options: [
-        { id: "title", type: "text", label: "Plot title", defaultValue: "Genome-wide marker associations" },
+        { id: "title", type: "text", label: "Plot title", defaultValue: "", placeholder: "Automatic" },
         { id: "plotChromosomes", type: "textarea", label: "Chromosomes to plot", defaultValue: "", placeholder: "Optional: chr1, chr2, chrX", rows: 2, help: "Optional comma-, semicolon-, or line-separated chromosome list. Leave blank to plot all chromosomes in natural chromosome order." },
         { id: "pointSize", type: "number", label: "Point radius", defaultValue: 3.5, min: 1, max: 8, step: 0.5 },
         { id: "labelTopMarkers", type: "checkbox", label: "Label top marker on each chromosome", defaultValue: false },

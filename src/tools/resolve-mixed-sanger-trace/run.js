@@ -1,3 +1,4 @@
+import { resolveMixedSangerTraceMetadata } from './metadata.js';
 import { runSangerGenotyper } from '../sanger-genotyper/run.js';
 import { parseSangerResolverInput } from '../../core/resolve-mixed-sanger-trace.js';
 import { resolveMixedSangerTrace, sangerResolverColumns, sangerCandidateColumnRelations } from '../../core/resolve-mixed-sanger-trace.js';
@@ -30,9 +31,29 @@ export async function runResolveMixedSangerTrace(input, options = {}, context = 
     'Reference coordinates are 1-based on the supplied strand. Read and signal positions refer to the original trace, including for reverse reads.',
     '', ...result.warnings.map(warning => `Note: ${warning}`)
   ].join('\n');
+  context.throwIfCancelled?.();
+  await context.yieldIfNeeded?.();
+  const { output, filename, mimeType, streams, visual } = formatResolverOutput(result, format, status, report);
+  const requested = new Set(Array.isArray(options.requestedOutputStreams) ? options.requestedOutputStreams : []);
+  for (const stream of resolveMixedSangerTraceMetadata.workflow.outputs) {
+    if (!requested.has(stream.id) || !stream.outputFormat || streams[stream.id] || stream.outputFormat === format) continue;
+    context.throwIfCancelled?.();
+    if (stream.id === "table") {
+      streams.table = makeTableStream(sangerResolverColumns, result.differences, "sanger-resolver-differences");
+    } else {
+      const extra = formatResolverOutput(result, stream.outputFormat, status, report);
+      Object.assign(streams, extra.streams);
+    }
+  }
+  context.throwIfCancelled?.(); context.reportProgress?.({ phase:'Finished', progress:1 });
+  return makeToolResult({ output, download:{ filename,mimeType }, streams, visual, warnings:result.warnings,
+    recordsProcessed:1, basesProcessed:result.originalTrace.bases.length, charactersRemoved:0,
+    sequenceSearch:mimeType === 'text/x-fasta' ? { format:'fasta',alphabet:'dna-rna' } : mimeType === 'text/plain' ? false : undefined });
+}
+
+function formatResolverOutput(result, format, status, report) {
   let output = report, filename = 'sanger-resolution-report.txt', mimeType = 'text/plain', visual;
   const streams = {};
-  context.throwIfCancelled?.(); await context.yieldIfNeeded?.();
   if (format === 'json') {
     // Compact encoding keeps the preserved four-channel signal arrays bounded.
     output = JSON.stringify(result); filename = 'sanger-resolution.json'; mimeType = 'application/json';
@@ -66,8 +87,5 @@ export async function runResolveMixedSangerTrace(input, options = {}, context = 
     filename = 'sanger-candidates-aligned.fasta'; mimeType = 'text/x-fasta'; streams.alignedFasta = makeTextStream(output, mimeType);
   }
   if (format === 'report' || mimeType === 'text/plain') streams.report = makeTextStream(report);
-  context.throwIfCancelled?.(); context.reportProgress?.({ phase:'Finished', progress:1 });
-  return makeToolResult({ output, download:{ filename,mimeType }, streams, visual, warnings:result.warnings,
-    recordsProcessed:1, basesProcessed:result.originalTrace.bases.length, charactersRemoved:0,
-    sequenceSearch:mimeType === 'text/x-fasta' ? { format:'fasta',alphabet:'dna-rna' } : mimeType === 'text/plain' ? false : undefined });
+  return { output, filename, mimeType, streams, visual };
 }

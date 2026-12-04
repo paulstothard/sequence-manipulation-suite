@@ -46,7 +46,8 @@ export function makeToolResult({
   charactersRemoved = 0,
   streams = {},
   visual,
-  optionsUsed
+  optionsUsed,
+  optionsUsedIsComplete = false
 }) {
   return {
     output,
@@ -59,6 +60,7 @@ export function makeToolResult({
     processedUnitLabel,
     charactersRemoved,
     optionsUsed,
+    ...(optionsUsedIsComplete ? { optionsUsedIsComplete: true } : {}),
     streams: {
       primary: makeTextStream(output, download?.mimeType ?? "text/plain", sequenceSearch),
       warnings: makeWarningsStream(warnings),

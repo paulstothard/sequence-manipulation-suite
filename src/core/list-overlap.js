@@ -27,7 +27,28 @@ export function listName(index) {
   return `L${index + 1}`;
 }
 
+// Text workflows use a separator line. When an individual native list contains
+// that literal item, retain its panel boundaries in the submitted input.
+const listDocumentPrefix = '{"format":"sms3-item-lists","lists":';
+
+export function packItemLists(parts, separator) {
+  if (parts.some(part => part.split(/\r\n?|\n/).some(line => line.trim() === separator))) {
+    return JSON.stringify({ format: "sms3-item-lists", lists: parts });
+  }
+  return parts.join(`\n${separator}\n`);
+}
+
 function parseInputLists(input, separator) {
+  if (typeof input === "string" && input.startsWith(listDocumentPrefix)) {
+    try {
+      const doc = JSON.parse(input);
+      if (Array.isArray(doc.lists) && doc.lists.every(part => typeof part === "string")) {
+        return { lists: doc.lists.map(part => part.split(/\r\n?|\n/)), warnings: [] };
+      }
+    } catch {
+      // Ordinary list items may begin with JSON text.
+    }
+  }
   const lines = String(input ?? "").replace(/\r\n?/g, "\n").split("\n");
   const lists = [[]];
   for (const line of lines) {
@@ -153,8 +174,10 @@ function summarizeOverlapCategories(rows, listCount) {
   for (const row of rows) {
     const key = row.membership_key;
     if (!byKey.has(key)) {
+      const members = new Set(row.lists.split(","));
       byKey.set(key, {
         membership_key: key,
+        membership: Array.from({ length: listCount }, (_, index) => members.has(listName(index))),
         lists: row.lists,
         list_count: row.list_count,
         item_count: 0,
@@ -169,10 +192,7 @@ function summarizeOverlapCategories(rows, listCount) {
     right.item_count - left.item_count ||
     right.list_count - left.list_count ||
     left.membership_key.localeCompare(right.membership_key, undefined, { numeric: true })
-  ).map((row) => ({
-    ...row,
-    membership: Array.from({ length: listCount }, (_, index) => row.membership_key[index] !== "-")
-  }));
+  );
 }
 
 export function makeListOverlapTableTsv(rows) {

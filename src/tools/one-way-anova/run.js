@@ -14,7 +14,7 @@ export async function runOneWayAnovaTool(input, options = {}, context = {}) {
 
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "result-tsv";
   const result = runOneWayAnova(input, options);
-  const report = result.report ?? "One-way ANOVA\nNo test result was calculated.\n";
+  const report = result.report ?? ["One-way ANOVA", "No test result was calculated.", ...result.warnings, ""].join("\n");
   const tsv = anovaRowsToTsv(result.rows);
   const output = outputFormat === "report" ? report : tsv;
 

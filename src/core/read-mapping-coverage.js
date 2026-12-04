@@ -1,5 +1,5 @@
 import { parseSequenceInput } from "./fasta.js";
-import { parseFastqRecords } from "./fastq-preprocess.js";
+import { createFastqRecordParser } from "./fastq-summary.js";
 import {
   makeBiologicalRecordViewerRecords,
   parseBiologicalRecordInput
@@ -14,17 +14,16 @@ import {
   renderLinePlotSvg
 } from "./plot-renderer.js";
 import { appVersion } from "../app-version.js";
-import { effectiveToolLimit } from "./tool-limit-policy.js";
+import { READ_MAPPING_HARD_LIMITS, EXACT_SCREEN_MAPQ, readMappingInterpretationNotes, normalizeReadMappingCoverageOptions, requestedReadMappingOutputs } from "./read-mapping-coverage-options.js";
+export { normalizeReadMappingCoverageOptions, defaultReadMappingCoverageOptions, readMappingCoverageOptionBounds } from "./read-mapping-coverage-options.js";
 
 export const MAX_VIEWER_ALIGNED_READ_BASES = 100_000;
 
 const MINIMAP2_VERSION = "2.22";
 const SPLIT_SEPARATOR = "---";
-const MINIMAP2_PRESETS = new Set(["none", "sr", "map-ont", "map-pb"]);
-const OUTPUT_FORMATS = new Set(["coverage-plot", "alignment-table", "coverage-table", "summary-report", "interactive-viewer"]);
-const READ_LAYOUTS = new Set(["single", "paired"]);
 
 let minimap2CliPromise = null;
+let minimap2RunQueue = Promise.resolve();
 let runCounter = 0;
 
 export const readMappingAlignmentColumns = [
@@ -46,7 +45,7 @@ export const readMappingAlignmentColumns = [
   { id: "aligned_bases", label: "Aligned bases" },
   { id: "read_length", label: "Read length" },
   { id: "identity_percent", label: "Identity %" },
-  { id: "mismatches", label: "Mismatches" },
+  { id: "mismatches", label: "Edit distance" },
   { id: "status", label: "Status" },
   { id: "alignment_method", label: "Alignment method" }
 ];
@@ -66,10 +65,6 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
-function parseInteger(value, fallback, min, max) {
-  const parsed = Number.parseInt(value, 10);
-  return clamp(Number.isFinite(parsed) ? parsed : fallback, min, max);
-}
 
 function round(value, digits = 3) {
   if (!Number.isFinite(value)) return "";
@@ -85,23 +80,6 @@ function niceCeiling(value) {
   return niceFraction * magnitude;
 }
 
-export function normalizeReadMappingCoverageOptions(options = {}) {
-  const rawPreset = String(options.minimap2Preset ?? "sr");
-  const rawOutputFormat = String(options.outputFormat ?? "coverage-plot");
-  return {
-    alignmentEngine: options.alignmentEngine === "exact" ? "exact" : "minimap2",
-    readLayout: READ_LAYOUTS.has(options.readLayout) ? options.readLayout : "single",
-    minimap2Preset: MINIMAP2_PRESETS.has(rawPreset) ? rawPreset : "sr",
-    minMapq: parseInteger(options.minMapq, 0, 0, 255),
-    minAlignedBases: parseInteger(options.minAlignedBases, 20, 1, 1_000_000),
-    coverageWindowSize: parseInteger(options.coverageWindowSize, 0, 0, 10_000_000),
-    outputFormat: OUTPUT_FORMATS.has(rawOutputFormat) ? rawOutputFormat : "coverage-plot",
-    maxReferenceBases: effectiveToolLimit(options, "maxReferenceBases", parseInteger(options.maxReferenceBases, 5_000_000, 100, 500_000_000)),
-    maxReads: effectiveToolLimit(options, "maxReads", parseInteger(options.maxReads, 100_000, 1, 10_000_000)),
-    maxReportedAlignments: effectiveToolLimit(options, "maxReportedAlignments", parseInteger(options.maxReportedAlignments, 10_000, 1, 1_000_000)),
-    maxCoverageBins: parseInteger(options.maxCoverageBins, 800, 10, 100_000)
-  };
-}
 
 function splitReferenceAndReads(input) {
   const text = String(input ?? "").trim();
@@ -112,7 +90,7 @@ function splitReferenceAndReads(input) {
   if (pieces.length >= 2) {
     return {
       referenceText: pieces[0].trim(),
-      readsText: pieces.slice(1).join("\n").trim()
+      readsText: pieces.slice(1).join("\n---\n").trim()
     };
   }
 
@@ -143,12 +121,16 @@ function cleanRecordSequence(record, warnings, role, index) {
 }
 
 function uniquifyRecordTitles(records, warnings, role) {
+  const reserved = new Set(records.map(record => record.title));
+  const used = new Set();
   const titleCounts = new Map();
-  return records.map((record) => {
-    const seenCount = titleCounts.get(record.title) ?? 0;
-    titleCounts.set(record.title, seenCount + 1);
-    if (seenCount === 0) return record;
-    const title = `${record.title} (${seenCount + 1})`;
+  return records.map(record => {
+    if (!used.has(record.title)) { used.add(record.title); return record; }
+    let suffix = (titleCounts.get(record.title) ?? 1) + 1;
+    while (reserved.has(`${record.title} (${suffix})`) || used.has(`${record.title} (${suffix})`)) suffix += 1;
+    titleCounts.set(record.title, suffix);
+    const title = `${record.title} (${suffix})`;
+    used.add(title);
     warnings.push(`${role} title "${record.title}" appeared more than once; renamed one record to "${title}".`);
     return { ...record, title };
   });
@@ -180,32 +162,119 @@ function parseReferenceRecords(referenceText, warnings) {
   return uniquifyRecordTitles(records, warnings, "Reference");
 }
 
-function parseReadRecords(readsText, options, warnings, context) {
+function* inputLines(text) {
+  let start = 0;
+  for (const match of text.matchAll(/\r\n|\r|\n/gu)) {
+    yield text.slice(start, match.index);
+    start = match.index + match[0].length;
+  }
+  if (start < text.length) yield text.slice(start);
+}
+
+function checkReadBudget(record, budget) {
+  if (record.sequence.length > READ_MAPPING_HARD_LIMITS.maxReadLength) throw new Error(`Read length exceeds the fixed ${READ_MAPPING_HARD_LIMITS.maxReadLength.toLocaleString()} base limit.`);
+  budget.reads += 1;
+  budget.bases += record.sequence.length;
+  if (budget.reads > READ_MAPPING_HARD_LIMITS.maxReads) throw new Error(`Read input exceeds the fixed ${READ_MAPPING_HARD_LIMITS.maxReads.toLocaleString()} read limit across mates, including records beyond the requested cap.`);
+  if (budget.bases > READ_MAPPING_HARD_LIMITS.maxReadBases) throw new Error(`Read input exceeds the fixed ${READ_MAPPING_HARD_LIMITS.maxReadBases.toLocaleString()} sequence-symbol limit across mates.`);
+}
+
+function* parseReadRecords(readsText, options, warnings, context, budget) {
   const trimmed = String(readsText ?? "").trim();
   if (!trimmed) {
     return [];
   }
   if (trimmed.startsWith("@")) {
-    const parsed = parseFastqRecords(trimmed, { maxReads: options.maxReads }, context);
-    warnings.push(...parsed.warnings);
-    const records = parsed.records
+    const parser = createFastqRecordParser("Read Mapping FASTQ");
+    const parsedRecords = [];
+    let suppliedReads = 0;
+    // Validate all supplied records, including those beyond the requested cap.
+    // Never clip sequence/quality pairs or silently discard incomplete records.
+    for (const line of inputLines(trimmed)) {
+      context.throwIfCancelled?.();
+      const record = parser.push(line);
+      if (record) {
+        checkReadBudget(record, budget);
+        suppliedReads += 1;
+        if (suppliedReads % 256 === 0) yield { phase: "parsing-reads", recordsProcessed: budget.reads };
+        if (parsedRecords.length < options.maxReads) parsedRecords.push(record);
+      }
+    }
+    parser.finish();
+    if (suppliedReads > options.maxReads) warnings.push(`Only the first ${options.maxReads.toLocaleString()} read(s) were processed.`);
+    const records = parsedRecords
       .map((record, index) => cleanRecordSequence(record, warnings, "Read", index))
       .filter((record) => record.sequence.length > 0);
-    return uniquifyRecordTitles(records, warnings, "Read");
+    return options.rawTitles ? records : uniquifyRecordTitles(records, warnings, "Read");
   }
-  const records = parseSequenceInput(trimmed, "read")
+  let headers = 0, lines = 0;
+  for (const line of inputLines(trimmed)) {
+    if (line.length > READ_MAPPING_HARD_LIMITS.maxReadLength) throw new Error("Read line exceeds the fixed read-length limit.");
+    if (line.startsWith(">") && ++headers + budget.reads > READ_MAPPING_HARD_LIMITS.maxReads) throw new Error(`Read input exceeds the fixed ${READ_MAPPING_HARD_LIMITS.maxReads.toLocaleString()} read limit.`);
+    if (++lines % 512 === 0) yield { phase: "checking-read-source" };
+  }
+  const suppliedRecords = parseSequenceInput(trimmed, "read");
+  for (let index = 0; index < suppliedRecords.length; index += 1) {
+    checkReadBudget(suppliedRecords[index], budget);
+    if (index % 256 === 0) yield { phase: "parsing-reads", recordsProcessed: budget.reads };
+  }
+  if (suppliedRecords.length > options.maxReads) warnings.push(`Only the first ${options.maxReads.toLocaleString()} read(s) were processed.`);
+  const records = suppliedRecords
     .slice(0, options.maxReads)
     .map((record, index) => cleanRecordSequence(record, warnings, "Read", index))
     .filter((record) => record.sequence.length > 0);
-  return uniquifyRecordTitles(records, warnings, "Read");
+  return options.rawTitles ? records : uniquifyRecordTitles(records, warnings, "Read");
 }
 
-export function parseReadMappingCoverageInput(input, options = {}, context = {}) {
+function* parseReadMappingCoverageInputSteps(input, options = {}, context = {}) {
+  const source = String(input ?? "");
+  if (source.length > READ_MAPPING_HARD_LIMITS.maxSourceCharacters) throw new Error(`Mapping input exceeds the fixed ${READ_MAPPING_HARD_LIMITS.maxSourceCharacters.toLocaleString()} character source limit.`);
   const normalized = normalizeReadMappingCoverageOptions(options);
   const warnings = [];
-  const { referenceText, readsText } = splitReferenceAndReads(input);
+  const { referenceText, readsText } = splitReferenceAndReads(source);
+  let referenceHeaders = 0, referenceLines = 0;
+  for (const line of inputLines(referenceText)) {
+    if (line.startsWith(">") && ++referenceHeaders > READ_MAPPING_HARD_LIMITS.maxReferenceRecords) throw new Error("Reference input exceeds the fixed reference-record limit.");
+    if (++referenceLines % 512 === 0) yield { phase: "checking-reference-source" };
+  }
   const referenceRecords = parseReferenceRecords(referenceText, warnings);
-  const readRecords = parseReadRecords(readsText, normalized, warnings, context);
+  if (referenceRecords.length > READ_MAPPING_HARD_LIMITS.maxReferenceRecords) throw new Error("Reference input exceeds the fixed reference-record limit.");
+  const budget = { reads: 0, bases: 0 };
+  let readRecords;
+  const sections = readsText.split(/\n\s*---\s*\n/u);
+  if (normalized.readLayout === "paired") {
+    if (sections.length > 2) throw new Error("Paired mapping requires R1 and R2 sources, or one interleaved read set.");
+    const unlimited = { ...normalized, maxReads: Infinity, rawTitles: true };
+    const first = yield* parseReadRecords(sections[0], unlimited, warnings, context, budget);
+    if (sections.length === 2) {
+      const second = yield* parseReadRecords(sections[1], unlimited, warnings, context, budget);
+      if (first.length !== second.length) throw new Error("Paired R1/R2 inputs must contain the same number of reads.");
+      readRecords = first.flatMap((record, index) => [record, second[index]]);
+    } else readRecords = first;
+    if (readRecords.length % 2) throw new Error("Paired mapping requires complete read pairs.");
+    const pairKeys = new Map();
+    for (let index = 0; index < readRecords.length; index += 2) {
+      const left = readRecords[index], right = readRecords[index + 1];
+      const identity = record => {
+        const [token, field] = record.title.trim().split(/\s+/u);
+        return { key: normalizeReadMateKey(token), declared: [token.match(/(?:\/|[._-]R?)([12])$/iu)?.[1], field?.match(/^([12]):/u)?.[1]].filter(Boolean) };
+      };
+      const a = identity(left), b = identity(right);
+      if (a.key !== b.key || a.declared.some(value => value !== "1") || b.declared.some(value => value !== "2")) {
+        throw new Error(`Read pair ${index / 2 + 1}: R1/R2 names or mate declarations do not match.`);
+      }
+      const occurrence = (pairKeys.get(a.key) ?? 0) + 1;
+      pairKeys.set(a.key, occurrence);
+      left._mateKey = right._mateKey = occurrence === 1 ? a.key : `${a.key} pair ${occurrence}`;
+    }
+    const cap = Math.floor(normalized.maxReads / 2) * 2;
+    if (cap < 2) throw new Error("Maximum reads must allow at least one complete pair (2 reads).");
+    if (readRecords.length > cap) warnings.push(`Only the first ${cap.toLocaleString()} reads (${cap / 2} complete pairs) were processed.`);
+    readRecords = uniquifyRecordTitles(readRecords.slice(0, cap), warnings, "Read");
+  } else {
+    if (sections.length > 1) throw new Error("Select paired-end mapping for separate R1/R2 inputs.");
+    readRecords = yield* parseReadRecords(readsText, normalized, warnings, context, budget);
+  }
   const referenceBases = referenceRecords.reduce((sum, record) => sum + record.sequence.length, 0);
   const readBases = readRecords.reduce((sum, record) => sum + record.sequence.length, 0);
 
@@ -215,11 +284,9 @@ export function parseReadMappingCoverageInput(input, options = {}, context = {})
   if (readRecords.length === 0) {
     throw new Error("Read Mapping Coverage requires FASTQ/FASTQ.GZ or FASTA reads after the separator.");
   }
+  if (referenceBases > READ_MAPPING_HARD_LIMITS.maxReferenceBases) throw new Error(`Reference input exceeds the fixed ${READ_MAPPING_HARD_LIMITS.maxReferenceBases.toLocaleString()} base limit.`);
   if (referenceBases > normalized.maxReferenceBases) {
     throw new Error(`Reference input contains ${referenceBases.toLocaleString()} bases, which exceeds the current limit of ${normalized.maxReferenceBases.toLocaleString()} bases.`);
-  }
-  if (readRecords.length >= normalized.maxReads) {
-    warnings.push(`Only the first ${normalized.maxReads.toLocaleString()} read(s) were processed.`);
   }
 
   return {
@@ -232,12 +299,32 @@ export function parseReadMappingCoverageInput(input, options = {}, context = {})
   };
 }
 
+// Synchronous fixture callers and production async callers drive one parser.
+export function parseReadMappingCoverageInput(input, options = {}, context = {}) {
+  const steps = parseReadMappingCoverageInputSteps(input, options, context);
+  while (true) {
+    context.throwIfCancelled?.();
+    const step = steps.next();
+    if (step.done) return step.value;
+  }
+}
+
+async function consumeMappingSteps(steps, context) {
+  while (true) {
+    context.throwIfCancelled?.();
+    const step = steps.next();
+    if (step.done) return step.value;
+    context.reportProgress?.(step.value);
+    await context.yieldIfNeeded?.();
+  }
+}
+
 function nextRunId() {
   runCounter += 1;
   return `sms3_read_mapping_${Date.now()}_${runCounter}`;
 }
 
-async function getBioWasmMinimap2Cli() {
+export async function getBioWasmMinimap2Cli() {
   if (!minimap2CliPromise) {
     minimap2CliPromise = createBioWasmCli({
       tool: "minimap2",
@@ -264,21 +351,22 @@ function formatTempFastqRecord(record) {
   return `@${record.title}\n${record.sequence}\n+\n${quality}\n`;
 }
 
-function makeMinimap2SafeRecords(referenceRecords, readRecords) {
+function makeMinimap2SafeRecords(referenceRecords, readRecords, options) {
   const referenceEntries = referenceRecords.map((record, index) => ({
     original: record,
     safe: { ...record, title: `sms3_reference_${index + 1}` }
   }));
   const readEntries = readRecords.map((record, index) => ({
     original: record,
-    safe: { ...record, title: `sms3_read_${index + 1}` }
+    safe: { ...record, title: options.readLayout === "paired" ? `sms3_pair_${Math.floor(index / 2) + 1}/${index % 2 + 1}` : `sms3_read_${index + 1}` }
   }));
   return {
     referenceRecords: referenceEntries.map((entry) => entry.safe),
     readRecords: readEntries.map((entry) => entry.safe),
     nameMaps: {
       referenceNames: new Map(referenceEntries.map((entry) => [entry.safe.title, entry.original.title])),
-      readNames: new Map(readEntries.map((entry) => [entry.safe.title, entry.original.title]))
+      readNames: new Map(readEntries.flatMap((entry, index) => [[entry.safe.title, entry.original.title],
+        ...(options.readLayout === "paired" ? [[`sms3_pair_${Math.floor(index / 2) + 1}:${index % 2 + 1}`, entry.original.title]] : [])]))
     }
   };
 }
@@ -298,14 +386,22 @@ export function buildReadMappingMinimap2Args(options, referencePath, readsPath) 
   if (normalized.minimap2Preset !== "none") {
     args.push("-x", normalized.minimap2Preset);
   }
+  args.push(`--frag=${normalized.readLayout === "paired" ? "yes" : "no"}`);
   args.push(referencePath, readsPath);
   return args;
 }
 
-async function runBioWasmMinimap2(referenceRecords, readRecords, options, context = {}) {
+function runBioWasmMinimap2(referenceRecords, readRecords, options, context = {}) {
+  const job = minimap2RunQueue.then(() => runBioWasmMinimap2Job(referenceRecords, readRecords, options, context));
+  minimap2RunQueue = job.catch(() => {});
+  return job;
+}
+
+async function runBioWasmMinimap2Job(referenceRecords, readRecords, options, context) {
   requireBioWasmRuntime("Read Mapping Coverage minimap2 alignment");
   const cli = await getBioWasmMinimap2Cli();
-  const safeRecords = makeMinimap2SafeRecords(referenceRecords, readRecords);
+  context.throwIfCancelled?.();
+  const safeRecords = makeMinimap2SafeRecords(referenceRecords, readRecords, options);
   const runId = nextRunId();
   const referenceName = `${runId}_reference.fasta`;
   const readsAreFastq = readRecords.some((record) => record.quality);
@@ -316,26 +412,43 @@ async function runBioWasmMinimap2(referenceRecords, readRecords, options, contex
     : safeRecords.readRecords.map(formatTempFastaRecord).join("");
 
   context.reportProgress?.({ phase: "mounting-minimap2-input", progress: 0.2 });
-  const [referencePath, readsPath] = await cli.mount([
-    { name: referenceName, data: new Blob([referenceFasta], { type: "text/plain" }) },
-    { name: readsName, data: new Blob([readsText], { type: "text/plain" }) }
-  ]);
-  context.throwIfCancelled?.();
+  try {
+    const [referencePath, readsPath] = await cli.mount([
+      { name: referenceName, data: new Blob([referenceFasta], { type: "text/plain" }) },
+      { name: readsName, data: new Blob([readsText], { type: "text/plain" }) }
+    ]);
+    context.throwIfCancelled?.();
 
-  const args = buildReadMappingMinimap2Args(options, referencePath, readsPath);
-  context.reportProgress?.({ phase: "running-minimap2", progress: 0.44 });
-  const result = await cli.exec("minimap2", args);
-  context.throwIfCancelled?.();
-  const error = minimap2Error(result?.stderr);
-  if (error) {
-    throw new Error(error);
+    const args = buildReadMappingMinimap2Args(options, referencePath, readsPath);
+    context.reportProgress?.({ phase: "running-minimap2", progress: 0.44 });
+    const result = await cli.exec("minimap2", args);
+    context.throwIfCancelled?.();
+    const error = minimap2Error(result?.stderr);
+    if (error) {
+      throw new Error(error);
+    }
+    return {
+      samText: checkedSamText(result?.stdout),
+      engineMessage: `minimap2 ${MINIMAP2_VERSION}`,
+      command: `minimap2 ${args.slice(0, -2).join(" ")} reference.fasta reads.${readsAreFastq ? "fastq" : "fasta"}`.replace(/\s+/gu, " ").trim(),
+      nameMaps: safeRecords.nameMaps
+    };
+  } finally {
+    for (const name of [referenceName, readsName]) {
+      const path = `/shared/data/${name}`;
+      if (await cli.ls(path)) await cli.fs.unlink(path);
+    }
+    // Aioli retains each mounted Blob. Rebuild its source mount only after
+    // this serialized job is finished, including errors/cancellation.
+    cli.files = [];
+    await cli.mount([]);
   }
-  return {
-    samText: String(result?.stdout ?? ""),
-    engineMessage: `minimap2 ${MINIMAP2_VERSION}`,
-    command: `minimap2 ${args.slice(0, -2).join(" ")} reference.fasta reads.${readsAreFastq ? "fastq" : "fasta"}`.replace(/\s+/gu, " ").trim(),
-    nameMaps: safeRecords.nameMaps
-  };
+}
+
+function checkedSamText(value) {
+  const text = String(value ?? "");
+  if (text.length > READ_MAPPING_HARD_LIMITS.maxSamCharacters) throw new Error("Native alignment output exceeds the fixed SAM text budget.");
+  return text;
 }
 
 function reverseComplement(sequence) {
@@ -343,6 +456,7 @@ function reverseComplement(sequence) {
 }
 
 function findExactReadHit(referenceRecords, read) {
+  let rc;
   for (const reference of referenceRecords) {
     const directIndex = reference.sequence.indexOf(read.sequence);
     if (directIndex !== -1) {
@@ -354,7 +468,7 @@ function findExactReadHit(referenceRecords, read) {
         reverse: false
       };
     }
-    const rc = reverseComplement(read.sequence);
+    rc ??= reverseComplement(read.sequence);
     const reverseIndex = reference.sequence.indexOf(rc);
     if (reverseIndex !== -1) {
       return {
@@ -380,9 +494,22 @@ function makeTemplateLength(hit, mateHit, readIndex, mateIndex) {
   return readIndex <= mateIndex ? span : -span;
 }
 
-function exactMatchSam(referenceRecords, readRecords, options = {}) {
+async function exactMatchSam(referenceRecords, readRecords, options, context) {
   const lines = referenceRecords.map((record) => `@SQ\tSN:${record.title}\tLN:${record.sequence.length}`);
-  const hits = readRecords.map((read) => findExactReadHit(referenceRecords, read));
+  const work = referenceRecords.reduce((sum, record) => sum + record.sequence.length, 0) * readRecords.length * 2;
+  if (work > READ_MAPPING_HARD_LIMITS.maxExactSearchBases) throw new Error(`Exact-match search exceeds the fixed ${READ_MAPPING_HARD_LIMITS.maxExactSearchBases.toLocaleString()} reference-base search budget. Use minimap2 or reduce the reference/read set.`);
+  const hits = [];
+  let scheduledBases = 0;
+  for (let index = 0; index < readRecords.length; index += 1) {
+    context.throwIfCancelled?.();
+    hits.push(findExactReadHit(referenceRecords, readRecords[index]));
+    scheduledBases += readRecords[index].sequence.length;
+    if (index % 128 === 0 || scheduledBases >= 65536) {
+      context.reportProgress?.({ phase: "mapping-exact", progress: 0.2 + 0.4 * (index + 1) / readRecords.length });
+      await context.yieldIfNeeded?.();
+      scheduledBases = 0;
+    }
+  }
   const paired = options.readLayout === "paired";
   for (let index = 0; index < readRecords.length; index += 1) {
     const read = readRecords[index];
@@ -418,7 +545,7 @@ function exactMatchSam(referenceRecords, readRecords, options = {}) {
       flag,
       hit.reference.title,
       hit.start,
-      60,
+      EXACT_SCREEN_MAPQ,
       `${read.sequence.length}M`,
       rnext,
       pnext,
@@ -522,7 +649,8 @@ export function parseReadMappingSam(samText, engineMessage = "minimap2", nameMap
     const fields = line.split("\t");
     if (fields.length < 11) continue;
     const [rawRead, flagText, rawReference, positionText, mapqText, cigar, rawMateReference, matePositionText, templateLengthText, sequence] = fields;
-    const read = readNames.get(rawRead) ?? rawRead;
+    const mateNumber = mateNumberFromFlag(Number.parseInt(flagText, 10) || 0);
+    const read = readNames.get(`${rawRead}:${mateNumber}`) ?? readNames.get(rawRead) ?? rawRead;
     const reference = referenceNames.get(rawReference) ?? rawReference;
     const flag = Number.parseInt(flagText, 10) || 0;
     const start = Number.parseInt(positionText, 10) || 0;
@@ -536,8 +664,11 @@ export function parseReadMappingSam(samText, engineMessage = "minimap2", nameMap
     const alignedBases = isUnmapped ? 0 : alignedBasesFromCigar(ops);
     const readLength = sequence && sequence !== "*" ? sequence.length : queryLengthFromCigar(ops);
     const mismatches = Number.parseInt(optionalTagValue(fields.slice(11), "NM"), 10);
-    const identityPercent = Number.isFinite(mismatches) && alignedBases > 0
-      ? clamp(((alignedBases - mismatches) / alignedBases) * 100, 0, 100)
+    const alignmentColumns = ops.reduce((sum, entry) => "MID=X".includes(entry.op) ? sum + entry.length : sum, 0);
+    // SAM NM counts substitutions plus inserted/deleted bases. Include gap
+    // columns once in both the alignment length and the edit subtraction.
+    const identityPercent = Number.isFinite(mismatches) && alignmentColumns > 0
+      ? clamp(((alignmentColumns - mismatches) / alignmentColumns) * 100, 0, 100)
       : "";
     rows.push({
       read,
@@ -565,7 +696,7 @@ export function parseReadMappingSam(samText, engineMessage = "minimap2", nameMap
       pair_status: pairStatusFromFlag(flag, isUnmapped),
       aligned_bases: alignedBases,
       read_length: readLength,
-      identity_percent: identityPercent === "" ? "" : round(identityPercent, 2),
+      identity_percent: identityPercent,
       mismatches: Number.isFinite(mismatches) ? mismatches : "",
       status: isUnmapped ? "unmapped" : "mapped",
       alignment_method: engineMessage,
@@ -577,7 +708,13 @@ export function parseReadMappingSam(samText, engineMessage = "minimap2", nameMap
 
 function effectiveWindowSize(referenceRecords, options, warnings) {
   const totalReferenceBases = referenceRecords.reduce((sum, record) => sum + record.sequence.length, 0);
-  const minimumWindow = niceCeiling(totalReferenceBases / options.maxCoverageBins);
+  if (referenceRecords.length > options.maxCoverageBins) {
+    throw new Error("The maximum coverage windows must allow at least one window per reference record.");
+  }
+  let minimumWindow = niceCeiling(totalReferenceBases / options.maxCoverageBins);
+  while (referenceRecords.reduce((sum, record) => sum + Math.ceil(record.sequence.length / minimumWindow), 0) > options.maxCoverageBins) {
+    minimumWindow = niceCeiling(minimumWindow + 1);
+  }
   if (options.coverageWindowSize > 0) {
     if (options.coverageWindowSize < minimumWindow) {
       warnings.push(`Coverage window size was increased to ${minimumWindow.toLocaleString()} bp to keep the plot/table within ${options.maxCoverageBins.toLocaleString()} window(s).`);
@@ -588,13 +725,15 @@ function effectiveWindowSize(referenceRecords, options, warnings) {
   return minimumWindow;
 }
 
-export function buildCoverageRows(referenceRecords, alignmentRows, options, warnings = []) {
+function passesAlignmentFilters(row, options) {
+  return row.status === "mapped" && Number(row.mapq) >= options.minMapq && Number(row.aligned_bases) >= options.minAlignedBases;
+}
+
+function* buildCoverageRowsSteps(referenceRecords, alignmentRows, options, warnings) {
   const windowSize = effectiveWindowSize(referenceRecords, options, warnings);
   const intervalsByReference = new Map(referenceRecords.map((record) => [record.title, []]));
   for (const row of alignmentRows) {
-    if (row.status !== "mapped") continue;
-    if (Number(row.mapq) < options.minMapq) continue;
-    if (Number(row.aligned_bases) < options.minAlignedBases) continue;
+    if (!passesAlignmentFilters(row, options)) continue;
     const intervals = intervalsByReference.get(row.reference);
     if (!intervals) continue;
     intervals.push(...cigarIntervals(Number(row.start), row._cigarOps ?? []));
@@ -616,6 +755,7 @@ export function buildCoverageRows(referenceRecords, alignmentRows, options, warn
     let maxDepth = 0;
     let coveredBases = 0;
     for (let position = 1; position <= reference.sequence.length; position += 1) {
+      if (position % 65536 === 0) yield { phase: "computing-coverage", basesProcessed: position };
       depth += diff[position];
       depthSum += depth;
       maxDepth = Math.max(maxDepth, depth);
@@ -628,10 +768,10 @@ export function buildCoverageRows(referenceRecords, alignmentRows, options, warn
           start: windowStart,
           end: position,
           window_size: length,
-          mean_depth: round(depthSum / length, 3),
+          mean_depth: depthSum / length,
           max_depth: maxDepth,
           covered_bases: coveredBases,
-          covered_percent: round((coveredBases / length) * 100, 2)
+          covered_percent: (coveredBases / length) * 100
         });
         windowStart = position + 1;
         depthSum = 0;
@@ -643,12 +783,13 @@ export function buildCoverageRows(referenceRecords, alignmentRows, options, warn
   return { rows, windowSize };
 }
 
+export function buildCoverageRows(referenceRecords, alignmentRows, options, warnings = []) {
+  const steps = buildCoverageRowsSteps(referenceRecords, alignmentRows, options, warnings);
+  while (true) { const step = steps.next(); if (step.done) return step.value; }
+}
+
 function mappedRowsForOutput(alignmentRows, options, warnings) {
-  const filtered = alignmentRows.filter((row) =>
-    row.status === "mapped" &&
-    Number(row.mapq) >= options.minMapq &&
-    Number(row.aligned_bases) >= options.minAlignedBases
-  );
+  const filtered = alignmentRows.filter(row => passesAlignmentFilters(row, options));
   if (filtered.length > options.maxReportedAlignments) {
     warnings.push(`Mapped read table was limited to the first ${options.maxReportedAlignments.toLocaleString()} alignment row(s).`);
   }
@@ -691,7 +832,7 @@ function makeCoveragePlot(coverageRows) {
 
 function summarize(referenceRecords, readRecords, alignmentRows, mappedRows, coverageRows, options, engine, command, warnings) {
   const mappedReadNames = new Set(alignmentRows.filter((row) => row.status === "mapped").map((row) => row.read));
-  const filteredReadNames = new Set(mappedRows.map((row) => row.read));
+  const filteredReadNames = new Set(alignmentRows.filter(row => passesAlignmentFilters(row, options)).map(row => row.read));
   const coveredBases = coverageRows.reduce((sum, row) => sum + Number(row.covered_bases || 0), 0);
   const totalWindowBases = coverageRows.reduce((sum, row) => sum + Number(row.window_size || 0), 0);
   const weightedDepth = coverageRows.reduce((sum, row) => sum + Number(row.mean_depth || 0) * Number(row.window_size || 0), 0);
@@ -707,7 +848,7 @@ function summarize(referenceRecords, readRecords, alignmentRows, mappedRows, cov
     `Mapped reads: ${mappedReadNames.size.toLocaleString()}`,
     `Unmapped reads: ${(readRecords.length - mappedReadNames.size).toLocaleString()}`,
     `Mapped reads after filters: ${filteredReadNames.size.toLocaleString()}`,
-    `Coverage window size: ${coverageRows[0]?.window_size?.toLocaleString?.() ?? options.coverageWindowSize.toLocaleString()} bp`,
+    `Coverage window size: ${options.coverageWindowSize.toLocaleString()} bp`,
     `Mean coverage depth: ${round(weightedDepth / Math.max(1, totalWindowBases), 3)}`,
     `Maximum coverage depth: ${maxDepth.toLocaleString()}`,
     `Covered reference bases: ${coveredBases.toLocaleString()} (${round((coveredBases / Math.max(1, totalWindowBases)) * 100, 2)}%)`,
@@ -720,6 +861,9 @@ function summarize(referenceRecords, readRecords, alignmentRows, mappedRows, cov
     engine,
     command ? `Command: ${command}` : "Command: not applicable",
     "",
+    "Interpretation",
+    ...readMappingInterpretationNotes(options, engine),
+    "",
     "Warnings",
     warnings.length ? warnings.map((warning) => `- ${warning}`).join("\n") : "None reported."
   ];
@@ -727,7 +871,16 @@ function summarize(referenceRecords, readRecords, alignmentRows, mappedRows, cov
 }
 
 export async function calculateReadMappingCoverage(input, options = {}, context = {}) {
-  const parsed = parseReadMappingCoverageInput(input, options, context);
+  const suppliedContext = context;
+  context = {
+    ...suppliedContext,
+    throwIfCancelled() {
+      suppliedContext.throwIfCancelled?.();
+      if (suppliedContext.signal?.aborted) throw new DOMException("Read mapping was cancelled.", "AbortError");
+    },
+    yieldIfNeeded: suppliedContext.yieldIfNeeded ?? (() => new Promise(resolve => setTimeout(resolve, 0)))
+  };
+  const parsed = await consumeMappingSteps(parseReadMappingCoverageInputSteps(input, options, context), context);
   const warnings = [...parsed.warnings];
   const { referenceRecords, readRecords } = parsed;
   const runOptions = parsed.options;
@@ -745,38 +898,45 @@ export async function calculateReadMappingCoverage(input, options = {}, context 
     command = mapped.command;
     samNameMaps = mapped.nameMaps ?? {};
   } else {
-    samText = exactMatchSam(referenceRecords, readRecords, runOptions);
+    samText = await exactMatchSam(referenceRecords, readRecords, runOptions, context);
     engine = "SMS3 exact-match screen";
     command = "";
   }
 
   context.reportProgress?.({ phase: "summarizing-alignments", progress: 0.68 });
   const parsedSam = parseReadMappingSam(samText, engine, samNameMaps);
-  const alignmentRows = parsedSam.rows;
-  const mappedRows = mappedRowsForOutput(alignmentRows, runOptions, warnings);
-  const coverage = buildCoverageRows(referenceRecords, alignmentRows, runOptions, warnings);
+  const readByTitle = new Map(readRecords.map(read => [read.title, read]));
+  const alignmentRows = parsedSam.rows.map(row => ({ ...row, read_length: readByTitle.get(row.read)?.sequence.length ?? row.read_length, mate_key: readByTitle.get(row.read)?._mateKey ?? row.mate_key }));
+  const eligibleAlignmentCounts = new Map();
+  for (const row of alignmentRows) if (passesAlignmentFilters(row, runOptions)) eligibleAlignmentCounts.set(row.reference, (eligibleAlignmentCounts.get(row.reference) ?? 0) + 1);
+  const wanted = requestedReadMappingOutputs(runOptions);
+  const mappedRows = wanted.has("table") || wanted.has("viewer") ? mappedRowsForOutput(alignmentRows, runOptions, warnings) : [];
+  const needsCoverage = ["coverageTable", "plot", "viewer", "report"].some(id => wanted.has(id));
+  const coverage = needsCoverage ? await consumeMappingSteps(buildCoverageRowsSteps(referenceRecords, alignmentRows, runOptions, warnings), context) : { rows: [], windowSize: runOptions.coverageWindowSize };
   const coverageRows = coverage.rows;
-  const alignmentTsv = exportDelimitedTable(readMappingAlignmentColumns, mappedRows, "\t");
-  const coverageTsv = exportDelimitedTable(readMappingCoverageColumns, coverageRows, "\t");
-  const plot = makeCoveragePlot(coverageRows);
-  const report = summarize(referenceRecords, readRecords, alignmentRows, mappedRows, coverageRows, runOptions, engine, command, warnings);
+  const alignmentTsv = wanted.has("table") ? exportDelimitedTable(readMappingAlignmentColumns.map(column => ({ ...column, label: column.id })), mappedRows, "\t") : "";
+  const coverageTsv = wanted.has("coverageTable") ? exportDelimitedTable(readMappingCoverageColumns.map(column => ({ ...column, label: column.id })), coverageRows, "\t") : "";
+  const plot = wanted.has("plot") ? makeCoveragePlot(coverageRows) : null;
+  const report = wanted.has("report") ? summarize(referenceRecords, readRecords, alignmentRows, mappedRows, coverageRows, { ...runOptions, coverageWindowSize: coverage.windowSize }, engine, command, warnings) : "";
 
   return {
     referenceRecords,
     readRecords,
     alignmentRows: mappedRows,
+    eligibleAlignmentCounts: [...eligibleAlignmentCounts],
     coverageRows,
     alignmentTsv,
     coverageTsv,
     report,
-    svg: plot.svg,
-    plotSpec: plot.spec,
-    observablePlotConfig: plot.observablePlotConfig,
+    svg: plot?.svg,
+    plotSpec: plot?.spec,
+    observablePlotConfig: plot?.observablePlotConfig,
     warnings,
     options: { ...runOptions, coverageWindowSize: coverage.windowSize },
     engine,
     command,
     referenceBases: parsed.referenceBases,
-    readBases: parsed.readBases
+    readBases: parsed.readBases,
+    notes: readMappingInterpretationNotes(runOptions, engine)
   };
 }

@@ -1,0 +1,1 @@
+export const BOX_PLOT_METHOD_NOTE = "Quartiles use linear interpolation at sorted index (n−1)p. Whiskers end at the most extreme observations inside the inclusive Q1−1.5×IQR and Q3+1.5×IQR fences (IQR = Q3−Q1). Values strictly outside those fences are outliers. Measurement dots may be sampled; outlier markers are overlaid separately.";

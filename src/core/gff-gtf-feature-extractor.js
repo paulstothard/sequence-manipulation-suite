@@ -86,40 +86,37 @@ function normalizeRecordId(title) {
 
 function detectAnnotationFormat(annotationText, requested = "auto") {
   if (requested !== "auto") return requested;
-  const dataLine = String(annotationText ?? "")
-    .split("\n")
-    .find((line) => line.trim() && !line.startsWith("#"));
-  if (!dataLine) return "gff3";
-  const fields = dataLine.split("\t");
-  const attributes = fields[8] ?? "";
-  if (/\b(?:gene_id|transcript_id)\s+"[^"]*"\s*;/u.test(attributes)) {
-    return "gtf";
+  for (const line of String(annotationText ?? "").split(/\r\n?|\n/u)) {
+    if (/^##gff-version\s+3\b/u.test(line)) return "gff3";
+    if (!line.trim() || line.startsWith("#")) continue;
+    const attributes = line.split("\t")[8]?.trim() ?? "";
+    if (/^[^\s;=]+\s*=/u.test(attributes)) return "gff3";
+    if (/^[A-Za-z_][\w.-]*\s+[^\s=]/u.test(attributes)) return "gtf";
   }
   return "gff3";
 }
 
-function parseGtfAttributes(value) {
-  const attributes = {};
-  const source = String(value ?? "");
-  const pattern = /([A-Za-z_][A-Za-z0-9_.-]*)\s+"([^"]*)"\s*;?/gu;
-  let match = pattern.exec(source);
-  while (match) {
-    attributes[match[1]] = match[2];
-    match = pattern.exec(source);
-  }
-  if (Object.keys(attributes).length === 0) {
-    return parseGff3Attributes(value, { parentLists: true });
+function parseGtfAttributes(value, entries) {
+  const source = value.trim();
+  const attributes = Object.create(null);
+  if (!source || source === ".") return attributes;
+  const pattern = /([A-Za-z_][\w.-]*)\s+(?:"((?:[^"\\]|\\.)*)"|([^;\s"]+))\s*(?:;\s*|$)/uy;
+  while (pattern.lastIndex < source.length) {
+    const offset = pattern.lastIndex;
+    const match = pattern.exec(source);
+    if (!match) throw new Error(`invalid GTF attribute near column ${offset + 1}`);
+    const decoded = match[2]?.replace(/\\(["\\])/gu, "$1") ?? match[3];
+    entries.push([match[1], decoded]);
+    attributes[match[1]] = decoded;
   }
   return attributes;
 }
 
-function parseAttributes(value, format) {
-  return format === "gtf" ? parseGtfAttributes(value) : parseGff3Attributes(value, { parentLists: true });
-}
-
-function parentList(attributes, format) {
+function parentList(attributes, format, type) {
   if (format === "gtf") {
-    return attributes.transcript_id ? [attributes.transcript_id] : [];
+    if (type.toLowerCase() === "gene") return [];
+    const parent = /^(?:transcript|mRNA)$/iu.test(type) ? attributes.gene_id : attributes.transcript_id;
+    return parent ? [parent] : [];
   }
   if (Array.isArray(attributes.Parent)) return attributes.Parent.filter(Boolean);
   return String(attributes.Parent ?? "")
@@ -130,7 +127,9 @@ function parentList(attributes, format) {
 
 function featureId(attributes, format, seqid, type, index) {
   if (format === "gtf") {
-    return attributes.transcript_id || attributes.gene_id || `${seqid}:${type}:${index + 1}`;
+    if (type.toLowerCase() === "gene" && attributes.gene_id) return attributes.gene_id;
+    if (/^(?:transcript|mRNA)$/iu.test(type) && attributes.transcript_id) return attributes.transcript_id;
+    return attributes.exon_id || attributes.ID || `${seqid}:${type}:${index + 1}`;
   }
   return attributes.ID || attributes.Name || `${seqid}:${type}:${index + 1}`;
 }
@@ -179,14 +178,15 @@ export function parseGffGtfAnnotation(annotationText, rawOptions = {}, context =
       continue;
     }
     let seqid, attributes;
+    const gtfEntries = [];
     try {
       seqid = format === "gff3" ? decodeURIComponent(rawSeqid) : rawSeqid;
-      attributes = parseAttributes(rawAttributes, format);
+      attributes = format === "gtf" ? parseGtfAttributes(rawAttributes, gtfEntries) : parseGff3Attributes(rawAttributes, { parentLists: true });
     } catch (error) {
       warnings.push(`Line ${lineNumber} was skipped because its ${format.toUpperCase()} ID or attributes are invalid: ${error.message}`);
       continue;
     }
-    const parents = parentList(attributes, format);
+    const parents = parentList(attributes, format, type);
     const id = featureId(attributes, format, seqid, type, features.length);
     const name = featureNameFromAttributes(attributes, id);
     features.push({
@@ -200,6 +200,8 @@ export function parseGffGtfAnnotation(annotationText, rawOptions = {}, context =
       phase,
       attributes,
       rawAttributes,
+      rawStrand: strand,
+      gtfEntries,
       id,
       parents,
       name,
@@ -244,37 +246,49 @@ function makeFeatureRows(features) {
 }
 
 function encodeGff3Value(value) {
-  return encodeURIComponent(String(value ?? "").trim()).replaceAll("%20", " ");
+  return encodeURIComponent(String(value ?? "")).replaceAll("%20", " ");
 }
 
-function attributesToGff3(feature) {
-  const entries = [];
-  const add = (key, value) => {
-    if (value == null || value === "") return;
-    entries.push(`${key}=${encodeGff3Value(value)}`);
-  };
-  add("ID", feature.id);
-  if (feature.parents.length > 0) entries.push(`Parent=${feature.parents.map(encodeGff3Value).join(",")}`);
-  if (feature.name && feature.name !== feature.id) add("Name", feature.name);
-  for (const key of ["gene_id", "transcript_id", "gene_name", "product", "locus_tag", "protein_id"]) {
-    if (feature.attributes[key]) add(key, feature.attributes[key]);
+function normalizeAnnotationRows(features, format, nativeGff3, filtered) {
+  const rows = ["##gff-version 3"];
+  const genes = new Set(features.filter(f => f.type.toLowerCase() === "gene").map(f => f.attributes.gene_id));
+  const transcriptIds = new Set(features.filter(f => /^(?:mRNA|transcript)$/iu.test(f.type)).map(f => f.attributes.transcript_id));
+  if (format === "gtf" && !filtered) {
+    // Some GTF files contain only child rows. Keep gffread's inferred transcript
+    // so their Parent references resolve in the unfiltered GFF3 download.
+    for (const line of nativeGff3.split("\n")) {
+      const fields = line.split("\t");
+      if (fields.length !== 9 || !/^(?:mRNA|transcript)$/iu.test(fields[2])) continue;
+      const id = parseGff3Attributes(fields[8]).ID;
+      if (id && !transcriptIds.has(id)) {
+        rows.push(line);
+        transcriptIds.add(id);
+      }
+    }
   }
-  return entries.join(";") || ".";
-}
-
-function makeNormalizedGff3(features) {
-  const body = features.map((feature) => [
-    encodeGff3Seqid(feature.seqid),
-    feature.source || "SMS3",
-    feature.type,
-    feature.start,
-    feature.end,
-    feature.score || ".",
-    feature.strand || ".",
-    feature.phase || ".",
-    attributesToGff3(feature)
-  ].join("\t"));
-  return ["##gff-version 3", ...body].join("\n");
+  for (const feature of features) {
+    let attributes = feature.rawAttributes;
+    if (format === "gtf") {
+      const {gene_id, transcript_id} = feature.attributes;
+      const type = feature.type.toLowerCase();
+      const isTranscript = type === "transcript" || type === "mrna";
+      const fields = new Map();
+      for (const [key, value] of feature.gtfEntries) {
+        if (!fields.has(key)) fields.set(key, []);
+        fields.get(key).push(value);
+      }
+      if (type === "gene" && gene_id) fields.set("ID", [gene_id]);
+      if (isTranscript && transcript_id) fields.set("ID", [transcript_id]);
+      if (isTranscript && gene_id && genes.has(gene_id)) fields.set("Parent", [gene_id]);
+      if (!isTranscript && type !== "gene" && transcript_id && (filtered || transcriptIds.has(transcript_id))) {
+        fields.set("Parent", [transcript_id]);
+      }
+      attributes = Array.from(fields, ([key, values]) => key + "=" + values.map(encodeGff3Value).join(",")).join(";") || ".";
+    }
+    rows.push([encodeGff3Seqid(feature.seqid), feature.source, feature.type, feature.start,
+      feature.end, feature.score, feature.rawStrand, feature.phase, attributes].join("\t"));
+  }
+  return rows.join("\n");
 }
 
 function groupTranscriptParts(features) {
@@ -465,7 +479,7 @@ function makeReport({
     `Maximum output records: ${options.maxOutputRecords.toLocaleString()}`,
     "",
     "Method",
-    `Browser runs use the bundled local gffread ${GFFREAD_VERSION} runtime for transcript, CDS, protein, and normalized GFF3 extraction.`,
+    `Browser runs use the bundled local gffread ${GFFREAD_VERSION} runtime for transcript, CDS and protein extraction. Normalized GFF3 includes accepted annotation rows and inferred GTF transcripts.`,
     "Citation: Pertea G and Pertea M. GFF utilities: GffRead and GffCompare. F1000Research 2020;9:304."
   ].filter((line) => line !== "").join("\n");
 }
@@ -498,7 +512,6 @@ export async function extractGffGtfFeatures(input, rawOptions = {}, context = {}
     throw new Error("No matching FASTA sequence records were found.");
   }
   const transcripts = groupTranscriptParts(parsed.features);
-  const normalizedGff3 = makeNormalizedGff3(tableFeatures);
   // gffread matches literal seqids; it does not decode GFF3 percent escapes.
   // Use canonical escaped IDs in both backend inputs, leaving user records and
   // all bases/coordinates untouched. Stage only rows accepted by our parser so
@@ -520,7 +533,7 @@ export async function extractGffGtfFeatures(input, rawOptions = {}, context = {}
   const transcriptFasta = biowasm.transcriptFasta;
   const cdsFasta = biowasm.cdsFasta;
   const proteinFasta = biowasm.proteinFasta;
-  const gff3 = options.featureTypes ? normalizedGff3 : biowasm.gff3;
+  const gff3 = normalizeAnnotationRows(tableFeatures, parsed.format, biowasm.gff3, Boolean(options.featureTypes));
   warnings.push(...biowasm.warnings);
 
   const report = makeReport({

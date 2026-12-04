@@ -20,8 +20,12 @@ export const wordCloudColumns = [
   { id: "frequency_percent", label: "Frequency %", type: "number" }
 ];
 
+function normalizeWordText(value) {
+  return String(value ?? "").normalize("NFC").replaceAll("’", "'");
+}
+
 function parseStopWords(value) {
-  const extra = String(value ?? "")
+  const extra = normalizeWordText(value)
     .split(/[\s,]+/)
     .map((word) => word.trim().toLowerCase())
     .filter(Boolean);
@@ -29,8 +33,9 @@ function parseStopWords(value) {
 }
 
 function tokenize(text, options = {}) {
-  const lowerCase = options.caseSensitive === true ? String(text ?? "") : String(text ?? "").toLowerCase();
-  return lowerCase.match(/[\p{L}\p{N}][\p{L}\p{N}'-]*/gu) ?? [];
+  const normalized = normalizeWordText(text);
+  const source = options.caseSensitive === true ? normalized : normalized.toLowerCase();
+  return source.match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*(?:['-][\p{L}\p{N}][\p{L}\p{M}\p{N}]*)*/gu) ?? [];
 }
 
 function overlaps(box, boxes, padding = 2) {
@@ -131,10 +136,10 @@ export function makeWordCloud(input, options = {}) {
   const maxWords = Math.max(5, Math.min(250, Number.parseInt(options.maxWords ?? 80, 10) || 80));
   const counts = new Map();
 
-  for (const token of tokenize(input, options)) {
-    const cleaned = token.replace(/^[-']+|[-']+$/g, "");
-    if (cleaned.length < minLength || stopWords.has(cleaned.toLowerCase())) continue;
-    counts.set(cleaned, (counts.get(cleaned) ?? 0) + 1);
+  for (const word of tokenize(input, options)) {
+    const length = word.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
+    if (length < minLength || stopWords.has(word.toLowerCase())) continue;
+    counts.set(word, (counts.get(word) ?? 0) + 1);
   }
 
   const total = [...counts.values()].reduce((sum, count) => sum + count, 0);

@@ -368,7 +368,7 @@ export function makeReferenceTopics(sortedTools) {
     columns: ["Syntax", "Meaning", "Example"],
     rows: [
       ["ATG", "Literal text", "Find ATG exactly."],
-      [".", "Any one character", "A.G matches ACG, AGG, or ATG."],
+      [".", "Any one character except line terminators", "A.G matches ACG, AGG, or ATG."],
       ["[ACGT]", "One character from a set", "ATG[ACGT] matches ATGA, ATGC, ATGG, or ATGT."],
       ["[^ACGT]", "One character not in a set", "N[^ACGT] matches N followed by a non-ACGT character."],
       ["A|T", "Either alternative", "ATG|TTG matches either start codon."],
@@ -643,6 +643,7 @@ export function makeReferenceTopics(sortedTools) {
     title: "External Services",
     summary: "Resources supported by Get Data and Send Data. Both tools use this shared service catalogue.",
     columns: ["Service", "Get Data", "Send Data", "Website", "Documentation"],
+    linkColumns: ["Website", "Documentation"],
     rows: externalResourceCatalogue.services.map(row => [row.name, row.get.map(id => dataTypes.find(item => item.id === id)?.label || id).join(", ") || "—", row.send.map(id => tasks.find(item => item.id === id)?.label || id).join(", ") || "—", row.homepage, row.documentation]),
     searchable: { label: "Search services", rowNoun: "service" },
     notes: ["Available operations are those supported by SMS3. External services may change their capabilities or availability."],
@@ -686,6 +687,7 @@ export function makeReferenceTopics(sortedTools) {
     title: "Licenses And Attributions",
     summary: "Software libraries and reference data included with SMS3, with their licenses and source terms.",
     columns: ["Category", "Name", "Version", "License or terms", "Source or terms URL", "Bundled files or use", "Notes"],
+    linkColumns: ["Source or terms URL"],
     rows: makeLicenseAttributionRows(),
     notes: [],
     citations: [

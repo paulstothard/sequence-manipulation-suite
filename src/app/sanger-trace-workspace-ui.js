@@ -71,6 +71,7 @@ export function createSangerTraceWorkspaceController({
       const textarea = card.querySelector(".sanger-raw-textarea");
       if (textarea) {
         textarea.dataset.splitInputIndex = String(index);
+        textarea.setAttribute("aria-label", `Trace ${index + 1}`);
       }
     });
   }
@@ -198,6 +199,7 @@ export function createSangerTraceWorkspaceController({
     for (const file of selectedFiles) {
       if (await tryOpenEditorDocumentFile(file, { multiple: selectedFiles.length > 1 })) return;
     }
+    clearToolOutput();
     for (const [index, file] of selectedFiles.entries()) {
       if (file.size > MAX_SANGER_TRACE_FILE_BYTES) {
         addMessage(`${file.name}: file is larger than 25 MiB.`, "warning");
@@ -221,7 +223,6 @@ export function createSangerTraceWorkspaceController({
     renumberTraceCards();
     update();
     updateInputActionButtons();
-    clearToolOutput();
   }
 
   function render(tool) {
@@ -308,6 +309,7 @@ export function createSangerTraceWorkspaceController({
     const referenceTextarea = document.createElement("textarea");
     referenceTextarea.className = "split-input-textarea sanger-raw-textarea";
     referenceTextarea.dataset.sangerReferenceText = "";
+    referenceTextarea.setAttribute("aria-label", referenceHeading.textContent);
     referenceTextarea.dataset.splitInputIndex = "999";
     referenceTextarea.spellcheck = false;
     referenceTextarea.wrap = "off";
@@ -336,21 +338,36 @@ export function createSangerTraceWorkspaceController({
         addMessage(`${file.name}: file is larger than 25 MiB.`, "warning");
         return;
       }
-      referenceTextarea.value = await readToolInputFileText(file, { onMessage: addMessage });
-      update();
-      updateInputActionButtons();
-      clearToolOutput();
-      addMessage(`Loaded ${file.name} (${file.size.toLocaleString()} bytes).`);
+      try {
+        referenceTextarea.value = await readToolInputFileText(file, { onMessage: addMessage });
+        update();
+        updateInputActionButtons();
+        clearToolOutput();
+        addMessage(`Loaded ${file.name} (${file.size.toLocaleString()} bytes).`);
+      } catch (error) {
+        const detail = error?.message ? ` ${error.message}` : "";
+        addMessage(`${file.name}: could not load this reference.${detail}`, "warning");
+      }
     };
     referenceFileInput.addEventListener("change", async () => {
-      await loadReferenceFile(referenceFileInput.files?.[0]);
-      referenceFileInput.value = "";
+      try {
+        await loadReferenceFile(referenceFileInput.files?.[0]);
+      } finally {
+        referenceFileInput.value = "";
+      }
     });
     referenceDrop.addEventListener("dragover", (event) => {
       event.preventDefault();
       referenceDrop.classList.add("drag-over");
     });
     referenceDrop.addEventListener("dragleave", () => referenceDrop.classList.remove("drag-over"));
+    referenceDrop.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") {
+        return;
+      }
+      event.preventDefault();
+      referenceFileInput.click();
+    });
     referenceDrop.addEventListener("drop", async (event) => {
       event.preventDefault();
       referenceDrop.classList.remove("drag-over");

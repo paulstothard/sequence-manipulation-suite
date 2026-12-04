@@ -1,3 +1,4 @@
+import { escapeDelimitedValue } from "./table.js";
 import { isolateSvgStyles } from "./svg-style-scope.js";
 import { normalizeSangerTrimOptions } from './sanger-trimming.js';
 import { formatFastaRecord, parseSequenceInput } from "./fasta.js";
@@ -391,7 +392,7 @@ function parseJsonSession(input) {
 }
 
 export function splitSangerSessionInput(input) {
-  const text = String(input ?? "");
+  const text = String(input ?? "").replace(/\r\n?/g, "\n");
   let parsedSession = null;
   try {
     parsedSession = parseJsonSession(text);
@@ -415,6 +416,9 @@ export function splitSangerSessionInput(input) {
 function parseSequencePreviewTrace(input, warnings) {
   const records = parseSequenceInput(input, "sanger_base_calls_preview");
   const record = records[0];
+  if (records.length > 1) {
+    warnings.push(`This trace input contains ${records.length} FASTA records. Only the first record is shown. Add each additional record as a separate trace.`);
+  }
   if (!record) {
     throw new Error("No Sanger trace input was provided.");
   }
@@ -1421,7 +1425,7 @@ export function makeSangerBaseCallTsv(result) {
 function makeSangerRowsTsv(columns, rows) {
   return [
     columns.join("\t"),
-    ...rows.map((row) => columns.map((column) => row[column] ?? "").join("\t"))
+    ...rows.map((row) => columns.map((column) => escapeDelimitedValue(row[column] ?? "", "\t")).join("\t"))
   ].join("\n");
 }
 

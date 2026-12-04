@@ -10,6 +10,15 @@ const THEME_BACKGROUNDS = {
   dark: "#111418"
 };
 
+// Layout preferences are optional. Keep the current page usable when browser
+// policy or quota prevents reading or saving them; durable data has its own errors.
+function readLayoutPreference(key) {
+  try { return localStorage.getItem(key); } catch { return null; }
+}
+function writeLayoutPreference(key, value) {
+  try { localStorage.setItem(key, value); } catch { /* Keep this page's UI state. */ }
+}
+
 export function createAppLayoutController({ elements }) {
   const mobileNavigationQuery = window.matchMedia("(max-width: 880px)");
 
@@ -22,7 +31,7 @@ export function createAppLayoutController({ elements }) {
   }
 
   function applyStoredTheme() {
-    const theme = localStorage.getItem("sms3-theme");
+    const theme = readLayoutPreference("sms3-theme");
     applyTheme(theme === "dark" || (!theme && window.matchMedia("(prefers-color-scheme: dark)").matches)
       ? "dark"
       : "light");
@@ -37,12 +46,12 @@ export function createAppLayoutController({ elements }) {
     const clamped = clampSidebarWidth(width);
     elements.appShell.style.setProperty("--sidebar-width", `${clamped}px`);
     if (persist) {
-      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped));
+      writeLayoutPreference(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped));
     }
   }
 
   function applyStoredSidebarWidth() {
-    const stored = Number.parseFloat(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY) ?? "");
+    const stored = Number.parseFloat(readLayoutPreference(SIDEBAR_WIDTH_STORAGE_KEY) ?? "");
     if (Number.isFinite(stored)) {
       setSidebarWidth(stored);
     }
@@ -79,19 +88,19 @@ export function createAppLayoutController({ elements }) {
     const clamped = clampToolOptionsWidth(width);
     elements.appShell.style.setProperty("--tool-options-width", `${clamped}px`);
     if (persist) {
-      localStorage.setItem(TOOL_OPTIONS_WIDTH_STORAGE_KEY, String(clamped));
+      writeLayoutPreference(TOOL_OPTIONS_WIDTH_STORAGE_KEY, String(clamped));
     }
   }
 
   function applyStoredToolOptionsWidth() {
-    const stored = Number.parseFloat(localStorage.getItem(TOOL_OPTIONS_WIDTH_STORAGE_KEY) ?? "");
+    const stored = Number.parseFloat(readLayoutPreference(TOOL_OPTIONS_WIDTH_STORAGE_KEY) ?? "");
     if (Number.isFinite(stored)) {
       setToolOptionsWidth(stored);
     }
   }
 
   function applyStoredSidebarState() {
-    const collapsed = localStorage.getItem("sms3-sidebar") === "collapsed";
+    const collapsed = readLayoutPreference("sms3-sidebar") === "collapsed";
     elements.appShell.classList.toggle("sidebar-collapsed", collapsed);
     elements.appShell.classList.remove("sidebar-mobile-open");
     applyStoredSidebarWidth();
@@ -171,7 +180,7 @@ export function createAppLayoutController({ elements }) {
   function handleThemeToggleChange() {
     const next = elements.themeToggle.checked ? "dark" : "light";
     applyTheme(next);
-    localStorage.setItem("sms3-theme", next);
+    writeLayoutPreference("sms3-theme", next);
     window.dispatchEvent(new CustomEvent("sms3-theme-change", { detail: { theme: next } }));
   }
 
@@ -181,7 +190,7 @@ export function createAppLayoutController({ elements }) {
     } else {
       const collapsed = !elements.appShell.classList.contains("sidebar-collapsed");
       elements.appShell.classList.toggle("sidebar-collapsed", collapsed);
-      localStorage.setItem("sms3-sidebar", collapsed ? "collapsed" : "expanded");
+      writeLayoutPreference("sms3-sidebar", collapsed ? "collapsed" : "expanded");
     }
     updateSidebarToggleState();
     updateSidebarAvailableHeight();

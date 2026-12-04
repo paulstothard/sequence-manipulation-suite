@@ -1,14 +1,15 @@
 import { installViewerGestureHint } from "./viewer-gesture-hint.js";
 import { sequenceCoordinateUnit } from "../core/sequence-coordinate-unit.js";
-import { viewerViewportHeight, allocateViewerLanes, viewerDensityDecision } from '../core/viewer-viewport-layout.js';
+import { viewerViewportHeight, linearViewerHeightForLegend, allocateViewerLanes, viewerDensityDecision } from '../core/viewer-viewport-layout.js';
 import { VIEWER_VISIBILITY_FOOTER_HEIGHT } from '../core/viewer-feature-visibility.js';
 import { drawViewerFeatureVisibility } from './viewer-feature-visibility.js';
 import { chooseViewerTrackPresentation } from "../core/viewer-track-presentation.js";
 import { featureDensityBins } from "../core/feature-density.js";
 import { drawFeatureFocusGlow, traceLinearFeatureShape } from "./feature-focus-glow.js";
 import { hasCdsTranslations, CDS_TRANSLATION_HELP, drawLinearCdsTranslation } from './viewer-cds-translation.js';
+import { isCdsFeature } from '../core/viewer-cds-translation.js';
 import { continuousFeatureChevronRows, drawLinearFeatureChevrons, usesFeatureChevrons } from './viewer-feature-chevrons.js';
-import { createViewerGeneModelKey, layoutViewerFeatureLegend, drawViewerFeatureLegend } from './viewer-gene-model-key.js';
+import { createViewerGeneModelKey, getViewerCategoryColors, layoutViewerFeatureLegend, drawViewerFeatureLegend } from './viewer-gene-model-key.js';
 import { viewerAlignmentPosition, drawViewerAlignmentGuide } from './viewer-alignment-guide.js';
 import { createFeatureSequenceControls } from "./viewer-feature-sequence-ui.js";
 import { createViewerFeatureGroupControls } from "./viewer-feature-group-controls.js";
@@ -115,6 +116,14 @@ const ICONS = {
 };
 
 const VIEWER_DNA_RNA_IUPAC = /^[ACGTURYSWKMBDHVNX]$/i;
+
+export function getLinearViewerFeatureTypeStyle(item, track, fallback, categoryColors, proteinViewer = false) {
+  // Strengthen ordinary category marks while retaining the pale/solid model
+  // distinction and the paint policies of reads, protein and explicit overlays.
+  const ordinaryFeature = track?.type === "features" && !proteinViewer &&
+    !item?.geneModel && !isCdsFeature(item) && !Array.isArray(item?.alignedReadBases) && track.featureOpacity == null;
+  return getViewerFeatureTypeStyle(item, fallback, categoryColors, ordinaryFeature ? 0.4 : 0.18);
+}
 
 export function complementBase(base) {
   const value = String(base ?? "");
@@ -1118,7 +1127,7 @@ function drawViewer(ctx, canvas, status, record, state, theme = getViewerCanvasT
       const rowLabelGaps = new Map();
       for (const connector of makeLinearPartConnectors(layoutItems, state)) {
         const y = slotBaseY + connector.slot * rowSlotHeight;
-        ctx.strokeStyle = getViewerFeatureTypeStyle(connector.item, color).stroke;
+        ctx.strokeStyle = getViewerFeatureTypeStyle(connector.item, color, getViewerCategoryColors(record)).stroke;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(bpToX(connector.start, plotLeft, plotRight, state.viewStart, state.viewEnd), y);
@@ -1140,7 +1149,7 @@ function drawViewer(ctx, canvas, status, record, state, theme = getViewerCanvasT
         }
         const widthPx = Math.max(1, x2 - x1);
         const laneY = slotBaseY + placement.slot * rowSlotHeight;
-        const itemStyle = getViewerFeatureTypeStyle(item, color);
+        const itemStyle = getLinearViewerFeatureTypeStyle(item, track, color, getViewerCategoryColors(record), proteinViewer);
         const target = {
           kind: "interval",
           type: track.label || track.type || "Feature",
@@ -1232,7 +1241,7 @@ function drawViewer(ctx, canvas, status, record, state, theme = getViewerCanvasT
         const toX = bp => bpToX(bp, plotLeft, plotRight, state.viewStart, state.viewEnd);
         const coding = makeLinearIntervalCopies([{ parts: row.codingParts }], { ...state, length: record.length })
           .map(part => ({ start: toX(part.start), end: toX(part.end) }));
-        const color = theme.dark ? '#ffffff' : getViewerFeatureTypeStyle(row.item).stroke;
+        const color = theme.dark ? '#ffffff' : getViewerFeatureTypeStyle(row.item, undefined, getViewerCategoryColors(record)).stroke;
         for (const span of makeLinearIntervalCopies([{ start: row.item.start, end: row.item.end }], { ...state, length: record.length })) {
           drawLinearFeatureChevrons(ctx, toX(span.start), toX(span.end), slotBaseY + row.item.slot * rowSlotHeight,
             compactTrack ? 6 : 8, row.item.strand,
@@ -1279,7 +1288,7 @@ function drawViewer(ctx, canvas, status, record, state, theme = getViewerCanvasT
           };
           addRectHit(state, { x1, y1: trackY - 12, x2, y2: trackY + 12 }, target);
           const highlighted = viewerTargetMatches(state, target);
-          const itemStyle = track.type === "digest-fragments" ? null : getViewerFeatureTypeStyle(item, color);
+          const itemStyle = track.type === "digest-fragments" ? null : getViewerFeatureTypeStyle(item, color, getViewerCategoryColors(record));
           ctx.fillStyle = track.type === "digest-fragments" ? theme.digestFill : itemStyle.fill;
           ctx.strokeStyle = track.type === "digest-fragments" ? color : itemStyle.stroke;
           ctx.lineWidth = 1;
@@ -1429,7 +1438,8 @@ function drawViewer(ctx, canvas, status, record, state, theme = getViewerCanvasT
         : "zoom in to reveal DNA bases";
     const fittedRevealText = ctx.measureText(revealText).width <= plotRight - plotLeft
       ? revealText : proteinViewer ? "Zoom in to reveal residues" : "Zoom in to reveal bases";
-    if (record.compactLayout && record.sequencePosition === "top") {
+    const showSequenceHint = !proteinViewer || record.referenceSequenceUnavailable !== true;
+    if (showSequenceHint && record.compactLayout && record.sequencePosition === "top") {
       // Overlay the zoom hint on the DNA line so it cannot collide with the
       // tightly spaced translation rows or the first annotation track.
       const hintWidth = ctx.measureText(fittedRevealText).width + 8;
@@ -1438,7 +1448,7 @@ function drawViewer(ctx, canvas, status, record, state, theme = getViewerCanvasT
       ctx.fillStyle = theme.muted;
       ctx.textBaseline = "middle";
       ctx.fillText(fittedRevealText, (plotLeft + plotRight) / 2, dnaTopY);
-    } else {
+    } else if (showSequenceHint) {
       ctx.fillText(fittedRevealText, (plotLeft + plotRight) / 2, showSecondStrand ? dnaBottomY + 24 : dnaTopY + 24);
     }
   }
@@ -1471,7 +1481,7 @@ function drawViewer(ctx, canvas, status, record, state, theme = getViewerCanvasT
   status.textContent = "";
   const rangeLine = document.createElement("span");
   const scaleLine = document.createElement("span");
-  rangeLine.textContent = `${Math.floor(state.viewStart + 1).toLocaleString()}-${Math.ceil(state.viewEnd).toLocaleString()} ${unit}`;
+  rangeLine.textContent = `${record.windowRelativeCoordinates ? "Window-relative: " : ""}${Math.floor(state.viewStart + 1).toLocaleString()}-${Math.ceil(state.viewEnd).toLocaleString()} ${unit}`;
   scaleLine.textContent = `${Math.round(span).toLocaleString()} ${unit} span · ${pxPerBp.toFixed(2)} px/${unit}`;
   status.append(rangeLine, scaleLine);
   canvas.dataset.sms3InspectionReady = "true";
@@ -1823,6 +1833,7 @@ function installViewer(panel, record, options = {}) {
   const unit = coordinateUnit(record);
   const hideSequenceInterpretationControls = record.hideSequenceInterpretationControls === true;
   const hideDnaInterpretationControls = proteinViewer || hideSequenceInterpretationControls;
+  const sequenceAvailable = record.referenceSequenceUnavailable !== true;
   const toolbar = document.createElement("div");
   toolbar.className = "dna-viewer-toolbar";
   const leftControls = document.createElement("div");
@@ -1880,7 +1891,8 @@ function installViewer(panel, record, options = {}) {
   stage.append(surface);
   const selectionEmptyText = proteinViewer
     ? "Click a feature, residue, or coordinate to inspect it."
-    : "Click a feature, site, base, codon, amino acid, or coordinate to inspect it.";
+    : sequenceAvailable ? "Click a feature, site, base, codon, amino acid, or coordinate to inspect it."
+      : "Click a feature or coordinate to inspect it.";
   const showInspectorPanels = options.showInspectorPanels !== false;
   const selectionPanel = createSelectionPanel(selectionEmptyText);
   const rangePanel = createRangePanel();
@@ -1956,13 +1968,31 @@ function installViewer(panel, record, options = {}) {
     menuControls.append(trackControls);
   }
 
+  let initialRangeForPlotWidth = options.initialRangeForPlotWidth;
   function resize() {
-    state.viewportHeight = viewerViewportHeight(window.innerHeight);
+    const availableWidth = canvas.getBoundingClientRect().width;
+    if (initialRangeForPlotWidth && availableWidth > 0) {
+      const { plotLeft, plotRight } = getLinearPlotBounds(availableWidth);
+      const range = initialRangeForPlotWidth(record, plotRight - plotLeft);
+      initialRangeForPlotWidth = null;
+      if (range) Object.assign(state, clampLinearViewRange(range.start - 1, range.end, record.length));
+    }
+    state.featureLegendHeight = layoutViewerFeatureLegend(ctx, record, availableWidth).height + 12 + VIEWER_VISIBILITY_FOOTER_HEIGHT;
+    // Measure drawing rows only; keep the existing item placement/lane policy.
+    const minimumRows = calculateLinearViewerRows(
+      getVisibleViewerTracks(record, state).map(track => ({ height: isQuantitativeTrack(track) ? 70 : 42 })),
+      {
+        ...state, hideSequence: record.hideSequenceInterpretationControls === true,
+        protein: isProteinRecord(record), compactLayout: record.compactLayout,
+        hideRulers: record.hideRulers, topInset: record.hideRulers ? 32 : 24,
+        sequencePosition: record.sequencePosition
+      }
+    );
+    state.viewportHeight = linearViewerHeightForLegend(window.innerHeight, availableWidth, state.featureLegendHeight, minimumRows.markerBottom + 32);
     stage.style.setProperty('--viewer-height', `${state.viewportHeight}px`);
     stage.closest('.interactive-sequence-viewer-workspace')?.style.setProperty('--viewer-height', `${state.viewportHeight}px`);
     canvas.style.height = `${state.viewportHeight}px`;
     const rect = canvas.getBoundingClientRect();
-    state.featureLegendHeight = layoutViewerFeatureLegend(ctx, record, rect.width).height + 12 + VIEWER_VISIBILITY_FOOTER_HEIGHT;
     const { width: nextWidth, height: nextHeight, pixelRatio: dpr } = linearViewerCanvasSize(
       rect.width, rect.height, window.devicePixelRatio || 1
     );
@@ -2099,9 +2129,9 @@ function installViewer(panel, record, options = {}) {
     return {
       target,
       range: target ? getLinearSelectionRange(target, record) : null,
-      selectedSequence: target ? getLinearSequence(record, target) : "",
+      selectedSequence: sequenceAvailable && target ? getLinearSequence(record, target) : "",
       currentRange,
-      rangeSelectedSequence: currentRange?.ready ? getRangeForwardDna(record, currentRange) : "",
+      rangeSelectedSequence: sequenceAvailable && currentRange?.ready ? getRangeForwardDna(record, currentRange) : "",
       preferredSelection: payloadOptions.preferredSelection || "target",
       recordTitle: record.title || "",
       recordLength: record.length,
@@ -2115,9 +2145,9 @@ function installViewer(panel, record, options = {}) {
           renderCurrentRange({ redraw: true });
         },
         copyRangeCoordinates: () => currentRange?.ready && copyViewerText(currentRange.label),
-        copyRangeSequence: () => currentRange?.ready && copyViewerText(getRangeForwardDna(record, currentRange)),
-        copyRangeReverseComplement: () => currentRange?.ready && !proteinViewer && copyViewerText(reverseComplement(getRangeForwardDna(record, currentRange))),
-        copyRangeTranslation: (frame) => currentRange?.ready && !proteinViewer && copyViewerText(translateRange(getRangeForwardDna(record, currentRange), frame, getViewerGeneticCode(record, state))),
+        copyRangeSequence: () => sequenceAvailable && currentRange?.ready && copyViewerText(getRangeForwardDna(record, currentRange)),
+        copyRangeReverseComplement: () => sequenceAvailable && currentRange?.ready && !proteinViewer && copyViewerText(reverseComplement(getRangeForwardDna(record, currentRange))),
+        copyRangeTranslation: (frame) => sequenceAvailable && currentRange?.ready && !proteinViewer && copyViewerText(translateRange(getRangeForwardDna(record, currentRange), frame, getViewerGeneticCode(record, state))),
         zoomToRange: () => {
           cancelInertia();
           featureZoom.release();
@@ -2201,12 +2231,16 @@ function installViewer(panel, record, options = {}) {
         state.useOppositeRangePath = false;
         renderCurrentRange({ redraw: true });
       },
-      featureSequenceControls: selected => createFeatureSequenceControls(record, selected),
+      featureSequenceControls: selected => sequenceAvailable && createFeatureSequenceControls(record, selected),
       copyText: copyViewerText,
-      copySequence: (selected) => copyViewerText(getLinearSequence(record, selected)),
+      windowRelativeCoordinates: record.windowRelativeCoordinates,
+      coordinateCopyLabel: record.coordinateCopyLabel,
+      showSequence: sequenceAvailable,
+      copySequence: (selected) => sequenceAvailable && copyViewerText(getLinearSequence(record, selected)),
       canCopyTranslation: (selected, translation = getSelectionTranslation(selected)) =>
-        !proteinViewer && Boolean(translation || getLinearSequence(record, selected).length >= 3),
+        sequenceAvailable && !proteinViewer && Boolean(translation || getLinearSequence(record, selected).length >= 3),
       copyTranslation: (selected) => {
+        if (!sequenceAvailable) return false;
         const translation = getSelectionTranslation(selected) || translateRange(
           getLinearSequence(record, selected),
           "+1",
@@ -2267,6 +2301,7 @@ function installViewer(panel, record, options = {}) {
         renderCurrentRange({ redraw: true });
       },
       copyCoordinates: () => copyViewerText(range.label),
+      windowRelativeCoordinates: record.windowRelativeCoordinates,
       copyForwardDna: () => copyViewerText(getRangeForwardDna(record, range)),
       copyReverseComplement: () => copyViewerText(proteinViewer ? "" : reverseComplement(getRangeForwardDna(record, range))),
       copyTranslation: (frame) => copyViewerText(proteinViewer ? "" : translateRange(getRangeForwardDna(record, range), frame, getViewerGeneticCode(record, state))),
@@ -2292,11 +2327,13 @@ function installViewer(panel, record, options = {}) {
       },
       unitLabel: unit,
       copySequenceLabel: proteinViewer ? "Copy protein sequence" : "Copy forward DNA",
-      showReverseComplement: !proteinViewer,
-      showTranslation: !proteinViewer,
+      showSequence: sequenceAvailable,
+      showReverseComplement: sequenceAvailable && !proteinViewer,
+      showTranslation: sequenceAvailable && !proteinViewer,
       emptyText: proteinViewer
         ? "Click two residues to build a protein range."
-        : "Click two bases or amino acids to build a forward-DNA range."
+        : sequenceAvailable ? "Click two bases or amino acids to build a forward-DNA range."
+          : "Add a reference sequence to select a range from bases."
     });
     if (renderOptions.redraw) drawViewer(ctx, canvas, status, record, state);
     if (renderOptions.notify !== false) {
@@ -2305,9 +2342,9 @@ function installViewer(panel, record, options = {}) {
   }
   const searchOptions = proteinViewer
       ? {
-          scopes: [["protein", "Protein"], ["features", "Features"]],
+          scopes: sequenceAvailable ? [["protein", "Protein"], ["features", "Features"]] : [["features", "Features"]],
           featureSuggestions: makeViewerFeatureSuggestions(record),
-          placeholder: "Find protein sequence or feature"
+          placeholder: sequenceAvailable ? "Find protein sequence or feature" : "Find feature"
         }
       : hideSequenceInterpretationControls
         ? {

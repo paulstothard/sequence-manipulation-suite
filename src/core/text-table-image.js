@@ -1,24 +1,20 @@
 import { connectorSvg, annotationShapeSvg, validateAnnotationAppearance } from "./annotation-geometry.js";
 import { detectDelimiter, parseDelimitedRows } from './table.js';
 import { IMAGE_FONTS } from './image-fonts.js';
-import { isImageColor, colorOpacity, withColorOpacity, annotationColor } from './image-colors.js';
+import { isImageColor, colorOpacity, annotationColor } from './image-colors.js';
 export { IMAGE_FONTS } from './image-fonts.js';
 
-export const IMAGE_EDITOR_TOOLS = ['text-to-image', 'table-to-image', 'text-table-to-image'];
+export const IMAGE_EDITOR_TOOLS = ['text-to-image', 'table-to-image'];
 export const imageToolId = mode => mode === 'table' ? 'table-to-image' : 'text-to-image';
-export const resolveImageToolId = (id, options = {}) => id === 'text-table-to-image' ? imageToolId(options.inputMode) : id;
 
 export const IMAGE_LIMITS = Object.freeze({ characters: 100000, lines: 120, columns: 200, rows: 60, tableColumns: 12, cells: 600, cellCharacters: 1000, annotations: 100, dimension: 2400, area: 2000000 });
 const fail = message => { throw new Error(message); };
 const number = (value, min, max, name) => Number.isFinite(value) && value >= min && value <= max ? value : fail(`Invalid ${name}.`);
 const color = value => isImageColor(value) ? value : fail('Invalid image color.');
-// Version-one documents may still carry the former transparent-background flag.
-export const imageBackgroundColor = style => style.transparent ? withColorOpacity(style.background, 0) : style.background;
 const xml = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[c]));
 const clone = value => structuredClone(value);
 const numeric = value => /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim());
-// Older documents applied column typography to headers. New documents opt in.
-export const columnFontAppliesToHeader = (style, column) => style.columnFontHeaders === undefined || style.columnFontHeaders[column] === true;
+export const columnFontAppliesToHeader = (style, column) => style.columnFontHeaders[column] === true;
 
 export function parseImageSource(text, mode = 'text', options = {}) {
   if (typeof text !== 'string' || text.length > IMAGE_LIMITS.characters) fail('Input exceeds 100,000 characters. Select a smaller passage or table.');
@@ -65,7 +61,7 @@ export function validateImageState(state) {
   if (!state || state.version !== 1 || typeof state.hasHeader !== 'boolean') fail('Unsupported image document.');
   const parsed = parseImageSource(state.text, state.mode, state);
   const s = state.style;
-  if (!s || !Object.hasOwn(IMAGE_FONTS, s.font) || !['none', 'horizontal', 'grid'].includes(s.rules) || (s.transparent !== undefined && typeof s.transparent !== 'boolean')) fail('Invalid image style.');
+  if (!s || !Object.hasOwn(IMAGE_FONTS, s.font) || !['none', 'horizontal', 'grid'].includes(s.rules) || Object.hasOwn(s, 'transparent')) fail('Invalid image style.');
   for (const [key, min, max] of [['fontSize', 10, 40], ['lineSpacing', 1.1, 2.5], ['padding', 8, 120], ['cellPadding', 4, 30], ['maxColumnWidth', 80, 500]]) number(s[key], min, max, key);
   for (const key of ['foreground', 'background', 'headerFill', 'ruleColor']) color(s[key]);
   for (const key of ['columnWidths', 'columnAlignments']) {
@@ -76,9 +72,7 @@ export function validateImageState(state) {
       else if (!['auto', 'left', 'center', 'right'].includes(value)) fail('Invalid column alignment.');
     }
   }
-  // Optional maps preserve compatibility with previously saved image documents.
   for (const key of ['columnFonts', 'columnFontSizes', 'columnFontHeaders']) {
-    if (s[key] === undefined) continue;
     if (!s[key] || typeof s[key] !== 'object' || Array.isArray(s[key]) || Object.keys(s[key]).length > IMAGE_LIMITS.tableColumns) fail('Invalid column typography.');
     for (const [index, value] of Object.entries(s[key])) {
       if (!/^\d+$/.test(index) || +index >= IMAGE_LIMITS.tableColumns) fail('Invalid column index.');
@@ -134,7 +128,7 @@ export function layoutImage(state, measure) {
   } else {
     const rows = source.rows, pad = s.cellPadding;
     const typography = rows[0].map((_, col) => {
-      const font = s.columnFonts?.[col] ?? s.font, fontSize = s.columnFontSizes?.[col] ?? s.fontSize;
+      const font = s.columnFonts[col] ?? s.font, fontSize = s.columnFontSizes[col] ?? s.fontSize;
       return { font, fontSize, lineHeight: fontSize * s.lineSpacing };
     });
     const headerTypography = typography.map((t, col) => columnFontAppliesToHeader(s, col) ? t : { font: s.font, fontSize: s.fontSize, lineHeight });
@@ -220,12 +214,12 @@ export function renderImageSvg(state, layout = layoutImage(state)) {
     const { x, y, w, h } = a;
     if (a.type === 'label') return text(a.text, x, y + a.fontSize, a.fontSize, false, 'start', annotationColor(a, 'color'), a.font ?? s.font);
     if (a.type === 'box' || a.type === 'ellipse') return annotationShapeSvg(a);
-    if (a.type === 'highlight') return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${a.color}" fill-opacity="${a.fillOpacity ?? .25}" opacity="${a.opacity ?? 1}" stroke="none"/>`;
+    if (a.type === 'highlight') return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${a.color}" fill-opacity="1" opacity="${a.opacity ?? 1}" stroke="none"/>`;
     return connectorSvg(a);
   };
   return [`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${state.mode === 'table' ? 'Table' : 'Text'} image" data-text-table-image="true">`,
     `<title>${state.mode === 'table' ? 'Table' : 'Text'} image</title>`,
-    colorOpacity(imageBackgroundColor(s)) === 0 ? '' : `<rect width="${width}" height="${height}" fill="${imageBackgroundColor(s)}"/>`,
+    colorOpacity(s.background) === 0 ? '' : `<rect width="${width}" height="${height}" fill="${s.background}"/>`,
     ...cells.filter(c => c.header).map(c => `<rect x="${c.x}" y="${c.y}" width="${c.w}" height="${c.h}" fill="${s.headerFill}"/>`),
     ...annotations.filter(a => a.type === 'highlight').map(a => `<g data-annotation="${a.id}">${shape(a)}</g>`),
     ...items.map(item => text(item.text, item.x, item.y, item.fontSize ?? s.fontSize, item.bold, item.anchor, s.foreground, item.font ?? s.font)),

@@ -123,7 +123,7 @@ export async function previewFile(input, options = {}, context = {}) {
   if (sections.length === 2) {
     const [head, tail] = sections;
     const gap = head.kind === 'text' && tail.kind === 'text' && tail.startLine != null ? tail.startLine - head.endLine - 1 : null;
-    separation = gap > 0 ? `${gap} source lines omitted between excerpts.` : gap != null ? 'These excerpts overlap; they remain separate.' : 'Beginning and end are separate excerpts; intervening content may be omitted.';
+    separation = gap > 0 ? `${gap} source lines omitted between excerpts.` : gap === 0 ? 'These excerpts are adjacent; no source lines are omitted.' : gap != null ? 'These excerpts overlap; they remain separate.' : 'Beginning and end are separate excerpts; intervening content may be omitted.';
   }
   return { notes, name, total, bytesRead, format: archive?.format ?? signature, encoding, warnings: [...new Set(warnings)], archive, sections, partial, isBinary, separation };
 }

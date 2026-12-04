@@ -18,8 +18,8 @@ export const strokeDash = (pattern, width) => pattern === 'dashed' ? `${width * 
 export const annotationFillStyle = a => a.fillStyle ?? (a.filled ? 'solid' : 'none');
 
 export function validateAnnotationAppearance(a) {
-  if (a.fillOpacity !== undefined && (typeof a.fillOpacity !== 'number' || !Number.isFinite(a.fillOpacity) || a.fillOpacity < 0 || a.fillOpacity > 1)) throw new Error('Invalid fill opacity.');
-  for (const [key, choices] of Object.entries({ strokePattern: ['solid', 'dashed', 'dotted'], headStyle: ['open', 'filled', 'outline'], endPlacement: ['end', 'both'], fillStyle: ['none', 'soft', 'hatched', 'solid'] })) {
+  if ((a.fillStyle === 'hatched' || a.type === 'highlight' || a.fillOpacity !== undefined) && a.fillOpacity !== 1) throw new Error('Unsupported annotation fill opacity. Use a current image document.');
+  for (const [key, choices] of Object.entries({ strokePattern: ['solid', 'dashed', 'dotted'], headStyle: ['open', 'filled', 'outline'], endPlacement: ['end', 'both'], fillStyle: ['none', 'hatched', 'solid'] })) {
     if (a[key] !== undefined && !choices.includes(a[key])) throw new Error(`Invalid annotation ${key}.`);
   }
   if (a.headScale !== undefined && (typeof a.headScale !== 'number' || !Number.isFinite(a.headScale) || a.headScale < .5 || a.headScale > 3)) throw new Error('Arrowhead size must be between 0.5 and 3.');
@@ -31,9 +31,9 @@ export function annotationShapeSvg(a) {
   const shape = type === 'ellipse' ? 'ellipse' : 'rect';
   const geometry = shape === 'ellipse' ? `cx="${x + w / 2}" cy="${y + h / 2}" rx="${w / 2}" ry="${h / 2}"` : `x="${x}" y="${y}" width="${w}" height="${h}" rx="${Math.min(a.cornerRadius ?? 0, w / 2, h / 2)}"`;
   const patternId = `sms3-hatch-${a.id}`;
-  const defs = mode === 'hatched' ? `<defs><pattern id="${patternId}" patternUnits="userSpaceOnUse" width="8" height="8"><path d="M-2,2 L2,-2 M0,8 L8,0 M6,10 L10,6" fill="none" stroke="${color}" stroke-width="1.5" stroke-dasharray="none" opacity="${a.fillOpacity ?? .55}"/></pattern></defs>` : '';
+  const defs = mode === 'hatched' ? `<defs><pattern id="${patternId}" patternUnits="userSpaceOnUse" width="8" height="8"><path d="M-2,2 L2,-2 M0,8 L8,0 M6,10 L10,6" fill="none" stroke="${color}" stroke-width="1.5" stroke-dasharray="none" opacity="1"/></pattern></defs>` : '';
   const fill = mode === 'none' ? 'none' : mode === 'hatched' ? `url(#${patternId})` : color;
-  return `${defs}<${shape} ${geometry} fill="${fill}" fill-opacity="${mode === 'soft' ? .25 : 1}" stroke="${a.color}" stroke-width="${width}" stroke-dasharray="${strokeDash(a.strokePattern, width)}" stroke-linecap="round" stroke-linejoin="round" opacity="${a.opacity ?? 1}"/>`;
+  return `${defs}<${shape} ${geometry} fill="${fill}" fill-opacity="1" stroke="${a.color}" stroke-width="${width}" stroke-dasharray="${strokeDash(a.strokePattern, width)}" stroke-linecap="round" stroke-linejoin="round" opacity="${a.opacity ?? 1}"/>`;
 }
 
 export function connectorSvg(a) {

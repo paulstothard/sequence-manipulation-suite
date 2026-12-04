@@ -1,6 +1,7 @@
 import { createGeneDiscoveryController } from './gene-discovery-ui.js';
 
 const el = (tag, text = '', cls = '') => { const node = document.createElement(tag); node.textContent = text; if (cls) node.className = cls; return node; };
+let regionHeadingId = 0;
 function field(label, value, choices) {
   const wrapper = el('label', '', 'external-field'); wrapper.append(el('span', label));
   const input = el(choices ? 'select' : 'input'); input.setAttribute('aria-label', label);
@@ -18,7 +19,10 @@ export function createGeneViewerController({ host, client, displayResult, resetO
       const { genePlan, retrieveGene } = await import('../core/external-resources/gene.js');
       if (!current()) return;
       const section = el('fieldset', '', 'external-fields gene-viewer-controls');
-      section.append(el('h3', `${model.symbol} — ${model.title}`, 'gene-product-heading'), el('p', `${model.organism} · NCBI Gene: ${model.id}`, 'external-help'));
+      const heading = el('h3', `${model.symbol} — ${model.title}`, 'gene-product-heading');
+      heading.id = `gene-viewer-region-heading-${++regionHeadingId}`;
+      section.setAttribute('aria-labelledby', heading.id);
+      section.append(heading, el('p', `${model.organism} · NCBI Gene: ${model.id}`, 'external-help'));
       products.append(section);
       if (!model.placements.length) { setStatus('This gene has no genomic placement available at NCBI. Try another gene.'); return; }
       const selectors = el('div', '', 'external-selectors');

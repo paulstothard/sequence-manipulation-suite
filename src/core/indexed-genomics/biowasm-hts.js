@@ -1,7 +1,9 @@
+import { SAM_HARD_LIMITS, SamResourceLimitError, checkSamTextSize, checkSamFileSize } from "../sam-summary-limits.js";
+import { checkVcfExtractorLimit } from "../vcf-extractor-limits.js";
 import { canRunBioWasm, createBioWasmCli } from "../biowasm-runner.js";
 
-const SAMTOOLS_VERSION = "1.21";
-const BCFTOOLS_VERSION = "1.10";
+export const SAMTOOLS_VERSION = "1.21";
+export const BCFTOOLS_VERSION = "1.10";
 
 let samtoolsCliPromise = null;
 let bcftoolsCliPromise = null;
@@ -52,6 +54,37 @@ export async function getBioWasmBcftoolsCli() {
   return bcftoolsCliPromise;
 }
 
+let samtoolsQueue = Promise.resolve();
+function checkSamtoolsCancelled(context) {
+  context.throwIfCancelled?.();
+  if (context.signal?.aborted) throw new DOMException("SAMtools query cancelled.", "AbortError");
+}
+
+// BAM queries and FASTA queries share one SAMtools filesystem. Serialize the
+// whole mount/exec/cleanup lifetime so one job cannot remove another's sources.
+async function withSamtoolsInputs(mounts, context, operation) {
+  const previous = samtoolsQueue;
+  let release;
+  samtoolsQueue = new Promise(resolve => { release = resolve; });
+  await previous;
+  try {
+    checkSamtoolsCancelled(context);
+    const cli = await getBioWasmSamtoolsCli();
+    try {
+      const paths = await cli.mount(mounts);
+      checkSamtoolsCancelled(context);
+      return await operation(cli, paths);
+    } finally {
+      for (const {name} of mounts) {
+        const path = `/shared/data/${name}`;
+        if (await cli.ls(path)) await cli.fs.unlink(path);
+      }
+      cli.files = [];
+      await cli.mount([]);
+    }
+  } finally { release(); }
+}
+
 function makeMountItem(name, data) {
   return { name, data };
 }
@@ -88,7 +121,6 @@ export async function runSamtoolsFaidx({ fastaFile, faiText, gziFile, isBgzip, r
     throw new Error("SAMtools faidx requires a matching GZI index for BGZF FASTA.");
   }
 
-  const cli = await getBioWasmSamtoolsCli();
   const runId = nextRunId("sms3_faidx");
   const fastaName = isBgzip ? `${runId}.fa.gz` : `${runId}.fa`;
   const mounts = [
@@ -100,18 +132,16 @@ export async function runSamtoolsFaidx({ fastaFile, faiText, gziFile, isBgzip, r
   }
 
   context.reportProgress?.({ phase: "mounting-biowasm-fasta", progress: 0.18 });
-  const [fastaPath] = await cli.mount(mounts);
-  context.throwIfCancelled?.();
-
   const requestedRegions = regions.map(assertCleanRegionString);
-  context.reportProgress?.({ phase: "running-samtools-faidx", progress: 0.45 });
-  const result = await cli.exec("samtools", ["faidx", fastaPath, ...requestedRegions]);
-  context.throwIfCancelled?.();
-  const error = htsError(result?.stderr, "samtools faidx");
-  if (error) {
-    throw new Error(error);
-  }
-  return String(result?.stdout ?? "");
+  return withSamtoolsInputs(mounts, context, async (cli, [fastaPath]) => {
+    context.reportProgress?.({ phase: "running-samtools-faidx", progress: 0.45 });
+    checkSamtoolsCancelled(context);
+    const result = await cli.exec("samtools", ["faidx", fastaPath, ...requestedRegions]);
+    checkSamtoolsCancelled(context);
+    const error = htsError(result?.stderr, "samtools faidx");
+    if (error) throw new Error(error);
+    return String(result?.stdout ?? "");
+  });
 }
 
 function indexedBamBaseName(file, runId) {
@@ -125,110 +155,132 @@ function indexedBamBaseName(file, runId) {
   return `${runId}.bam`;
 }
 
-async function mountIndexedBamBundle({ bamFile, indexFile }, context = {}) {
-  if (!bamFile?.slice || !indexFile?.slice) {
-    throw new Error("SAMtools indexed BAM region queries require a BAM file and matching BAI or CSI index.");
-  }
-  const cli = await getBioWasmSamtoolsCli();
+export async function runSamtoolsIndexedBamRegion({ bamFile, indexFile, region }, context = {}) {
+  if (!canRunBioWasmHtsTools()) throw new Error("BioWasm SAMtools requires browser Worker execution.");
+  if (!bamFile?.slice || !indexFile?.slice) throw new Error("SAMtools indexed BAM region queries require a BAM file and matching BAI or CSI index.");
+  checkSamFileSize(indexFile);
+  const requestedRegion = assertCleanRegionString(region);
   const runId = nextRunId("sms3_bam");
   const bamName = indexedBamBaseName(bamFile, runId);
-  const indexSuffix = fileNameLower(indexFile).endsWith(".csi") ? ".csi" : ".bai";
-  const indexName = `${bamName}${indexSuffix}`;
-
+  const indexName = `${bamName}${fileNameLower(indexFile).endsWith(".csi") ? ".csi" : ".bai"}`;
   context.reportProgress?.({ phase: "mounting-biowasm-bam", progress: 0.14 });
-  const [bamPath] = await cli.mount([
-    makeMountItem(bamName, bamFile),
-    makeMountItem(indexName, indexFile)
-  ]);
-  context.throwIfCancelled?.();
-  return { cli, bamPath };
+  return withSamtoolsInputs([makeMountItem(bamName, bamFile), makeMountItem(indexName, indexFile)], context, async (cli, [bamPath]) => {
+    context.reportProgress?.({ phase: "counting-alignments", progress: 0.35 });
+    const countResult = await cli.exec("samtools", ["view", "-c", bamPath, requestedRegion]);
+    checkSamtoolsCancelled(context);
+    const countError = htsError(countResult?.stderr, "samtools view count");
+    if (countError) throw new Error(countError);
+    const countText = String(countResult?.stdout ?? "").trim();
+    if (!/^\d+$/.test(countText)) throw new Error("samtools view did not return a valid alignment count.");
+    if (Number(countText) > SAM_HARD_LIMITS.alignments) throw new SamResourceLimitError("Indexed BAM alignment count", SAM_HARD_LIMITS.alignments);
+    context.reportProgress?.({ phase: "querying-biowasm-bam-region", progress: 0.5 });
+    checkSamtoolsCancelled(context);
+    const result = await cli.exec("samtools", ["view", "-h", bamPath, requestedRegion]);
+    checkSamtoolsCancelled(context);
+    const error = htsError(result?.stderr, "samtools view");
+    if (error) throw new Error(error);
+    const text = String(result?.stdout ?? "");
+    checkSamTextSize(text);
+    return text;
+  });
 }
 
-export async function runSamtoolsIndexedBamRegion({ bamFile, indexFile, region }, context = {}) {
-  if (!canRunBioWasmHtsTools()) {
-    throw new Error("BioWasm SAMtools requires browser Worker execution.");
-  }
-  const { cli, bamPath } = await mountIndexedBamBundle({ bamFile, indexFile }, context);
-  context.reportProgress?.({ phase: "querying-biowasm-bam-region", progress: 0.5 });
-  const result = await cli.exec("samtools", ["view", "-h", bamPath, assertCleanRegionString(region)]);
+let bcftoolsQueue = Promise.resolve();
+function checkBcftoolsCancelled(context) {
   context.throwIfCancelled?.();
-  const error = htsError(result?.stderr, "samtools view");
-  if (error) {
-    throw new Error(error);
-  }
-  return String(result?.stdout ?? "");
+  if (context.signal?.aborted) throw new DOMException("BCFtools query cancelled.", "AbortError");
 }
 
-export async function runBcftoolsViewHeader({ vcfFile, indexFile }, context = {}) {
-  if (!canRunBioWasmHtsTools()) {
-    throw new Error("BioWasm BCFtools requires browser Worker execution.");
-  }
-  const { cli, vcfPath } = await mountIndexedVcfBundle({ vcfFile, indexFile }, context);
-  context.reportProgress?.({ phase: "reading-biowasm-vcf-header", progress: 0.18 });
-  const result = await cli.exec("bcftools", ["view", "-h", vcfPath]);
-  context.throwIfCancelled?.();
-  const error = htsError(result?.stderr, "bcftools view");
-  if (error) {
-    throw new Error(error);
-  }
-  return String(result?.stdout ?? "");
+// Header and region requests share one native filesystem. Keep the complete
+// mount/exec/cleanup lifetime together, including failure and cancellation.
+async function withIndexedVcfBundle({ vcfFile, indexFile }, context, operation) {
+  if (!canRunBioWasmHtsTools()) throw new Error("BioWasm BCFtools requires browser Worker execution.");
+  if (!vcfFile?.slice || !indexFile?.slice) throw new Error("BCFtools indexed region queries require a VCF/BCF file and matching index.");
+  const previous = bcftoolsQueue;
+  let release;
+  bcftoolsQueue = new Promise(resolve => { release = resolve; });
+  await previous;
+  try {
+    checkBcftoolsCancelled(context);
+    const cli = await getBioWasmBcftoolsCli();
+    const runId = nextRunId("sms3_vcf");
+    const vcfName = indexedVcfBaseName(vcfFile, runId);
+    const indexName = `${vcfName}${fileNameLower(indexFile).endsWith(".csi") ? ".csi" : ".tbi"}`;
+    const mounts = [makeMountItem(vcfName, vcfFile), makeMountItem(indexName, indexFile)];
+    try {
+      context.reportProgress?.({ phase: "mounting-biowasm-vcf", progress: 0.14 });
+      const [vcfPath] = await cli.mount(mounts);
+      checkBcftoolsCancelled(context);
+      return await operation(cli, vcfPath);
+    } finally {
+      for (const {name} of mounts) {
+        const path = `/shared/data/${name}`;
+        if (await cli.ls(path)) await cli.fs.unlink(path);
+      }
+      cli.files = [];
+      await cli.mount([]);
+    }
+  } finally { release(); }
 }
 
-export async function runBcftoolsViewRegion({ vcfFile, indexFile, region }, context = {}) {
-  if (!canRunBioWasmHtsTools()) {
-    throw new Error("BioWasm BCFtools requires browser Worker execution.");
-  }
-  const { cli, vcfPath } = await mountIndexedVcfBundle({ vcfFile, indexFile }, context);
-  context.reportProgress?.({ phase: "querying-biowasm-vcf-region", progress: 0.45 });
-  const result = await cli.exec("bcftools", ["view", "-H", "-r", assertCleanRegionString(region), vcfPath]);
-  context.throwIfCancelled?.();
-  const error = htsError(result?.stderr, "bcftools view");
-  if (error) {
-    throw new Error(error);
-  }
-  return String(result?.stdout ?? "");
+export async function runBcftoolsViewHeader(bundle, context = {}) {
+  return withIndexedVcfBundle(bundle, context, async (cli, vcfPath) => {
+    context.reportProgress?.({ phase: "reading-biowasm-vcf-header", progress: 0.18 });
+    checkBcftoolsCancelled(context);
+    const result = await cli.exec("bcftools", ["view", "-h", vcfPath]);
+    checkBcftoolsCancelled(context);
+    const error = htsError(result?.stderr, "bcftools view");
+    if (error) throw new Error(error);
+    return String(result?.stdout ?? "");
+  });
 }
 
-export async function runBcftoolsIndexedRegion({ vcfFile, indexFile, region }, context = {}) {
-  if (!canRunBioWasmHtsTools()) {
-    throw new Error("BioWasm BCFtools requires browser Worker execution.");
-  }
-  const { cli, vcfPath } = await mountIndexedVcfBundle({ vcfFile, indexFile }, context);
-  context.reportProgress?.({ phase: "reading-biowasm-vcf-header", progress: 0.22 });
-  const headerResult = await cli.exec("bcftools", ["view", "-h", vcfPath]);
-  context.throwIfCancelled?.();
-  const headerError = htsError(headerResult?.stderr, "bcftools view");
-  if (headerError) {
-    throw new Error(headerError);
-  }
-  context.reportProgress?.({ phase: "querying-biowasm-vcf-region", progress: 0.5 });
-  const dataResult = await cli.exec("bcftools", ["view", "-H", "-r", assertCleanRegionString(region), vcfPath]);
-  context.throwIfCancelled?.();
-  const dataError = htsError(dataResult?.stderr, "bcftools view");
-  if (dataError) {
-    throw new Error(dataError);
-  }
-  return {
-    headerText: String(headerResult?.stdout ?? ""),
-    dataText: String(dataResult?.stdout ?? "")
-  };
+export async function runBcftoolsViewRegion(bundle, context = {}) {
+  return withIndexedVcfBundle(bundle, context, async (cli, vcfPath) => {
+    context.reportProgress?.({ phase: "querying-biowasm-vcf-region", progress: 0.45 });
+    checkBcftoolsCancelled(context);
+    const result = await cli.exec("bcftools", ["view", "-H", "-r", assertCleanRegionString(bundle.region), vcfPath]);
+    checkBcftoolsCancelled(context);
+    const error = htsError(result?.stderr, "bcftools view");
+    if (error) throw new Error(error);
+    return String(result?.stdout ?? "");
+  });
 }
 
-async function mountIndexedVcfBundle({ vcfFile, indexFile }, context = {}) {
-  if (!vcfFile?.slice || !indexFile?.slice) {
-    throw new Error("BCFtools indexed region queries require a VCF/BCF file and matching index.");
-  }
-  const cli = await getBioWasmBcftoolsCli();
-  const runId = nextRunId("sms3_vcf");
-  const vcfName = indexedVcfBaseName(vcfFile, runId);
-  const indexSuffix = fileNameLower(indexFile).endsWith(".csi") ? ".csi" : ".tbi";
-  const indexName = `${vcfName}${indexSuffix}`;
-
-  context.reportProgress?.({ phase: "mounting-biowasm-vcf", progress: 0.14 });
-  const [vcfPath] = await cli.mount([
-    makeMountItem(vcfName, vcfFile),
-    makeMountItem(indexName, indexFile)
-  ]);
-  context.throwIfCancelled?.();
-  return { cli, vcfPath };
+export async function runBcftoolsIndexedRegion(bundle, context = {}) {
+  return withIndexedVcfBundle(bundle, context, async (cli, vcfPath) => {
+    context.reportProgress?.({ phase: "reading-biowasm-vcf-header", progress: 0.22 });
+    checkBcftoolsCancelled(context);
+    const headerResult = await cli.exec("bcftools", ["view", "-h", vcfPath]);
+    checkBcftoolsCancelled(context);
+    const headerError = htsError(headerResult?.stderr, "bcftools view");
+    if (headerError) throw new Error(headerError);
+    const headerText = String(headerResult?.stdout ?? "");
+    const region = assertCleanRegionString(bundle.region);
+    const limits = bundle.indexedVcfLimits;
+    if (limits) {
+      checkVcfExtractorLimit("Indexed VCF decoded characters", headerText.length, limits.textCharacters);
+      context.reportProgress?.({ phase: "counting-indexed-vcf-records", progress: 0.35 });
+      // Request only position tokens so over-limit queries cannot materialize full
+      // genotype/INFO bodies before the record-count check.
+      const countResult = await cli.exec("bcftools", ["query", "-f", "%POS\\n", "-r", region, vcfPath]);
+      checkBcftoolsCancelled(context);
+      const countError = htsError(countResult?.stderr, "bcftools query");
+      if (countError) throw new Error(countError);
+      let count = 0;
+      const countText = String(countResult?.stdout ?? "").trimEnd();
+      for (const _ of countText.matchAll(/[^\r\n]+/g)) {
+        checkVcfExtractorLimit("Indexed VCF records", ++count, limits.records);
+      }
+    }
+    context.reportProgress?.({ phase: "querying-biowasm-vcf-region", progress: 0.5 });
+    checkBcftoolsCancelled(context);
+    const dataResult = await cli.exec("bcftools", ["view", "-H", "-r", region, vcfPath]);
+    checkBcftoolsCancelled(context);
+    const dataError = htsError(dataResult?.stderr, "bcftools view");
+    if (dataError) throw new Error(dataError);
+    const dataText = String(dataResult?.stdout ?? "");
+    if (limits) checkVcfExtractorLimit("Indexed VCF decoded characters", headerText.length + dataText.length, limits.textCharacters);
+    return { headerText, dataText };
+  });
 }

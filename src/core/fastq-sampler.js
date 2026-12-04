@@ -15,9 +15,10 @@ export const fastqSamplerColumns = [
 const LAYOUTS = new Set(["single", "paired"]);
 
 function clampInteger(value, fallback, min, max) {
-  const parsed = Number.parseInt(value, 10);
+  if (typeof value !== "number" && (typeof value !== "string" || !value.trim())) return fallback;
+  const parsed = Number(value);
   if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(max, Math.max(min, parsed));
+  return Math.min(max, Math.max(min, Math.trunc(parsed)));
 }
 
 export function normalizeFastqSamplerOptions(options = {}) {
@@ -190,6 +191,7 @@ export async function sampleSingleEndFastq(source = {}, rawOptions = {}, context
   const warnings = [];
   const reservoir = [];
   let seenRecords = 0;
+  let inspectedBases = 0;
   let stoppedAtLimit = false;
   const chunks = makeChunksFromSource(source);
 
@@ -201,6 +203,7 @@ export async function sampleSingleEndFastq(source = {}, rawOptions = {}, context
       break;
     }
     seenRecords += 1;
+    inspectedBases += item.record.sequence.length;
     addReservoirItem(reservoir, { sourceIndex: seenRecords, record: item.record }, seenRecords, options.sampleSize, random);
     if (seenRecords % 1000 === 0) {
       context.reportProgress?.({ phase: "sampling-fastq", recordsProcessed: seenRecords });
@@ -225,6 +228,7 @@ export async function sampleSingleEndFastq(source = {}, rawOptions = {}, context
     seed,
     requestedSampleSize: options.sampleSize,
     availableReads: seenRecords,
+    inspectedBases,
     sampledReads: sampledItems.length,
     sampledPairs: 0,
     sampledFastq,
@@ -246,44 +250,50 @@ export async function samplePairedEndFastq(read1Source = {}, read2Source = {}, r
   const read1Iterator = parseFastqRecordStream(makeChunksFromSource(read1Source), context)[Symbol.asyncIterator]();
   const read2Iterator = parseFastqRecordStream(makeChunksFromSource(read2Source), context)[Symbol.asyncIterator]();
   let seenPairs = 0;
+  let inspectedBases = 0;
   let stoppedAtLimit = false;
-  let nameMismatchWarnings = 0;
+  let nameMismatches = 0;
 
-  while (true) {
-    const [read1Next, read2Next] = await Promise.all([read1Iterator.next(), read2Iterator.next()]);
-    if (read1Next.done && read2Next.done) break;
-    if (read1Next.done || read2Next.done) {
-      warnings.push("Paired FASTQ inputs contain different numbers of records; sampling stopped at the last complete pair.");
-      break;
+  try {
+    while (true) {
+      const [read1Next, read2Next] = await Promise.all([read1Iterator.next(), read2Iterator.next()]);
+      if (read1Next.done && read2Next.done) break;
+      if (read1Next.done || read2Next.done) {
+        warnings.push("Paired FASTQ inputs contain different numbers of records; sampling stopped at the last complete pair.");
+        break;
+      }
+      const left = read1Next.value;
+      const right = read2Next.value;
+      if (left.warnings.length) warnings.push(...left.warnings.map((warning) => `R1 ${warning}`));
+      if (right.warnings.length) warnings.push(...right.warnings.map((warning) => `R2 ${warning}`));
+      if (!left.record || !right.record) continue;
+      if (seenPairs >= options.maxInputReads) {
+        stoppedAtLimit = true;
+        break;
+      }
+      seenPairs += 1;
+      inspectedBases += left.record.sequence.length + right.record.sequence.length;
+      if (readPairKey(left.record.title) !== readPairKey(right.record.title)) {
+        nameMismatches += 1;
+        if (nameMismatches <= 5) warnings.push(`Mate pair ${seenPairs.toLocaleString()} has different read names: ${readName(left.record.title)} and ${readName(right.record.title)}.`);
+      }
+      addReservoirItem(
+        reservoir,
+        { sourceIndex: seenPairs, read1: left.record, read2: right.record },
+        seenPairs,
+        options.sampleSize,
+        random
+      );
+      if (seenPairs % 1000 === 0) {
+        context.reportProgress?.({ phase: "sampling-paired-fastq", recordsProcessed: seenPairs });
+        await context.yieldIfNeeded?.();
+      }
     }
-    const left = read1Next.value;
-    const right = read2Next.value;
-    if (left.warnings.length) warnings.push(...left.warnings.map((warning) => `R1 ${warning}`));
-    if (right.warnings.length) warnings.push(...right.warnings.map((warning) => `R2 ${warning}`));
-    if (!left.record || !right.record) continue;
-    if (seenPairs >= options.maxInputReads) {
-      stoppedAtLimit = true;
-      break;
-    }
-    seenPairs += 1;
-    if (readPairKey(left.record.title) !== readPairKey(right.record.title) && nameMismatchWarnings < 5) {
-      nameMismatchWarnings += 1;
-      warnings.push(`Mate pair ${seenPairs.toLocaleString()} has different read names: ${readName(left.record.title)} and ${readName(right.record.title)}.`);
-    }
-    addReservoirItem(
-      reservoir,
-      { sourceIndex: seenPairs, read1: left.record, read2: right.record },
-      seenPairs,
-      options.sampleSize,
-      random
-    );
-    if (seenPairs % 1000 === 0) {
-      context.reportProgress?.({ phase: "sampling-paired-fastq", recordsProcessed: seenPairs });
-      await context.yieldIfNeeded?.();
-    }
+  } finally {
+    await Promise.all([read1Iterator.return(), read2Iterator.return()]);
   }
 
-  if (nameMismatchWarnings >= 5) {
+  if (nameMismatches > 5) {
     warnings.push("Additional mate-name mismatches were suppressed.");
   }
   if (stoppedAtLimit) {
@@ -305,6 +315,7 @@ export async function samplePairedEndFastq(read1Source = {}, read2Source = {}, r
     seed,
     requestedSampleSize: options.sampleSize,
     availableReads: seenPairs,
+    inspectedBases,
     sampledReads: sampledPairs.length * 2,
     sampledPairs: sampledPairs.length,
     sampledFastq: "",

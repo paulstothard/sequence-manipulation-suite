@@ -1,4 +1,4 @@
-import { DEFAULT_PLOT_COLOR_SCALE, normalizePlotColorScale, plotColorDomain, plotValueColor, plotCellTextColor } from "./plot-color-scale.js";
+import { formatPlotNumber, DEFAULT_PLOT_COLOR_SCALE, normalizePlotColorScale, plotColorDomain, plotLegendColor, plotValueColor, plotCellTextColor } from "./plot-color-scale.js";
 import { isolateSvgStyles } from "./svg-style-scope.js";
 import "../vendor/d3/d3.min.js";
 import { annotatePointCrowding, pointCrowdingFact } from "./point-plot-inspection.js";
@@ -270,6 +270,7 @@ export function makeHeatmapPlotSpec({
   valueDomain = [0, 100],
   colorScheme = DEFAULT_PLOT_COLOR_SCALE,
   missingCells = [],
+  showMissingCells = true,
   width,
   height,
   publicationWidthMm,
@@ -306,6 +307,7 @@ export function makeHeatmapPlotSpec({
       displayValue: cell.displayValue,
       highlight: Boolean(cell.highlight)
     })),
+    showMissingCells,
     missingCells: missingCells.map((cell) => ({
       x: cell.x,
       y: cell.y,
@@ -601,7 +603,6 @@ function renderHeatmapPlotSvgUnscoped(spec) {
 
   const renderedXLabels = xCategories.map((item) => truncateLabel(item.label, 24));
   const renderedYLabels = yCategories.map((item) => truncateLabel(item.label, 30));
-  const maxXLabel = Math.max(...renderedXLabels.map((label) => textWidthEstimate(label, 11)), 40);
   const maxYLabel = Math.max(...yCategories.map((item) => textWidthEstimate(item.label, 11)), 48);
   const cell = Math.max(22, Math.min(84, Math.floor(680 / Math.max(xCategories.length, yCategories.length))));
   const rawNotes = spec.notes ?? [];
@@ -609,8 +610,8 @@ function renderHeatmapPlotSvgUnscoped(spec) {
   const legendLabelGap = HEATMAP_LEGEND_LABEL_GAP;
   const legendTitle = truncateLabel(spec.valueLabel, 18);
   const legendTickLabelWidth = Math.max(
-    textWidthEstimate(formatTick(spec.valueDomain[0]), 11),
-    textWidthEstimate(formatTick(spec.valueDomain[1]), 11)
+    textWidthEstimate(formatPlotNumber(spec.valueDomain[0]), 11),
+    textWidthEstimate(formatPlotNumber(spec.valueDomain[1]), 11)
   );
   const legendBlockWidth = Math.max(
     legendBarWidth + legendLabelGap + legendTickLabelWidth,
@@ -630,10 +631,14 @@ function renderHeatmapPlotSvgUnscoped(spec) {
   const headerTop = hasSubtitle
     ? header.contentTop
     : Math.max(header.titleY + 20, header.contentTop - 18);
-  const xLabelBand = Math.min(
-    hasSubtitle ? 78 : 60,
-    maxXLabel * (hasSubtitle ? 0.5 : 0.4) + (hasSubtitle ? 18 : 8)
-  );
+  const labelWidth = Math.max(...renderedXLabels.map(label => label.length * style.bodyFontSize * 0.75));
+  const compactMatrix = cell === 84;
+  const xTickStride = compactMatrix ? 1 : Math.max(1, Math.ceil((labelWidth * 0.85 + style.bodyFontSize * 0.53 + 4) / cell));
+  const yTickStride = Math.max(1, Math.ceil((style.bodyFontSize + 4) / cell));
+  const compactLabelWidth = Math.max(...renderedXLabels.map(label => textWidthEstimate(label, 11)), 40);
+  const xLabelBand = compactMatrix
+    ? Math.min(hasSubtitle ? 78 : 60, compactLabelWidth * (hasSubtitle ? 0.5 : 0.4) + (hasSubtitle ? 18 : 8))
+    : Math.max(hasSubtitle ? 18 : 8, Math.ceil(labelWidth * 0.53 + style.bodyFontSize + 6));
   const margin = {
     top: headerTop + xLabelBand,
     right: marginRight,
@@ -644,7 +649,7 @@ function renderHeatmapPlotSvgUnscoped(spec) {
   const plotBottom = margin.top + plotHeight;
   const height = spec.height ?? Math.ceil(plotBottom + margin.bottom + noteLines.length * 14);
   style.heightMm = Number((style.widthMm * height / width).toFixed(3));
-  const cellMap = new Map((spec.cells ?? []).map((item) => [`${item.x}\t${item.y}`, item]));
+  const cellMap = new Map((spec.cells ?? []).map((item) => [JSON.stringify([item.x, item.y]), item]));
   const parts = [
     `<svg xmlns="http://www.w3.org/2000/svg" ${publicationSvgAttributes(style)} viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeXml(spec.title)}" data-plot-foundation="observable-plot" data-plot-backend="d3" data-plot-renderer="sms3" data-sms3-publication-theme="default" data-sms3-plot-kind="heatmap" data-heatmap-cell-gutter-px="${HEATMAP_CELL_GUTTER_PX}">`,
     `<style>[data-plot-renderer="sms3"] text{font-family:${style.fontFamily};font-size:${style.bodyFontSize}px;fill:${SMS3_PLOT_THEME.text};stroke:none!important;stroke-width:0!important;text-shadow:none!important;paint-order:normal!important;font-weight:400}[data-plot-renderer="sms3"] .title{font-size:${style.titleFontSize}px;font-weight:600}[data-plot-renderer="sms3"] .axis-label{font-size:${style.axisLabelFontSize}px;fill:${SMS3_PLOT_THEME.text};font-weight:400}[data-plot-renderer="sms3"] .tick{font-size:${style.bodyFontSize}px;fill:${SMS3_PLOT_THEME.axis};font-weight:400}[data-plot-renderer="sms3"] .heatmap-cell{shape-rendering:crispEdges;stroke:${SMS3_PLOT_THEME.surface};stroke-width:${HEATMAP_CELL_GUTTER_PX}}[data-plot-renderer="sms3"] .heatmap-cell-highlight-marker{fill:${SMS3_PLOT_THEME.highlight};fill-opacity:.88}[data-plot-renderer="sms3"] .value{font-size:${style.smallFontSize}px;text-anchor:middle;dominant-baseline:central;font-weight:500}[data-plot-renderer="sms3"] .note{font-size:${style.bodyFontSize}px;fill:${SMS3_PLOT_THEME.textMuted}}</style>`,
@@ -656,18 +661,21 @@ function renderHeatmapPlotSvgUnscoped(spec) {
   });
 
   xCategories.forEach((category, index) => {
+    if (index % xTickStride) return;
     const x = margin.left + index * cell + cell / 2;
     parts.push(`<text class="tick" transform="translate(${x.toFixed(2)} ${margin.top - 10}) rotate(-32)" text-anchor="start">${escapeXml(renderedXLabels[index])}</text>`);
   });
   yCategories.forEach((category, index) => {
+    if (index % yTickStride) return;
     const y = margin.top + index * cell + cell / 2;
     parts.push(`<text class="tick" x="${(margin.left - 8).toFixed(2)}" y="${y.toFixed(2)}" text-anchor="end" dominant-baseline="middle">${escapeXml(renderedYLabels[index])}</text>`);
   });
 
-  parts.push(`<rect data-heatmap-matrix="true" x="${margin.left}" y="${margin.top}" width="${plotWidth}" height="${plotHeight}" fill="${SMS3_PLOT_THEME.surfaceMuted}"></rect>`);
+  parts.push(`<rect data-heatmap-matrix="true" x="${margin.left}" y="${margin.top}" width="${plotWidth}" height="${plotHeight}" fill="${spec.showMissingCells === false ? SMS3_PLOT_THEME.surface : SMS3_PLOT_THEME.surfaceMuted}"></rect>`);
   yCategories.forEach((yCategory, yIndex) => {
     xCategories.forEach((xCategory, xIndex) => {
-      const cellRecord = cellMap.get(`${xCategory.id}\t${yCategory.id}`);
+      const cellRecord = cellMap.get(JSON.stringify([xCategory.id, yCategory.id]));
+      if (!cellRecord && spec.showMissingCells === false) return;
       const value = Number(cellRecord?.value ?? NaN);
       const fill = Number.isFinite(value) ? plotValueColor(value, spec.valueDomain, spec.colorScheme) : SMS3_PLOT_THEME.missing;
       const x = margin.left + xIndex * cell;
@@ -706,8 +714,8 @@ function renderHeatmapPlotSvgUnscoped(spec) {
     y: legendY,
     width: legendBarWidth,
     height: legendHeight,
-    colorAt: (fraction) => plotValueColor(
-      spec.valueDomain[1] - fraction * (spec.valueDomain[1] - spec.valueDomain[0]),
+    colorAt: (fraction) => plotLegendColor(
+      fraction,
       spec.valueDomain,
       spec.colorScheme
     )
@@ -718,7 +726,7 @@ function renderHeatmapPlotSvgUnscoped(spec) {
     ...(spec.colorScheme === "blue-orange" ? [["zero", 0, legendY + legendHeight / 2]] : []),
     ["min", spec.valueDomain[0], legendY + legendHeight]
   ]) {
-    parts.push(`<text class="tick" data-heatmap-legend-label="${kind}" x="${legendX + legendBarWidth + legendLabelGap}" y="${y}" dominant-baseline="middle">${escapeXml(formatTick(value))}</text>`);
+    parts.push(`<text class="tick" data-heatmap-legend-label="${kind}" x="${legendX + legendBarWidth + legendLabelGap}" y="${y}" dominant-baseline="middle">${escapeXml(formatPlotNumber(value))}</text>`);
   }
   parts.push(`<text class="axis-label" data-heatmap-axis-label="x" x="${margin.left + plotWidth / 2}" y="${plotBottom + 30}" text-anchor="middle">${escapeXml(spec.xLabel)}</text>`);
   const yAxisLabelX = Math.max(22, margin.left - maxYLabel - 36);

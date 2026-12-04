@@ -18,7 +18,7 @@ const REFERENCE_GENOME_MODES = new Set([
   "bgzf"
 ]);
 
-function normalizeReferenceGenomeMode(value) {
+export function normalizeReferenceGenomeMode(value) {
   return REFERENCE_GENOME_MODES.has(value) ? value : "none";
 }
 

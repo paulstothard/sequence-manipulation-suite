@@ -10,10 +10,10 @@ export const scatterPlotMetadata = {
   inputType: "CSV, TSV, or Excel table",
   outputType: "Scatter plot or plotted-point table",
   workflow: {
-    inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
+    inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }, { id: "table", kind: "table" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
-      { id: "pointTable", kind: "table", schema: "scatter-points", columns: scatterPlotColumns },
+      { id: "primary", kind: "text", label: "Selected plot or point table" },
+      { id: "pointTable", kind: "table", label: "Point table", outputFormat: "point-tsv", schema: "scatter-points", columns: scatterPlotColumns },
       { id: "warnings", kind: "warnings" }
     ]
   },
@@ -43,7 +43,7 @@ export const scatterPlotMetadata = {
         { id: "yColumn", type: "text", label: "Y column", defaultValue: "od260_280", suggestionsFrom: "table-numeric-columns" },
         { id: "groupColumn", type: "text", label: "Color by", defaultValue: "treatment", suggestionsFrom: "table-columns" },
         { id: "labelColumn", type: "text", label: "Point labels", defaultValue: "sample_id", suggestionsFrom: "table-columns" },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "RNA sample QC scatter plot" }
+        { id: "title", type: "text", label: "Plot title", defaultValue: "Scatter plot" }
       ]
     },
     makeAxisLimitsGroup({ x: true, y: true }),

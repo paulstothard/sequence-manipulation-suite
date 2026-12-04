@@ -19,6 +19,15 @@ export const fastaValidationTableColumns = [
   { id: "issues", label: "Issues", type: "string" }
 ];
 
+export function checkFastaSummaryCancellation(context = {}) {
+  if (context.signal?.aborted) {
+    const error = new Error("FASTA summary cancelled.");
+    error.name = "AbortError";
+    throw error;
+  }
+  context.throwIfCancelled?.();
+}
+
 function reverseComplement(sequence) {
   return complementDnaRnaSequence(sequence, { preserveCase: false }).split("").reverse().join("");
 }
@@ -30,7 +39,7 @@ async function reverseComplementDigest(sequence, hasher, context, chunkSize = 64
     const reversed = sequence.slice(start, end).split("").reverse().join("");
     hasher.update(complementDnaRnaSequence(reversed, { preserveCase: false }));
     await context.yieldIfNeeded?.();
-    context.throwIfCancelled?.();
+    checkFastaSummaryCancellation(context);
   }
   return hasher.digestHex();
 }
@@ -47,6 +56,14 @@ function summarizeRecordTitles(records, { maxCharacters = 1_000, maxTitles = 20 
   }
   const omitted = records.length - titles.length;
   return `${titles.join(", ")}${omitted > 0 ? `${titles.length > 0 ? "; " : ""}${omitted.toLocaleString()} more` : ""}`;
+}
+
+function appendRecordWarnings(records, warnings) {
+  const isDuplicateIssue = issue => /^(duplicate (title|sequence)|reverse-complement duplicate)/.test(issue);
+  const formatRecords = records.filter(record => record.issues.some(issue => !isDuplicateIssue(issue))).length;
+  const duplicateRecords = records.filter(record => record.issues.some(isDuplicateIssue)).length;
+  if (formatRecords > 0) warnings.push(`${formatRecords} FASTA record(s) have format issues.`);
+  if (duplicateRecords > 0) warnings.push(`${duplicateRecords} FASTA record(s) have duplicate titles or sequences.`);
 }
 
 function normalizeLineBreaks(input) {
@@ -177,19 +194,16 @@ export function validateFasta(input, options = {}) {
     }
   }
 
-  const lineWidth = options.lineWidth ?? 60;
+  const lineWidth = normalizePositiveLimit(options.lineWidth, 60);
   const normalizedFasta = records
     .map((record) => formatFastaRecord(record.title, record.sequence, lineWidth))
-    .join("\n");
+    .join("");
   const basesProcessed = records.reduce((sum, record) => sum + record.sequence.length, 0);
-  const invalidRecords = records.filter((record) => record.issues.length > 0).length;
 
   if (records.length === 0) {
     warnings.push("No FASTA records were found. FASTA records must start with >.");
   }
-  if (invalidRecords > 0) {
-    warnings.push(`${invalidRecords} FASTA record(s) have format issues.`);
-  }
+  appendRecordWarnings(records, warnings);
 
   const tableRows = records.map((record) => ({
     record: record.record,
@@ -216,7 +230,7 @@ export function validateFasta(input, options = {}) {
 
 function normalizePositiveLimit(value, fallback) {
   if (value === Infinity) return Infinity;
-  const parsed = Number.parseInt(value, 10);
+  const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
@@ -230,7 +244,13 @@ function recordSequenceKey(record) {
 }
 
 export async function summarizeFastaSource(source, options = {}, context = {}) {
+  checkFastaSummaryCancellation(context);
   const outputFormat = ["report", "fasta", "tsv"].includes(options.outputFormat) ? options.outputFormat : "report";
+  const requested = options.requestedOutputStreams ?? [];
+  if (!Array.isArray(requested) || requested.some(id => !["primary", "warnings", "report", "fasta", "table"].includes(id))) {
+    throw new Error("Unknown FASTA summary output stream requested.");
+  }
+  const wanted = new Set([outputFormat === "tsv" ? "table" : outputFormat, ...requested]);
   const checkReverseComplement = options.checkReverseComplement === true;
   const maxMaterializedOutputCharacters = normalizePositiveLimit(
     options.maxMaterializedOutputCharacters,
@@ -243,19 +263,17 @@ export async function summarizeFastaSource(source, options = {}, context = {}) {
   const records = [];
   const titleCounts = new Map();
   const sequenceGroups = new Map();
-  const fastaBuilder = outputFormat === "fasta"
+  const fastaBuilder = wanted.has("fasta")
     ? new BoundedTextBuilder(maxMaterializedOutputCharacters, "Normalized FASTA output")
     : null;
-  const formatter = fastaBuilder ? new StreamingFastaFormatter(fastaBuilder, options.lineWidth ?? 60) : null;
+  const formatter = fastaBuilder ? new StreamingFastaFormatter(fastaBuilder, normalizePositiveLimit(options.lineWidth, 60)) : null;
   let current = null;
   let basesProcessed = 0;
-  let formattedRecords = 0;
 
   const sequenceHasher = await createIncrementalSha256();
   for await (const event of source.events()) {
-    context.throwIfCancelled?.();
+    checkFastaSummaryCancellation(context);
     if (event.type === "record-start") {
-      if (fastaBuilder && formattedRecords > 0) fastaBuilder.append("\n");
       current = {
         record: event.record,
         title: event.title,
@@ -267,7 +285,6 @@ export async function summarizeFastaSource(source, options = {}, context = {}) {
         sequenceLines: 0
       };
       formatter?.startRecord(event.title);
-      formattedRecords += 1;
       continue;
     }
     if (event.type === "sequence-chunk" && current) {
@@ -330,9 +347,8 @@ export async function summarizeFastaSource(source, options = {}, context = {}) {
     }
   }
 
-  const invalidRecords = records.filter((record) => record.issues.length > 0).length;
-  if (invalidRecords > 0) warnings.push(`${invalidRecords} FASTA record(s) have format issues.`);
-  const tableRows = outputFormat === "tsv"
+  appendRecordWarnings(records, warnings);
+  const tableRows = wanted.has("table")
     ? records.map((record) => ({
       record: record.record,
       title: record.title,
@@ -344,7 +360,7 @@ export async function summarizeFastaSource(source, options = {}, context = {}) {
       issues: record.issues.join("; ")
     }))
     : [];
-  const report = outputFormat === "report"
+  const report = wanted.has("report")
     ? makeFastaValidationReport(records, warnings, basesProcessed, maxMaterializedOutputCharacters)
     : "";
 

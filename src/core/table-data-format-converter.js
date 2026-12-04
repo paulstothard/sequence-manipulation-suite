@@ -1,18 +1,6 @@
-import { buildTableFromRows, detectDelimiter, parseDelimitedTable } from "./table.js";
+import { buildTableFromRows, detectDelimiter, exportDelimitedTable, parseDelimitedTable } from "./table.js";
 
-export function tableToDelimited(columns, rows, delimiter) {
-  const escapeCell = (value) => {
-    const text = String(value ?? "");
-    if (text.includes(delimiter) || text.includes("\n") || text.includes('"')) {
-      return `"${text.replaceAll('"', '""')}"`;
-    }
-    return text;
-  };
-  return [
-    columns.map((column) => escapeCell(column.label)).join(delimiter),
-    ...rows.map((row) => columns.map((column) => escapeCell(row[column.id])).join(delimiter))
-  ].join("\n");
-}
+export { exportDelimitedTable as tableToDelimited } from "./table.js";
 
 function escapeMarkdownCell(value) {
   return String(value ?? "")
@@ -80,26 +68,43 @@ export function parseJsonTableInput(input) {
   const notes = [];
   const parsed = JSON.parse(String(input ?? ""));
   const array = normalizeJsonTableShape(parsed, warnings, notes);
-  if (array.every((item) => Array.isArray(item))) {
-    const expectedWidth = Math.max(1, ...array.map((item) => item.length));
-    notes.push("Input format: JSON array of arrays; generated column names, with every array retained as a data row.");
-    const table = buildTableFromRows(array.map((item) =>
-      Array.from({ length: expectedWidth }, (_, index) => stringifyJsonCell(item[index]))
-    ), { hasHeader: false });
-    return { ...table, notes, warnings: [...warnings, ...table.warnings] };
+  const convertedTypes = new Set();
+  function cell(value) {
+    if (value !== undefined && typeof value !== "string") {
+      convertedTypes.add(value === null ? "null" : Array.isArray(value) ? "array" : typeof value);
+    }
+    return stringifyJsonCell(value);
   }
-  const keys = Array.from(new Set(array.flatMap((item) =>
-    item && typeof item === "object" && !Array.isArray(item) ? Object.keys(item) : ["value"]
-  )));
-  const rawRows = [
-    keys,
-    ...array.map((item) => {
-      const rowObject = item && typeof item === "object" && !Array.isArray(item) ? item : { value: item };
-      return keys.map((key) => stringifyJsonCell(rowObject[key]));
-    })
-  ];
-  const table = buildTableFromRows(rawRows, { hasHeader: true });
+
+  let table;
+  if (array.every(Array.isArray)) {
+    const width = array.reduce((max, row) => Math.max(max, row.length), 1);
+    notes.push("Input format: JSON array of arrays; generated column names, with every array retained as a data row.");
+    table = buildTableFromRows(array.map(row =>
+      Array.from({ length: width }, (_, index) => cell(row[index]))
+    ), { hasHeader: false });
+  } else {
+    const objects = array.map(item => item && typeof item === "object" && !Array.isArray(item) ? item : { value: item });
+    const keys = [...new Set(objects.flatMap(Object.keys))];
+    const rows = objects.map(row => keys.map(key => cell(Object.hasOwn(row, key) ? row[key] : undefined)));
+    table = buildTableFromRows([keys, ...rows], { hasHeader: true });
+  }
+  if (convertedTypes.size) {
+    const details = [];
+    if (convertedTypes.has("number") || convertedTypes.has("boolean")) details.push("numbers and booleans become text");
+    if (convertedTypes.has("null")) details.push("null becomes a blank cell");
+    if (convertedTypes.has("array") || convertedTypes.has("object")) details.push("nested values become JSON text");
+    warnings.push(`JSON type conversion: ${details.join("; ")}.`);
+  }
   return { ...table, notes, warnings: [...warnings, ...table.warnings] };
+}
+
+export function tableToJson(columns, rows) {
+  const labels = columns.map(column => column.label);
+  const useIds = new Set(labels).size !== labels.length;
+  return JSON.stringify(rows.map(row => Object.fromEntries(columns.map(column =>
+    [useIds ? column.id : column.label, row[column.id] ?? ""]
+  ))), null, 2);
 }
 
 export function convertTableDataFormat(input, options = {}) {
@@ -128,12 +133,10 @@ export function convertTableDataFormat(input, options = {}) {
     warnings.push(...table.warnings);
   }
   const outputs = {
-    tsv: tableToDelimited(columns, rows, "\t"),
-    csv: tableToDelimited(columns, rows, ","),
+    tsv: exportDelimitedTable(columns, rows, "\t"),
+    csv: exportDelimitedTable(columns, rows, ","),
     markdown: tableToMarkdown(columns, rows),
-    json: JSON.stringify(rows.map((row) =>
-      Object.fromEntries(columns.map((column) => [column.label, row[column.id] ?? ""]))
-    ), null, 2)
+    json: tableToJson(columns, rows)
   };
   const report = [
     "Table/data format converter",

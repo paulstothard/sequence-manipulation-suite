@@ -136,6 +136,12 @@ button {
   border-color: var(--accent);
 }
 
+.file-button:focus-within {
+  border-color: var(--accent);
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .file-button input {
   position: absolute;
   inline-size: 1px;
@@ -2004,6 +2010,7 @@ textarea,
 }
 
 .sequence-logo-workspace {
+  container: sequence-logo / inline-size;
   --logo-panel-width: min(25rem, 38vw);
   background: var(--viewer-surface-soft);
   border-radius: 0 0 8px 8px;
@@ -2275,7 +2282,7 @@ textarea,
   padding: 0.8rem;
 }
 
-@media (max-width: 800px) {
+@container sequence-logo (max-width: 800px) {
   .sequence-logo-toolbar-title {
     flex-basis: 100%;
   }
@@ -4017,8 +4024,13 @@ textarea,
 }
 
 .indexed-fasta-file-drop-zone {
+  display: block;
+  align-content: center;
+  height: max-content;
   min-height: 3.25rem;
   margin-top: 0;
+  padding: 0.25rem 0.4rem;
+  overflow-wrap: anywhere;
   border-color: color-mix(in srgb, var(--border) 72%, var(--muted));
   background: var(--surface-strong);
   cursor: pointer;
@@ -4294,6 +4306,14 @@ textarea,
   flex: 1 1 auto;
   gap: 1rem;
   align-content: stretch;
+}
+
+.split-input-panel:has(> .fasta-source-split-input-panel) {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.split-input-panel:has(> .fasta-source-split-input-panel) .split-input-heading {
+  flex-wrap: wrap;
 }
 
 .split-input-section {
@@ -4863,9 +4883,10 @@ legend {
   outline: none;
 }
 
-.option-help:hover + .option-help-popover,
-.option-help:focus + .option-help-popover,
-.option-help:focus-visible + .option-help-popover {
+.option-help:not([data-option-help-managed]):hover + .option-help-popover,
+.option-help:not([data-option-help-managed]):focus + .option-help-popover,
+.option-help:not([data-option-help-managed]):focus-visible + .option-help-popover,
+.option-help[data-option-help-managed][aria-expanded="true"] + .option-help-popover {
   opacity: 1;
   transform: translateY(0);
 }
@@ -5308,6 +5329,10 @@ select[name="featureTargetMode"] {
   font-weight: 800;
 }
 
+.workspace-body {
+  container: workspace / inline-size;
+}
+
 .workspace-browser {
   display: grid;
   grid-template-columns: minmax(20rem, 30rem) minmax(26rem, 1fr);
@@ -5507,6 +5532,15 @@ select[name="featureTargetMode"] {
   border-radius: 6px;
   background: var(--surface);
   align-items: start;
+}
+
+@container workspace (max-width: 47rem) {
+  .workspace-browser,
+  .workspace-list-controls,
+  .workspace-tool-action-row,
+  .workspace-feature-layer-detail {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .workspace-layer-source {
@@ -6449,6 +6483,7 @@ select[name="featureTargetMode"] {
 }
 
 .codon-grid {
+  container: codon-families / inline-size;
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.75rem;
@@ -6461,6 +6496,7 @@ select[name="featureTargetMode"] {
 
 .codon-family-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.5rem;
   box-sizing: border-box;
   min-width: 0;
@@ -6468,6 +6504,10 @@ select[name="featureTargetMode"] {
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--surface-strong);
+}
+
+@container codon-families (max-width: 47rem) {
+  .codon-family-panel { grid-column: 1 / -1; }
 }
 
 .codon-family-heading {
@@ -6480,6 +6520,7 @@ select[name="featureTargetMode"] {
 }
 
 .codon-family-matrix {
+  overflow-x: auto;
   display: grid;
   grid-template-columns: 3.4rem repeat(4, minmax(4.2rem, 1fr));
   gap: 0.36rem;
@@ -7342,10 +7383,6 @@ select[name="featureTargetMode"] {
   min-width: 72rem;
 }
 
-.showcase-preview .interactive-sequence-viewer-workspace {
-  min-height: 34rem;
-}
-
 .showcase-preview .sanger-trace-controls {
   grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
 }
@@ -7477,6 +7514,20 @@ select[name="featureTargetMode"] {
   background: #ffffff;
   color: #172026;
   color-scheme: light;
+}
+
+/* Preserve the comparison plot's tick labels when its panel is narrow. */
+.visual-output svg[data-sms3-column-comparison] {
+  min-width: 58rem;
+}
+
+/* Keep diagram labels readable on phones. Horizontal scrolling stays inside the preview. */
+@media (max-width: 640px) {
+  .visual-output svg:is([data-plot-foundation="sms3-sankey-svg"], [data-plot-foundation="d3-upset-svg"], [data-plot-foundation="d3-venn-svg"]) {
+    width: 80rem;
+    max-width: none;
+    margin-inline: 0;
+  }
 }
 
 :is(.visual-output, .showcase-preview) svg[tabindex="0"]:focus-visible {
@@ -10763,6 +10814,8 @@ select[name="featureTargetMode"] {
 }
 
 .dna-viewer-selection-panel {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
   background: var(--viewer-surface-soft, #f8fafc);
   border-top: 1px solid var(--viewer-border, #d8e1ea);
   box-sizing: border-box;
@@ -10842,6 +10895,7 @@ select[name="featureTargetMode"] {
 
 .interactive-sequence-viewer-inspector-body {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.7rem;
   overflow: auto;
   padding: 0.75rem;
@@ -10887,15 +10941,39 @@ select[name="featureTargetMode"] {
   }
 }
 
-@container (max-width: 62rem) {
+/* Size the Showcase inspector to its contents and the space inside the card. */
+.showcase-preview .interactive-sequence-viewer-workspace {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.showcase-preview .interactive-sequence-viewer-inspector {
+  height: auto;
+  margin: 0;
+  max-height: none;
+  position: static;
+}
+
+.showcase-preview .interactive-sequence-viewer-inspector .dna-viewer-range-anchor-summary {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.showcase-preview .interactive-sequence-viewer-inspector .dna-viewer-range-anchor-summary dl {
+  flex: 1 1 9rem;
+}
+
+.showcase-preview .interactive-sequence-viewer-inspector .dna-viewer-range-translation {
+  grid-template-columns: minmax(min-content, 1fr) auto auto;
+}
+
+@container (min-width: 48rem) {
   .showcase-preview .interactive-sequence-viewer-workspace {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) clamp(15rem, 30cqi, 20rem);
   }
 
   .showcase-preview .interactive-sequence-viewer-inspector {
-    margin: 0;
-    max-height: none;
-    position: static;
+    max-height: var(--viewer-height, 640px);
+    position: sticky;
   }
 }
 
@@ -10912,6 +10990,8 @@ select[name="featureTargetMode"] {
 }
 
 .dna-viewer-selection-heading strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 0.9rem;
 }
 
@@ -10987,6 +11067,14 @@ select[name="featureTargetMode"] {
   grid-template-columns: max-content minmax(0, 1fr);
   margin: 0;
   row-gap: 0.2rem;
+}
+
+.dna-viewer-selection-panel .dna-viewer-selection-details {
+  grid-template-columns: fit-content(44%) minmax(0, 1fr);
+}
+
+.dna-viewer-selection-panel .dna-viewer-selection-details dt {
+  overflow-wrap: anywhere;
 }
 
 .dna-viewer-selection-details dt {
@@ -13669,6 +13757,7 @@ select[name="featureTargetMode"] {
 .assembly-reference-diagram,
 .assembly-reference-product {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.65rem;
   min-width: 0;
   padding: 0.7rem;
@@ -13855,6 +13944,7 @@ select[name="featureTargetMode"] {
 
 .assembly-reference-product > div:first-child {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 1rem;
 }
@@ -15389,7 +15479,7 @@ details[open] > .sequence-extractor-section-header .sequence-extractor-section-h
 .table-input-preview .result-table { min-width: 40rem; table-layout: auto; }
 .table-input-preview td { font-family: inherit; }
 .table-input-warning { margin: 12px; color: var(--warning-text); }
-.plate-layout-editor { color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; min-width: 0; overflow: hidden; }
+.plate-layout-editor { color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 10px; min-width: 0; overflow: hidden; container: plate-layout / inline-size; }
 .plate-layout-toolbar, .plate-layout-navigation { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; padding: 16px; border-bottom: 1px solid var(--border); }
 .plate-layout-toolbar > label { flex: 1; max-width: 520px; }
 .plate-layout-editor label { display: grid; gap: 5px; min-width: 0; margin: 0; font-size: 14px; }
@@ -15434,7 +15524,7 @@ details[open] > .sequence-extractor-section-header .sequence-extractor-section-h
 .plate-layout-error:empty { display: none; }
 .plate-layout-footer { padding: 12px 16px; border-top: 1px solid var(--border); }
 .plate-layout-footer .editor-session-actions { margin: 0; }
-@media (max-width: 1000px) {
+@container plate-layout (max-width: 1000px) {
   .plate-layout-body { grid-template-columns: minmax(0, 1fr); }
   .plate-layout-inspector { border-left: 0; border-top: 1px solid var(--border); }
   .plate-layout-navigation > label { flex: 1 1 180px; }

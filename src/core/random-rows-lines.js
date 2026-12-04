@@ -1,5 +1,7 @@
-import { parseDelimitedRows, parseDelimitedTable } from "./table.js";
+import { exportDelimitedTable, parseDelimitedTable } from "./table.js";
 import { resolveRandom, randomInteger } from "./random-sequence.js";
+
+export const DEFAULT_SAMPLE_SIZE = 5;
 
 export const randomRowsLinesColumns = [
   { id: "sample_order", label: "Sample order", type: "number" },
@@ -12,15 +14,12 @@ function makeWarning(message) {
   return message;
 }
 
-function delimiterValue(id) {
-  if (id === "comma") return ",";
-  if (id === "semicolon") return ";";
-  if (id === "pipe") return "|";
-  return "\t";
-}
-
 function normalizeLineInput(input) {
-  return String(input ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const text = String(input ?? "").replace(/\r\n?/g, "\n");
+  if (!text) return [];
+  const lines = text.split("\n");
+  if (text.endsWith("\n")) lines.pop();
+  return lines;
 }
 
 function checkCancelled(context, counter = 0, interval = 2048) {
@@ -52,23 +51,9 @@ function sampleIndexes(count, sampleSize, withReplacement, random, context) {
   return pool.slice(0, size);
 }
 
-function tableToDelimited(columns, rows, delimiter) {
-  const escapeCell = (value) => {
-    const text = String(value ?? "");
-    if (text.includes(delimiter) || text.includes("\n") || text.includes('"')) {
-      return `"${text.replaceAll('"', '""')}"`;
-    }
-    return text;
-  };
-  return [
-    columns.map((column) => escapeCell(column.label)).join(delimiter),
-    ...rows.map((row) => columns.map((column) => escapeCell(row[column.id])).join(delimiter))
-  ].join("\n");
-}
-
 export function sampleRandomRowsOrLines(input, options = {}, context = {}) {
   const mode = options.mode === "table" ? "table" : "lines";
-  const sampleSize = Math.max(0, Number.parseInt(options.sampleSize, 10) || 0);
+  const sampleSize = Math.max(0, Number.parseInt(options.sampleSize ?? DEFAULT_SAMPLE_SIZE, 10) || 0);
   const withReplacement = options.withReplacement === true;
   const includeHeader = options.includeHeader !== false;
   const { seed, random } = resolveRandom(options);
@@ -102,7 +87,7 @@ export function sampleRandomRowsOrLines(input, options = {}, context = {}) {
         source_label: `row ${sourceIndex + 1}`,
         sampled_text: table.columns.map((column) => table.rows[sourceIndex]?.[column.id] ?? "").join("\t")
       })),
-      outputText: tableToDelimited(table.columns, sampledRows, delimiterValue(table.delimiterId)),
+      outputText: exportDelimitedTable(table.columns, sampledRows, table.delimiter, { includeHeader: options.hasHeader !== false }),
       warnings: [...table.warnings, ...warnings]
     };
   }
@@ -120,7 +105,7 @@ export function sampleRandomRowsOrLines(input, options = {}, context = {}) {
   if (!withReplacement && sampleSize > candidates.length) {
     warnings.push(makeWarning(`Requested ${sampleSize} lines but only ${candidates.length} lines were available.`));
   }
-  const outputLines = includeHeader && header ? [header, ...sampledItems.map((item) => item.line)] : sampledItems.map((item) => item.line);
+  const outputLines = includeHeader && lines.length > 0 ? [header, ...sampledItems.map((item) => item.line)] : sampledItems.map((item) => item.line);
   return {
     seed,
     mode,
@@ -156,8 +141,6 @@ export function makeRandomRowsLinesReport(result) {
 }
 
 export function makeRandomRowsLinesTsv(rows) {
-  return [
-    randomRowsLinesColumns.map((column) => column.id).join("\t"),
-    ...rows.map((row) => randomRowsLinesColumns.map((column) => String(row[column.id] ?? "").replace(/\t/g, " ")).join("\t"))
-  ].join("\n");
+  const columns = randomRowsLinesColumns.map(column => ({ ...column, label: column.id }));
+  return exportDelimitedTable(columns, rows);
 }

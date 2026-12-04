@@ -1,7 +1,7 @@
 import { makeMultipleAlignmentContext } from "./multiple-alignment-context.js";
 import { MUSCLE_RUNTIME } from "../vendor/biowasm/muscle-runtime.js";
 import { exportDelimitedTable } from "./table.js";
-import { formatFastaRecord, parseSequenceInput } from "./fasta.js";
+import { formatFastaRecord, parseSequenceInput, uniqueFastaTitle } from "./fasta.js";
 import { makeClustalIdentifiers } from "./alignment-identifiers.js";
 import { makeClustalConsensus } from "./clustal-consensus.js";
 import { getGeneticCode, makeCodonMap } from "./genetic-code.js";
@@ -123,7 +123,7 @@ function prepareRecords(input, alphabet, options = {}) {
   const reservedTitles = new Set(parsed.map(record => record.title));
   const records = parsed.map((record, index) => {
     const rawTitle = record.title || `Sequence ${index + 1}`;
-    const title = uniquePreparedTitle(rawTitle, seenTitles, reservedTitles);
+    const title = uniqueFastaTitle(rawTitle, seenTitles, reservedTitles);
     if (title !== rawTitle) {
       warnings.push(`Duplicate FASTA title "${rawTitle}" was renamed to "${title}" for alignment output.`);
     }
@@ -147,17 +147,6 @@ function prepareRecords(input, alphabet, options = {}) {
     throw new Error(`Multiple alignment input has ${totalSymbols.toLocaleString()} symbols, which exceeds the ${options.maxTotalSymbols.toLocaleString()}-symbol browser-local alignment limit. Reduce the number or length of sequences.`);
   }
   return { records, warnings, notes, charactersRemoved, totalSymbols };
-}
-
-function uniquePreparedTitle(title, seenTitles, reservedTitles) {
-  const base = String(title || "Sequence").trim() || "Sequence";
-  if (!seenTitles.has(base)) { seenTitles.set(base, 1); return base; }
-  let count = seenTitles.get(base) + 1;
-  while (seenTitles.has(`${base} (${count})`) || reservedTitles.has(`${base} (${count})`)) count += 1;
-  const unique = `${base} (${count})`;
-  seenTitles.set(base, count);
-  seenTitles.set(unique, 1);
-  return unique;
 }
 
 function pairwiseOptions(options) {
@@ -458,7 +447,7 @@ function prepareCodingDnaRecords(input, rawOptions = {}) {
   const reservedTitles = new Set(parsed.map(record => record.title));
   const records = parsed.map((record, index) => {
     const rawTitle = record.title || `Sequence ${index + 1}`;
-    const title = uniquePreparedTitle(rawTitle, seenTitles, reservedTitles);
+    const title = uniqueFastaTitle(rawTitle, seenTitles, reservedTitles);
     if (title !== rawTitle) {
       warnings.push(`Duplicate FASTA title "${rawTitle}" was renamed to "${title}" for alignment output.`);
     }
@@ -908,12 +897,13 @@ export function makeMultipleAlignmentDistanceRows(alignment) {
 }
 
 function getClusterDistance(distances, left, right) {
-  return distances.get(`${left}\t${right}`) ?? distances.get(`${right}\t${left}`) ?? 0;
+  return distances[Math.max(left, right)][Math.min(left, right)];
 }
 
 function setClusterDistance(distances, left, right, value) {
-  distances.set(`${left}\t${right}`, value);
-  distances.set(`${right}\t${left}`, value);
+  const high = Math.max(left, right);
+  const row = distances[high] ??= new Float64Array(high + 1);
+  row[Math.min(left, right)] = value;
 }
 
 function* neighborJoiningSteps(alignment, { warnings = [] } = {}) {
@@ -928,7 +918,8 @@ function* neighborJoiningSteps(alignment, { warnings = [] } = {}) {
     return "";
   }
 
-  const distances = new Map();
+  // Each unordered cluster pair occupies one numeric cell, including exact zero distances.
+  const distances = [];
   for (let i = 0; i < titles.length; i += 1) {
     setClusterDistance(distances, i, i, 0);
     for (let j = i + 1; j < titles.length; j += 1) {

@@ -19,6 +19,12 @@ export async function runTableCorrelationMatrix(input, options = {}, context = {
   const report = makeCorrelationReport(result);
   const tsv = correlationRowsToTsv(result.rows);
   const isHeatmap = outputFormat === "heatmap-svg" || outputFormat.endsWith("-heatmap-svg");
+  if (isHeatmap) {
+    const labels = result.columns.map(column => column.label);
+    if (new Set(labels).size !== labels.length) {
+      throw new Error("Heatmap requires unique column labels. Rename duplicate headers before plotting.");
+    }
+  }
   const heatmapMetric = outputFormat === "covariance-heatmap-svg"
     ? "covariance"
     : outputFormat === "spearman-heatmap-svg"

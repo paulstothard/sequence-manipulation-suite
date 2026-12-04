@@ -72,32 +72,20 @@ function makeProteinViewerSummaryReport(records, metrics) {
 }
 
 function makeFlatfileViewerRecords(parsed) {
-  const proteinFlatfileRecords = parsed.records.filter((record) => record.molecule === "protein" && record.sequence);
-  if (proteinFlatfileRecords.length > 0) {
-    return proteinFlatfileRecords.map((record) => {
-      const items = makeFeatureItems(record);
-      return {
-        title: record.accession,
-        sequence: record.sequence,
-        length: record.sequence.length,
-        tracks: items.length > 0
-          ? [{
-              id: "protein-features",
-              type: "features",
-              label: "Protein features",
-              items
-            }]
-          : []
-      };
-    });
-  }
-
-  return flatfileRecordsToSequenceRecords(parsed.records, "protein").map((record) => ({
-    title: record.title,
-    sequence: record.sequence,
-    length: record.sequence.length,
-    tracks: []
-  }));
+  return parsed.records.flatMap(record => {
+    if (record.molecule !== "protein" || !record.sequence) {
+      return flatfileRecordsToSequenceRecords([record], "protein").map(protein => ({
+        title: protein.title, sequence: protein.sequence, length: protein.sequence.length, tracks: []
+      }));
+    }
+    const items = makeFeatureItems(record);
+    return [{
+      title: record.accession,
+      sequence: record.sequence,
+      length: record.sequence.length,
+      tracks: items.length ? [{ id: "protein-features", type: "features", label: "Protein features", items }] : []
+    }];
+  });
 }
 
 function parseProteinViewerInput(input, warnings) {
@@ -158,7 +146,7 @@ export async function runProteinSequenceViewer(input, options = {}, context = {}
   if (records.length === 0) {
     return makeToolResult({
       output: "",
-      warnings: ["No protein sequence input was provided."],
+      warnings: warnings.length ? warnings : ["No protein sequence input was provided."],
       recordsProcessed: 0,
       basesProcessed: 0,
       processedUnitLabel: "residue",
@@ -166,57 +154,32 @@ export async function runProteinSequenceViewer(input, options = {}, context = {}
     });
   }
 
-  if (options.outputFormat === "report") {
-    context.reportProgress?.({ phase: "building-output", progress: 0.85 });
-    context.throwIfCancelled?.();
-    await context.yieldIfNeeded?.();
-
-    const output = makeProteinViewerSummaryReport(records, {
-      basesProcessed,
-      charactersRemoved
-    });
-    context.reportProgress?.({ phase: "finished", progress: 1 });
-    return makeToolResult({
-      output,
-      download: {
-        filename: "protein-sequence-viewer-report.txt",
-        mimeType: "text/plain;charset=utf-8"
-      },
-      warnings,
-      recordsProcessed: records.length,
-      basesProcessed,
-      processedUnitLabel: "residue",
-      charactersRemoved,
-      streams: {
-        report: makeTextStream(output, "text/plain")
-      }
-    });
-  }
-
-  const viewer = makeProteinViewerData(records, {
-    title: "Protein sequence viewer"
-  });
+  const isReport = options.outputFormat === "report";
+  const requested = new Set(Array.isArray(options.requestedOutputStreams) ? options.requestedOutputStreams : []);
   context.reportProgress?.({ phase: "building-output", progress: 0.85 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const output = JSON.stringify(viewer, null, 2);
+  const report = isReport || requested.has("report")
+    ? makeProteinViewerSummaryReport(records, { basesProcessed, charactersRemoved }) : null;
+  const viewer = !isReport || requested.has("viewer")
+    ? makeProteinViewerData(records, { title: "Protein sequence viewer" }) : null;
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({
-    output,
-    download: {
-      filename: "protein-sequence-viewer.json",
-      mimeType: "application/json;charset=utf-8"
-    },
+    output: isReport ? report : JSON.stringify(viewer, null, 2),
+    download: isReport
+      ? { filename: "protein-sequence-viewer-report.txt", mimeType: "text/plain;charset=utf-8" }
+      : { filename: "protein-sequence-viewer.json", mimeType: "application/json;charset=utf-8" },
     warnings,
     recordsProcessed: records.length,
     basesProcessed,
     processedUnitLabel: "residue",
     charactersRemoved,
     streams: {
-      viewer: makeProteinViewerStream(viewer)
+      ...(report !== null ? { report: makeTextStream(report, "text/plain") } : {}),
+      ...(viewer ? { viewer: makeProteinViewerStream(viewer) } : {})
     },
-    visual: { viewer }
+    visual: isReport ? undefined : { viewer }
   });
 }
 

@@ -1,3 +1,4 @@
+import { CONSENSUS_LIMITS } from './variant-consensus-options.js';
 import { DEFAULT_ALIGNMENT_SVG_CELL_LIMIT } from "./alignment-svg.js";
 import { DEFAULT_MAX_DECODED_TEXT_BYTES } from "./compressed-text-reader.js";
 import { PROTEIN_STRUCTURE_KEYBOARD_INSPECTION_LIMIT, PROTEIN_STRUCTURE_NEAREST_ATOM_PICK_LIMIT, PROTEIN_STRUCTURE_SEARCH_SUGGESTION_LIMIT, PROTEIN_STRUCTURE_SUGGESTION_CHAR_LIMIT } from "./viewer-limits.js";
@@ -34,7 +35,7 @@ const SPECIAL_FILE_WORKSPACES = new Set([
   "variant-consensus-builder"
 ]);
 const EDITOR_DOCUMENT_TOOLS = new Set([
-  "svg-editor", "image-annotator", "text-to-image", "table-to-image", "text-table-to-image",
+  "svg-editor", "image-annotator", "text-to-image", "table-to-image",
   "plate-layout-planner", "sequence-editor", "markdown-notebook",
   "linear-genome-figure", "circular-genome-figure", "sequence-extractor",
   "sanger-trace-viewer", "sanger-trace-assembly", "sanger-trace-reference-comparison"
@@ -96,7 +97,7 @@ export function getApplicableSharedToolLimits(metadata = {}) {
     limits.push(limit("sangerDecodedTextLimit", "Decoded text trace/reference import", `${DEFAULT_MAX_DECODED_TEXT_BYTES / 1048576} MiB`, "Applies to uploaded text traces and references."));
   }
   if (metadata?.id === "variant-consensus-builder") {
-    limits.push(limit("variantConsensusPreviewLimit", "Indexed VCF sample preview", "2,000,000 decoded bytes", "The sample chooser reads a preview of the indexed file."));
+    limits.push(limit("variantConsensusPreviewLimit", "Indexed VCF sample preview", `${CONSENSUS_LIMITS.samplePreviewBytes.toLocaleString('en-US')} decoded bytes`, "The sample chooser reads a preview of the indexed file."));
   }
   if (metadata?.id === "alignment-viewer") {
     limits.push(limit("alignmentReferenceTextUploadLimit", "Reference text/annotation upload", `${STANDARD_BROWSER_FILE_BYTES / 1048576} MiB per file`, "Larger uploads are rejected."));

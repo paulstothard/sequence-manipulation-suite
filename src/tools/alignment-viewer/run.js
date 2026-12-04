@@ -1,5 +1,6 @@
+import { requestedSamOutputs } from "../../core/sam-summary-options.js";
+import { SAM_HARD_LIMITS, checkSamFileSize, checkSamCancelled } from "../../core/sam-summary-limits.js";
 import {
-  analyzeSam,
   analyzeSamChunks,
   makeSamTableTsv,
   samAlignmentColumns
@@ -59,23 +60,26 @@ async function readAlignmentInput(alignmentText, options = {}, context = {}) {
       throw new Error("Indexed BAM mode requires a BAM file and its matching BAI or CSI index.");
     }
     const indexedRegion = await readIndexedBamRegion(options, context);
-    const result = analyzeSam(indexedRegion.samText, options, context);
+    const result = await analyzeSamChunks([indexedRegion.samText], options, context);
     if (indexedRegion.warnings.length > 0) {
       result.warnings.push(...indexedRegion.warnings);
     }
+    result.notes = indexedRegion.notes ?? [];
     result.report = [
       result.report,
       "",
       "Indexed BAM query:",
       indexedRegion.engineLabel ? `- Reader: ${indexedRegion.engineLabel}` : "",
-      ...indexedRegion.warnings.map((warning) => `- ${warning}`)
+      ...[...(indexedRegion.notes ?? []), ...indexedRegion.warnings].map((note) => `- ${note}`)
     ].filter(Boolean).join("\n");
     return result;
   }
 
+  checkSamFileSize(options.samInputFile);
   if (options.samInputFile?.stream) {
     return analyzeSamChunks(
       streamTextFileChunks(options.samInputFile, {
+          signal: context.signal, maxDecodedBytes: SAM_HARD_LIMITS.decodedBytes,
         onProgress: (detail) => context.reportProgress?.({
           ...detail,
           phase: detail.phase === "decompressing-text" ? "decompressing-sam" : "reading-sam"
@@ -85,7 +89,7 @@ async function readAlignmentInput(alignmentText, options = {}, context = {}) {
       context
     );
   }
-  return analyzeSam(alignmentText, options, context);
+  return analyzeSamChunks([alignmentText], options, context);
 }
 
 async function readVcfOverlayRows(vcfText, options = {}, warnings = [], context = {}) {
@@ -153,25 +157,32 @@ function makeAlignmentViewerReport(samResult, vcfRows, warnings) {
 
 export async function runAlignmentViewer(input, options = {}, context = {}) {
   context.reportProgress?.({ phase: "parsing-input", progress: 0.04 });
-  context.throwIfCancelled?.();
+  checkSamCancelled(context);
   await context.yieldIfNeeded?.();
 
   const outputFormat = normalizeOutputFormat(options.outputFormat);
+  const wanted = requestedSamOutputs({ ...options, outputFormat });
   const { alignmentText, vcfText } = parseSplitInput(input);
   const samResult = await readAlignmentInput(alignmentText, options, context);
 
   context.reportProgress?.({ phase: "reading-variant-overlay", progress: 0.45 });
-  context.throwIfCancelled?.();
+  checkSamCancelled(context);
   await context.yieldIfNeeded?.();
   const overlayWarnings = [];
-  const vcfRows = await readVcfOverlayRows(vcfText, options, overlayWarnings, context);
+  const region = samResult.region;
+  const vcfRows = region?.reference ? await readVcfOverlayRows(vcfText, {
+    ...options,
+    chromosome: region.reference,
+    regionStart: region.start,
+    regionEnd: region.end
+  }, overlayWarnings, context) : [];
   samResult.warnings.push(...overlayWarnings);
 
   context.reportProgress?.({ phase: "building-output", progress: 0.75 });
-  context.throwIfCancelled?.();
+  checkSamCancelled(context);
   await context.yieldIfNeeded?.();
 
-  const viewer = outputFormat === "interactive-viewer"
+  const viewer = wanted.has("viewer")
     ? await makeAlignmentViewerData({
         samResult,
         vcfRows,
@@ -181,14 +192,22 @@ export async function runAlignmentViewer(input, options = {}, context = {}) {
         context
       })
     : null;
+  // This producer already hides interpretation when no complete reference is
+  // available. Carry that same availability into selection actions and exports.
+  for (const record of viewer?.records ?? []) {
+    if (record.hideSequenceInterpretationControls === true) {
+      record.referenceSequenceUnavailable = true;
+    }
+    record.coordinateCopyLabel = "Copy window-relative coordinates";
+  }
   const alignmentTsv = outputFormat === "alignment-tsv"
     ? makeSamTableTsv(samAlignmentColumns, samResult.regionRows)
     : "";
-  const report = outputFormat === "report"
+  const report = wanted.has("report")
     ? makeAlignmentViewerReport(samResult, vcfRows, samResult.warnings)
     : "";
   const outputs = {
-    "interactive-viewer": viewer ? JSON.stringify(viewer, null, 2) : "",
+    "interactive-viewer": outputFormat === "interactive-viewer" && viewer ? JSON.stringify(viewer, null, 2) : "",
     "alignment-tsv": alignmentTsv,
     report
   };
@@ -205,12 +224,7 @@ export async function runAlignmentViewer(input, options = {}, context = {}) {
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
 
-  const alignmentsProcessed = viewer
-    ? (viewer.records ?? []).reduce((sum, record) => {
-        const readTrack = record.tracks?.find((track) => track.id === "sam-alignments");
-        return sum + (readTrack?.items?.length ?? 0);
-      }, 0)
-    : samResult.regionRows.length;
+
 
   return makeToolResult({
     output: outputs[outputFormat],
@@ -219,16 +233,17 @@ export async function runAlignmentViewer(input, options = {}, context = {}) {
       mimeType: mimeTypes[outputFormat]
     },
     warnings: samResult.warnings,
-    recordsProcessed: alignmentsProcessed,
-    basesProcessed: alignmentsProcessed,
+    notes: samResult.notes ?? [],
+    recordsProcessed: samResult.alignmentLines,
+    basesProcessed: samResult.alignmentLines,
     processedUnitLabel: "alignment",
     streams: {
       ...(viewer ? { viewer: makeDnaViewerStream(viewer) } : {}),
-      ...(outputFormat === "alignment-tsv"
+      ...(wanted.has("alignments")
         ? { alignments: makeTableStream(samAlignmentColumns, samResult.regionRows, "sam-alignments") }
         : {}),
-      ...(outputFormat === "report" ? { report: makeTextStream(report, "text/plain") } : {})
+      ...(wanted.has("report") ? { report: makeTextStream(report, "text/plain") } : {})
     },
-    visual: viewer ? { viewer } : undefined
+    visual: outputFormat === "interactive-viewer" && viewer ? { viewer } : undefined
   });
 }

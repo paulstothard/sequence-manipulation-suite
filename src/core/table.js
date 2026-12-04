@@ -9,41 +9,65 @@ function makeWarning(message) {
   return message;
 }
 
-function countDelimiterOutsideQuotes(line, delimiter) {
+// Match the quoted-field rules of parseDelimitedRows. A newline inside a
+// quoted field is data, not a new row for purposes of delimiter detection.
+function sampleDelimiterCounts(source, delimiter, limit = 25) {
+  const counts = [];
   let count = 0;
+  let rowStarted = false;
+  let atFieldStart = true;
   let inQuotes = false;
+  let closedQuote = false;
+  let quoteProblems = 0;
 
-  for (let index = 0; index < line.length; index += 1) {
-    const character = line[index];
-    if (character === '"') {
-      if (inQuotes && line[index + 1] === '"') {
-        index += 1;
-      } else {
-        inQuotes = !inQuotes;
+  for (let index = 0; index < source.length && counts.length < limit; index += 1) {
+    const character = source[index];
+    if (inQuotes) {
+      if (character === '"') {
+        if (source[index + 1] === '"') index += 1;
+        else {
+          inQuotes = false;
+          closedQuote = true;
+        }
       }
-    } else if (!inQuotes && character === delimiter) {
+      continue;
+    }
+
+    if (character === delimiter) {
       count += 1;
+      rowStarted = true;
+      atFieldStart = true;
+      closedQuote = false;
+    } else if (character === "\n" || character === "\r") {
+      if (character === "\r" && source[index + 1] === "\n") index += 1;
+      if (rowStarted) counts.push(count);
+      count = 0;
+      rowStarted = false;
+      atFieldStart = true;
+      closedQuote = false;
+    } else if (character === '"' && atFieldStart) {
+      inQuotes = true;
+      rowStarted = true;
+      atFieldStart = false;
+    } else {
+      if (character === '"' || closedQuote) quoteProblems += 1;
+      rowStarted = true;
+      atFieldStart = false;
+      closedQuote = false;
     }
   }
-
-  return count;
-}
-
-function splitPhysicalLines(text) {
-  return String(text ?? "").replace(/\r\n?/g, "\n").split("\n").filter((line) => line.length > 0);
+  if (rowStarted && counts.length < limit) counts.push(count);
+  if (inQuotes) quoteProblems += 1;
+  return { counts, quoteProblems };
 }
 
 export function detectDelimiter(text) {
-  const lines = splitPhysicalLines(text).slice(0, 25);
-  if (lines.length === 0) {
-    return { delimiter: "\t", delimiterId: "tab", confidence: 0 };
-  }
-
+  const source = String(text ?? "");
   const scored = DELIMITER_CANDIDATES.map((candidate) => {
-    const counts = lines.map((line) => countDelimiterOutsideQuotes(line, candidate.value));
+    const { counts, quoteProblems } = sampleDelimiterCounts(source, candidate.value);
     const positiveCounts = counts.filter((count) => count > 0);
     if (positiveCounts.length === 0) {
-      return { ...candidate, score: 0, consistency: 0, averageFields: 1 };
+      return { ...candidate, score: 0, consistency: 0, averageFields: 1, quoteProblems };
     }
 
     const frequencies = new Map();
@@ -52,18 +76,21 @@ export function detectDelimiter(text) {
     }
     const mostCommon = [...frequencies.entries()].sort((a, b) => b[1] - a[1])[0];
     const consistency = mostCommon[1] / positiveCounts.length;
-    const coverage = positiveCounts.length / lines.length;
+    const coverage = positiveCounts.length / counts.length;
     const averageFields = positiveCounts.reduce((total, count) => total + count + 1, 0) / positiveCounts.length;
 
     return {
       ...candidate,
       score: consistency * coverage * averageFields,
       consistency,
-      averageFields
+      averageFields,
+      quoteProblems
     };
   }).sort((a, b) => b.score - a.score);
 
-  const best = scored[0];
+  // Prefer a candidate that explains the sample as well-formed quoted rows
+  // over separators found inside text with improperly placed quotes.
+  const best = scored.find((candidate) => candidate.score > 0 && candidate.quoteProblems === 0) ?? scored[0];
   return {
     delimiter: best.value,
     delimiterId: best.id,
@@ -71,7 +98,12 @@ export function detectDelimiter(text) {
   };
 }
 
-export function parseDelimitedRows(text, delimiter = "\t") {
+export function parseDelimitedRows(text, delimiter = "\t", {
+  maxRows = Infinity,
+  maxColumns = Infinity,
+  maxCells = Infinity,
+  maxWarnings = Infinity
+} = {}) {
   const rows = [];
   let row = [];
   let field = "";
@@ -80,6 +112,29 @@ export function parseDelimitedRows(text, delimiter = "\t") {
   let closedQuote = false;
   const warnings = [];
   const source = String(text ?? "");
+  let omittedWarnings = 0;
+  let widestRow = 0;
+  const addWarning = (message) => {
+    if (warnings.length < maxWarnings) warnings.push(makeWarning(message));
+    else omittedWarnings += 1;
+  };
+  const pushField = () => {
+    if (row.length >= maxColumns) {
+      throw new Error(`Table has more than ${maxColumns.toLocaleString("en-US")} columns. Choose the correct delimiter or reduce the source table.`);
+    }
+    row.push(field);
+  };
+  const pushRow = () => {
+    if (!(row.length > 1 || row[0] || hadQuotedField)) return;
+    if (rows.length >= maxRows) {
+      throw new Error(`Table has more than ${maxRows.toLocaleString("en-US")} rows including any header. Split the source table into smaller files.`);
+    }
+    widestRow = Math.max(widestRow, row.length);
+    if (widestRow * (rows.length + 1) > maxCells) {
+      throw new Error(`Table shape exceeds ${maxCells.toLocaleString("en-US")} cells including any header. Reduce its rows or columns.`);
+    }
+    rows.push(row);
+  };
 
   for (let index = 0; index < source.length; index += 1) {
     const character = source[index];
@@ -95,14 +150,14 @@ export function parseDelimitedRows(text, delimiter = "\t") {
         inQuotes = true;
         hadQuotedField = true;
       } else {
-        warnings.push(makeWarning(`Misplaced quote at character ${index + 1}; retained as literal text.`));
+        addWarning(`Misplaced quote at character ${index + 1}; retained as literal text.`);
         field += character;
       }
       continue;
     }
 
     if (!inQuotes && character === delimiter) {
-      row.push(field);
+      pushField();
       field = "";
       hadQuotedField = false;
       closedQuote = false;
@@ -111,10 +166,8 @@ export function parseDelimitedRows(text, delimiter = "\t") {
 
     if (!inQuotes && (character === "\n" || character === "\r")) {
       if (character === "\r" && source[index + 1] === "\n") index += 1;
-      row.push(field);
-      if (row.length > 1 || row.some((value) => value.length > 0) || hadQuotedField) {
-        rows.push(row);
-      }
+      pushField();
+      pushRow();
       row = [];
       field = "";
       hadQuotedField = false;
@@ -123,20 +176,19 @@ export function parseDelimitedRows(text, delimiter = "\t") {
     }
 
     if (closedQuote) {
-      warnings.push(makeWarning(`Unexpected text after closing quote at character ${index + 1}; retained as literal text.`));
+      addWarning(`Unexpected text after closing quote at character ${index + 1}; retained as literal text.`);
       closedQuote = false;
     }
     field += character;
   }
 
   if (inQuotes) {
-    warnings.push(makeWarning("A quoted field was not closed before the end of the input."));
+    addWarning("A quoted field was not closed before the end of the input.");
   }
 
-  row.push(field);
-  if (row.length > 1 || row.some((value) => value.length > 0) || hadQuotedField) {
-    rows.push(row);
-  }
+  pushField();
+  pushRow();
+  if (omittedWarnings) warnings.push(`${omittedWarnings.toLocaleString("en-US")} additional quoting warnings omitted.`);
 
   return { rows, warnings };
 }
@@ -181,21 +233,22 @@ export function buildTableFromRows(parsedRows, { hasHeader = true } = {}) {
   const usedIds = new Set();
   const seenLabels = new Map();
   const columns = Array.from({ length: expectedWidth }, (_, index) => {
-    const rawLabel = String(rawHeader[index] ?? "").trim();
+    const sourceLabel = String(rawHeader[index] ?? "");
+    const rawLabel = sourceLabel.trim();
+    if (rawLabel && rawLabel !== sourceLabel) {
+      warnings.push(makeWarning(`Trimmed surrounding whitespace from header ${index + 1} to "${rawLabel}".`));
+    }
     const label = rawLabel || `Column ${index + 1}`;
     if (!rawLabel) {
       warnings.push(makeWarning(`Column ${index + 1} had an empty header; renamed to "${label}".`));
     }
+    const id = normalizeColumnId(label, index, usedIds);
     const duplicateCount = seenLabels.get(label.toLowerCase()) ?? 0;
     seenLabels.set(label.toLowerCase(), duplicateCount + 1);
     if (duplicateCount > 0) {
-      warnings.push(makeWarning(`Duplicate header "${label}" was renamed internally.`));
+      warnings.push(makeWarning(`Duplicate header "${label}" uses the internal column ID "${id}".`));
     }
-    return {
-      id: normalizeColumnId(label, index, usedIds),
-      label,
-      type: "string"
-    };
+    return { id, label, type: "string" };
   });
 
   const rows = dataRows.map((dataRow, rowIndex) => {
@@ -228,8 +281,12 @@ export function parseDelimitedTable(input, options = {}) {
       delimiterId: delimiterChoice,
       confidence: 1
     };
-  const parsed = parseDelimitedRows(input, detection.delimiter);
+  const parsed = parseDelimitedRows(input, detection.delimiter, options.rowLimits);
   const table = buildTableFromRows(parsed.rows, { hasHeader: options.hasHeader !== false });
+  const maxWarnings = options.rowLimits?.maxWarnings ?? Infinity;
+  const tableWarnings = table.warnings.slice(0, maxWarnings);
+  const omittedTableWarnings = table.warnings.length - tableWarnings.length;
+  if (omittedTableWarnings) tableWarnings.push(`${omittedTableWarnings.toLocaleString("en-US")} additional table warnings omitted.`);
 
   return {
     delimiter: detection.delimiter,
@@ -237,7 +294,7 @@ export function parseDelimitedTable(input, options = {}) {
     delimiterConfidence: detection.confidence,
     columns: table.columns,
     rows: table.rows,
-    warnings: [...parsed.warnings, ...table.warnings]
+    warnings: [...parsed.warnings, ...tableWarnings]
   };
 }
 
@@ -251,16 +308,52 @@ export function findColumn(columns, name) {
   ) ?? null;
 }
 
+// Text options offer the displayed headings. A generated ID from another
+// heading must not shadow the exact text the user selected.
+export function findColumnByLabel(columns, name) {
+  const label = String(name ?? "").trim();
+  return columns.find(column => column.label === label) ?? findColumn(columns, name);
+}
+
+export function reproducibleColumnName(columns, column) {
+  if (!column) return "";
+  return findColumnByLabel(columns, column.label) === column ? column.label : column.id;
+}
+
+export function distinctColumnLabels(columns) {
+  const named = columns.map((column, index) => ({
+    ...column,
+    label: String(column.label || column.id || `Column ${index + 1}`)
+  }));
+  const counts = new Map();
+  for (const column of named) {
+    const key = column.label.toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  // Keep unique original labels intact, including ones resembling an alias.
+  const reserved = new Set(named.filter((column) => counts.get(column.label.toLowerCase()) === 1)
+    .map((column) => column.label.toLowerCase()));
+  const used = new Set();
+  return named.map((column) => {
+    const duplicate = counts.get(column.label.toLowerCase()) > 1;
+    let label = duplicate ? `${column.label} [${column.id}]` : column.label;
+    while (used.has(label.toLowerCase()) || (duplicate && reserved.has(label.toLowerCase()))) {
+      label += ` [${column.id}]`;
+    }
+    used.add(label.toLowerCase());
+    return { ...column, label };
+  });
+}
+
 export function parseColumnList(value) {
   if (Array.isArray(value)) {
     return value
       .map((item) => String(item ?? "").trim())
       .filter(Boolean);
   }
-  return String(value ?? "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
+  const text = String(value ?? "");
+  const items = text.includes('"') ? parseDelimitedRows(text, ",").rows.flat() : text.split(",");
+  return items.map(item => item.trim()).filter(Boolean);
 }
 
 function splitRuleLine(line) {
@@ -315,6 +408,9 @@ export function parseTableColumnFilterRules(value) {
 
 function compareValues(left, right, type) {
   if (type === "number") {
+    const leftMissing = String(left ?? "").trim() === "";
+    const rightMissing = String(right ?? "").trim() === "";
+    if (leftMissing || rightMissing) return Number(rightMissing) - Number(leftMissing);
     const leftNumber = Number(left);
     const rightNumber = Number(right);
     if (Number.isFinite(leftNumber) && Number.isFinite(rightNumber)) {
@@ -370,8 +466,8 @@ function normalizeRows(columns, rows, options = {}) {
 
 function filterRow(row, column, operator, filterValue) {
   const cell = String(row[column.id] ?? "");
-  const cellNumber = Number(cell);
-  const filterNumber = Number(filterValue);
+  const cellNumber = cell.trim() ? Number(cell) : NaN;
+  const filterNumber = filterValue.trim() ? Number(filterValue) : NaN;
   if (operator === "contains") {
     return cell.toLowerCase().includes(filterValue.toLowerCase());
   }
@@ -438,15 +534,13 @@ function applyFilterRule(rows, columns, rule, warnings) {
     warnings.push(makeWarning(`Filter rule "${rule.operator ?? ""}" is not supported.`));
     return rows;
   }
-  const filterColumn = findColumn(columns, rule.column);
+  const filterColumn = findColumnByLabel(columns, rule.column);
   if (!filterColumn) {
     warnings.push(makeWarning(`Filter column "${rule.column ?? ""}" was not found.`));
     return rows;
   }
   const filterValue = String(rule.value ?? "");
-  const before = rows.length;
-  const filteredRows = rows.filter((row) => filterRow(row, filterColumn, rule.operator, filterValue));
-  return Object.assign(filteredRows, { removedCount: before - filteredRows.length });
+  return rows.filter(row => filterRow(row, filterColumn, rule.operator, filterValue));
 }
 
 function removeEmptyRows(columns, rows) {
@@ -534,7 +628,7 @@ function filterColumnsByRules(columns, rows, rules, action, warnings) {
 function sortRowsByRules(columns, rows, rules, warnings) {
   const sortRules = [];
   for (const rule of rules) {
-    const column = findColumn(columns, rule.column);
+    const column = findColumnByLabel(columns, rule.column);
     if (!column) {
       warnings.push(makeWarning(`Sort column "${rule.column ?? ""}" was not found.`));
     } else {
@@ -590,7 +684,7 @@ export function applyTableOperations(table, options = {}) {
   filterRules.push(...parseTableFilterRules(options.filterRules));
   for (const rule of filterRules) {
     const filteredRows = applyFilterRule(rows, columns, rule, warnings);
-    stats.rowsRemovedByFilters += filteredRows.removedCount ?? 0;
+    stats.rowsRemovedByFilters += rows.length - filteredRows.length;
     rows = filteredRows;
   }
 
@@ -630,7 +724,7 @@ export function applyTableOperations(table, options = {}) {
   if (columnFilterRules.length === 0 && columnAction === "keep" && selectedNames.length > 0) {
     const selectedColumns = [];
     for (const name of selectedNames) {
-      const column = findColumn(columns, name);
+      const column = findColumnByLabel(columns, name);
       if (column) {
         selectedColumns.push(column);
       } else {
@@ -644,7 +738,7 @@ export function applyTableOperations(table, options = {}) {
   } else if (columnFilterRules.length === 0 && columnAction === "remove" && selectedNames.length > 0) {
     const removeColumns = new Set();
     for (const name of selectedNames) {
-      const column = findColumn(columns, name);
+      const column = findColumnByLabel(columns, name);
       if (column) {
         removeColumns.add(column.id);
       } else {
@@ -683,7 +777,16 @@ export function applyTableOperations(table, options = {}) {
   return { columns, rows, warnings, stats };
 }
 
-function escapeDelimitedValue(value, delimiter) {
+// Values have already passed the calling tool's missing-value and numeric policies.
+export function aggregateTableNumbers(values, operation) {
+  const sum = values.reduce((total, value) => total + value, 0);
+  if (Number.isFinite(sum)) return operation === "mean" ? sum / values.length : sum;
+  const scale = values.reduce((largest, value) => Math.max(largest, Math.abs(value)), 0);
+  const scaledSum = values.reduce((total, value) => total + value / scale, 0);
+  return (operation === "mean" ? scaledSum / values.length : scaledSum) * scale;
+}
+
+export function escapeDelimitedValue(value, delimiter) {
   const text = String(value ?? "");
   if (text.includes('"') || text.includes("\n") || text.includes("\r") || text.includes(delimiter)) {
     return `"${text.replaceAll('"', '""')}"`;
@@ -691,10 +794,10 @@ function escapeDelimitedValue(value, delimiter) {
   return text;
 }
 
-export function exportDelimitedTable(columns, rows, delimiter = "\t") {
-  const lines = [
-    columns.map((column) => escapeDelimitedValue(column.label, delimiter)).join(delimiter)
-  ];
+export function exportDelimitedTable(columns, rows, delimiter = "\t", { includeHeader = true } = {}) {
+  const lines = includeHeader
+    ? [columns.map((column) => escapeDelimitedValue(column.label, delimiter)).join(delimiter)]
+    : [];
 
   for (const row of rows) {
     lines.push(columns.map((column) => (columns.length === 1 && String(row[column.id] ?? "") === "" ? '""' : escapeDelimitedValue(row[column.id], delimiter))).join(delimiter));

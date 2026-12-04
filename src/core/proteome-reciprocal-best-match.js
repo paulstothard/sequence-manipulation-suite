@@ -94,7 +94,7 @@ const SEQUENCE_SET_CONFIGS = {
     alignmentOptions(options) {
       return {
         alphabet: "protein",
-        scoringMatrix: "blosum62",
+        scoringMatrix: options.scoringMatrix,
         mode: options.alignmentMode,
         gapOpen: options.gapOpen,
         gapExtend: options.gapExtend,

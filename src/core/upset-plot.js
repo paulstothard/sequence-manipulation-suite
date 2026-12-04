@@ -65,7 +65,7 @@ function makeBarScale(values, width, requested = "auto") {
       mode,
       scale(value) {
         const number = Math.max(0, Number(value) || 0);
-        return number > 0 ? Math.max(2, Math.round((Math.log10(number + 1) / maxLog) * width)) : 0;
+        return (Math.log10(number + 1) / maxLog) * width;
       }
     };
   }
@@ -75,7 +75,7 @@ function makeBarScale(values, width, requested = "auto") {
     scale(value) {
       const number = Math.max(0, Number(value) || 0);
       const scaled = d3Scale ? d3Scale(number) : (number / max) * width;
-      return number > 0 ? Math.max(2, Math.round(scaled)) : 0;
+      return scaled;
     }
   };
 }
@@ -150,8 +150,8 @@ function makeUpsetStyleSvgUnscoped({
     ? `<line x1="${left - 12}" y1="${setBarBaseline}" x2="${lastSetX + 12}" y2="${setBarBaseline}" stroke="${SMS3_PLOT_THEME.axis}" stroke-width="${style.axisStrokeWidth}"></line>`
     : "";
   const scaleNote = setSizeScale.mode === countScale.mode
-    ? `Scale: ${setSizeScale.mode === "log" ? "log10" : "linear"}; labels show raw counts.`
-    : `Scale: top ${setSizeScale.mode === "log" ? "log10" : "linear"}, right ${countScale.mode === "log" ? "log10" : "linear"}; labels show raw counts.`;
+    ? `Scale: ${setSizeScale.mode === "log" ? "log10(count + 1)" : "linear"}; labels show raw counts.`
+    : `Scale: top ${setSizeScale.mode === "log" ? "log10(count + 1)" : "linear"}, right ${countScale.mode === "log" ? "log10(count + 1)" : "linear"}; labels show raw counts.`;
   const note = omitted > 0
     ? `${omitted} lower-count intersection${omitted === 1 ? "" : "s"} omitted; table contains all items.`
     : `All ${shown.length} intersection${shown.length === 1 ? "" : "s"} shown; table contains item-level counts.`;

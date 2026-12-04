@@ -1,7 +1,11 @@
 import {
+  simpleLinearRegressionDefaults,
+  simpleLinearRegressionLegendLimit,
   simpleLinearRegressionColumns,
   simpleLinearRegressionFitColumns
 } from "../../core/simple-linear-regression.js";
+
+import { makeAxisLimitsGroup } from "../plot-axis-options.js";
 
 export const simpleLinearRegressionMetadata = {
   id: "simple-linear-regression",
@@ -32,40 +36,41 @@ export const simpleLinearRegressionMetadata = {
       type: "group",
       label: "Input",
       options: [
-        { id: "delimiter", type: "select", label: "Delimiter", defaultValue: "auto", choices: [
+        { id: "delimiter", type: "select", label: "Delimiter", defaultValue: simpleLinearRegressionDefaults.delimiter, choices: [
           { value: "auto", label: "Auto detect" },
           { value: "tab", label: "Tab" },
           { value: "comma", label: "Comma" },
           { value: "semicolon", label: "Semicolon" },
           { value: "pipe", label: "Pipe" }
         ] },
-        { id: "hasHeader", type: "checkbox", label: "First row contains column names", defaultValue: true }
+        { id: "hasHeader", type: "checkbox", label: "First row contains column names", defaultValue: simpleLinearRegressionDefaults.hasHeader }
       ]
     },
     {
       type: "group",
       label: "Model setup",
       options: [
-        { id: "xColumn", type: "text", label: "Predictor column (x)", defaultValue: "dose_uM", suggestionsFrom: "table-numeric-columns" },
-        { id: "yColumn", type: "text", label: "Response column (y)", defaultValue: "response", suggestionsFrom: "table-numeric-columns" },
-        { id: "labelColumn", type: "text", label: "Point labels", defaultValue: "sample_id", suggestionsFrom: "table-columns" },
-        { id: "groupColumn", type: "text", label: "Color by", defaultValue: "condition", suggestionsFrom: "table-columns" }
+        { id: "xColumn", type: "text", label: "Predictor column (x)", defaultValue: simpleLinearRegressionDefaults.xColumn, suggestionsFrom: "table-numeric-columns" },
+        { id: "yColumn", type: "text", label: "Response column (y)", defaultValue: simpleLinearRegressionDefaults.yColumn, suggestionsFrom: "table-numeric-columns" },
+        { id: "labelColumn", type: "text", label: "Point labels", defaultValue: simpleLinearRegressionDefaults.labelColumn, suggestionsFrom: "table-columns" },
+        { id: "groupColumn", type: "text", label: "Color by", defaultValue: simpleLinearRegressionDefaults.groupColumn, suggestionsFrom: "table-columns" }
       ]
     },
     {
       type: "group",
       label: "Plot",
       options: [
-        { id: "title", type: "text", label: "Title", defaultValue: "Dose response linear regression" }
+        { id: "title", type: "text", label: "Title", defaultValue: simpleLinearRegressionDefaults.title }
       ]
     },
+    makeAxisLimitsGroup(),
     {
       type: "group",
       label: "Output format",
       options: [
-        { id: "outputFormat", type: "radio", label: "Format", defaultValue: "plot-svg", choices: [
-          { showcase: false, value: "result-tsv", label: "Result table" },
-          { showcase: false, value: "fit-tsv", label: "Fitted/residual table" },
+        { id: "outputFormat", type: "radio", label: "Format", defaultValue: simpleLinearRegressionDefaults.outputFormat, choices: [
+          { showcase: false, value: "result-tsv", label: "Result table", resultView: { kind: "table", streamId: "resultTable" } },
+          { showcase: false, value: "fit-tsv", label: "Fitted/residual table", resultView: { kind: "table", streamId: "fitTable" } },
           { showcase: "regression-plot", value: "plot-svg", label: "Regression plot" },
           { showcase: false, value: "report", label: "Summary report" }
         ] }
@@ -74,8 +79,8 @@ export const simpleLinearRegressionMetadata = {
     {
       id: "advancedLimits", type: "group", label: "Limits", collapsible: true, collapsed: true,
       options: [
-        { type: "limit-value", label: "Regression plot legend", value: "first 16 groups", detail: "The plot draws all fitted points; additional groups are omitted from the legend." },
-        { type: "note", text: "The plot still draws all fitted points; additional groups are omitted only from its legend." }
+        { type: "limit-value", label: "Regression plot legend", value: `first ${simpleLinearRegressionLegendLimit} groups`, detail: "Additional groups are omitted from the legend; axis limits control which fitted points are displayed." },
+        { type: "note", text: "Points outside selected axis limits are omitted from display and retained in the fitted table." }
       ]
     }
   ],

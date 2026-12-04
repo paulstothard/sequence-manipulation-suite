@@ -1,5 +1,6 @@
 import {
   calculateSimpleLinearRegression,
+  simpleLinearRegressionDefaults,
   simpleLinearRegressionColumns,
   simpleLinearRegressionFitColumns,
   simpleLinearRegressionFitRowsToTsv,
@@ -14,17 +15,15 @@ export async function runSimpleLinearRegressionTool(input, options = {}, context
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "plot-svg";
-  const result = calculateSimpleLinearRegression(input, options);
-  const resultTsv = simpleLinearRegressionRowsToTsv(result.rows);
-  const fitTsv = simpleLinearRegressionFitRowsToTsv(result.fitRows);
+  const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : simpleLinearRegressionDefaults.outputFormat;
+  const result = calculateSimpleLinearRegression(input, { ...options, outputFormat });
   const output = outputFormat === "report"
     ? result.report
     : outputFormat === "fit-tsv"
-      ? fitTsv
+      ? simpleLinearRegressionFitRowsToTsv(result.fitRows)
       : outputFormat === "plot-svg"
         ? result.svg
-        : resultTsv;
+        : simpleLinearRegressionRowsToTsv(result.rows);
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({

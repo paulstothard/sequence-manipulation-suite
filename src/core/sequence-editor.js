@@ -182,7 +182,7 @@ function parseEditorInputRecords(input, fallbackTitle, warnings = [], options = 
         };
       }).filter((record) => record.sequence.length > 0);
     }
-    warnings.push(...parsed.warnings);
+    throw new Error(parsed.warnings[0] || `No nucleotide records could be read as ${requestedInputFormat || "auto"}. Check the annotation format and matching sequence.`);
   }
 
   if (looksLikeAnnotatedDnaRecord(input)) {
@@ -214,9 +214,11 @@ function parseEditorInputRecords(input, fallbackTitle, warnings = [], options = 
       warnings.push(...parsed.warnings);
       return records;
     }
+    throw new Error(parsed.warnings[0] || "The annotated input contains no nucleotide sequence to edit.");
   }
 
-  return parseSequenceInput(input, fallbackTitle).map((record, index) => {
+  const sequenceInput = String(input ?? "").replace(/(?:\r\n?|\n)(?:##FASTA|---[ \t]*FASTA[ \t]*---)\s*$/iu, "");
+  return parseSequenceInput(sequenceInput, fallbackTitle).map((record, index) => {
     const cleaned = cleanDnaRnaSequence(record.sequence, {
       preserveCase: false,
       keepGaps: false

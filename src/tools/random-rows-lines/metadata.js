@@ -1,4 +1,4 @@
-import { randomRowsLinesColumns } from "../../core/random-rows-lines.js";
+import { DEFAULT_SAMPLE_SIZE, randomRowsLinesColumns } from "../../core/random-rows-lines.js";
 
 export const randomRowsLinesMetadata = {
   id: "random-rows-lines",
@@ -40,7 +40,7 @@ export const randomRowsLinesMetadata = {
           ],
           help: "Line mode preserves the original text lines. Table mode parses delimited rows and can display the sampled rows as a structured table."
         },
-        { id: "sampleSize", type: "number", label: "Sample size", defaultValue: 5, min: 0, step: 1 },
+        { id: "sampleSize", type: "number", label: "Sample size", defaultValue: DEFAULT_SAMPLE_SIZE, min: 0, step: 1 },
         { id: "withReplacement", type: "checkbox", label: "Sample with replacement", defaultValue: false },
         {
           id: "seed",

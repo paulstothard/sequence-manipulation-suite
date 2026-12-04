@@ -1,3 +1,5 @@
+import { parseMmcifData } from "../mmcif-syntax.js";
+
 // Inspect record completeness without reconstructing it: downloads retain all
 // source text, including feature locations/qualifiers this app does not parse.
 export async function validateAnnotatedDownload(text, format, signal) {
@@ -32,4 +34,23 @@ export async function validateAnnotatedDownload(text, format, signal) {
   }
   if (signal?.aborted) throw new DOMException('Retrieval cancelled.', 'AbortError');
   return count;
+}
+
+export function hasStructureCoordinates(text, format) {
+  // A format header alone can occur in a truncated provider response.
+  const numeric = value => /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:\(\d+\))?(?:e[+-]?\d+)?$/i.test(String(value ?? "").trim());
+  if (format === "pdb") {
+    for (const [line] of text.matchAll(/^(?:ATOM  |HETATM)[^\r\n]*/gm)) {
+      if ([30,38,46].every(start => numeric(line.slice(start,start+8)))) return true;
+    }
+    return false;
+  }
+  if (!/^data_\S+/im.test(text)) return false;
+  const { items, loops } = parseMmcifData(text);
+  const axes = ["_atom_site.cartn_x", "_atom_site.cartn_y", "_atom_site.cartn_z"];
+  if (axes.every(axis => numeric(items.get(axis)))) return true;
+  return loops.some(({columns, rows}) => {
+    const indexes = axes.map(axis => columns.indexOf(axis));
+    return indexes.every(index => index >= 0) && rows.some(row => indexes.every(index => numeric(row[index])));
+  });
 }

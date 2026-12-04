@@ -1,5 +1,7 @@
 import { parseSequenceInput } from "./fasta.js";
-import { effectiveToolLimit } from "./tool-limit-policy.js";
+import { parseDelimitedRows } from "./table.js";
+import { normalizeSequenceLogoOptions } from "./sequence-logo-options.js";
+export { SEQUENCE_LOGO_LIMITS } from "./sequence-logo-options.js";
 
 export const DNA_LOGO_SYMBOLS = Object.freeze(["A", "C", "G", "T"]);
 export const RNA_LOGO_SYMBOLS = Object.freeze(["A", "C", "G", "U"]);
@@ -7,12 +9,6 @@ export const PROTEIN_LOGO_SYMBOLS = Object.freeze([
   "A", "C", "D", "E", "F", "G", "H", "I", "K", "L",
   "M", "N", "P", "Q", "R", "S", "T", "V", "W", "Y"
 ]);
-
-export const SEQUENCE_LOGO_LIMITS = Object.freeze({
-  inputCells: 5_000_000,
-  bootstrapObservations: 25_000_000,
-  visibleColumns: 500
-});
 
 export const sequenceLogoTableColumns = Object.freeze([
   { id: "position", label: "Position", type: "number" },
@@ -39,45 +35,6 @@ const PROTEIN_AMBIGUITY = Object.freeze({
   B: "DN", Z: "EQ", J: "IL", X: PROTEIN_LOGO_SYMBOLS.join("")
 });
 const GAP_SYMBOLS = new Set(["-", "."]);
-
-function finiteNumber(value, fallback) {
-  const parsed = Number(value);
-  return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-function integerOption(value, fallback, min, max) {
-  const parsed = Number.parseInt(value, 10);
-  return Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : fallback;
-}
-
-function normalizeAlphabet(value) {
-  const alphabet = String(value ?? "auto").toLowerCase();
-  if (["dna", "rna", "protein"].includes(alphabet)) return alphabet;
-  return "auto";
-}
-
-function normalizeOptions(raw = {}) {
-  return {
-    inputFormat: ["auto", "alignment", "counts", "frequencies"].includes(raw.inputFormat)
-      ? raw.inputFormat
-      : "auto",
-    alphabet: normalizeAlphabet(raw.alphabet),
-    ambiguousPolicy: raw.ambiguousPolicy === "fractional" ? "fractional" : "exclude",
-    sequenceWeighting: raw.sequenceWeighting === "henikoff" ? "henikoff" : "none",
-    correction: raw.correction === "schneider" ? "schneider" : "none",
-    bootstrapReplicates: integerOption(raw.bootstrapReplicates, 0, 0, 2000),
-    confidenceLevel: Math.max(0.5, Math.min(0.999, finiteNumber(raw.confidenceLevel, 0.95))),
-    randomSeed: String(raw.randomSeed ?? "").trim(),
-    firstPosition: integerOption(raw.firstPosition, 1, -1_000_000_000, 1_000_000_000),
-    title: String(raw.title ?? "").trim(),
-    maxInputCells: effectiveToolLimit(raw, "logoInputCells", SEQUENCE_LOGO_LIMITS.inputCells),
-    maxBootstrapObservations: effectiveToolLimit(
-      raw,
-      "logoBootstrapObservations",
-      SEQUENCE_LOGO_LIMITS.bootstrapObservations
-    )
-  };
-}
 
 function alphabetSymbols(alphabet) {
   if (alphabet === "protein") return PROTEIN_LOGO_SYMBOLS;
@@ -113,14 +70,30 @@ function* positionTableSymbols(rows) {
 
 function parseClustal(text) {
   const rows = new Map();
-  for (const rawLine of String(text ?? "").replace(/\r\n?/g, "\n").split("\n")) {
-    const line = rawLine.trimEnd();
-    if (!line.trim() || /^CLUSTAL\b/i.test(line) || /^MUSCLE\b/i.test(line)) continue;
-    if (/^\s/.test(rawLine) && /^[\s*:.]+$/.test(rawLine)) continue;
-    const match = line.match(/^\s*(\S+)\s+([A-Za-z*?.-]+)(?:\s+\d+)?\s*$/);
-    if (!match || /^[*:.]+$/.test(match[1])) continue;
-    rows.set(match[1], `${rows.get(match[1]) ?? ""}${match[2]}`);
+  let block = new Map();
+  const finishBlock = () => {
+    if (!block.size) return;
+    const width = block.values().next().value.length;
+    if ([...block.values()].some(sequence => sequence.length !== width)) {
+      throw new Error("CLUSTAL rows in each block must have the same aligned width.");
+    }
+    if (rows.size && (block.size !== rows.size || [...block.keys()].some(title => !rows.has(title)))) {
+      throw new Error("Every CLUSTAL block must contain the same sequence identifiers.");
+    }
+    for (const [title, sequence] of block) rows.set(title, `${rows.get(title) ?? ""}${sequence}`);
+    block = new Map();
+  };
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  for (let index = 1; index < lines.length; index += 1) {
+    const rawLine = lines[index];
+    if (!rawLine.trim()) { finishBlock(); continue; }
+    if (/^\s+[*:.\s]+$/.test(rawLine)) continue;
+    const match = rawLine.match(/^\s*(\S+)\s+([A-Za-z*?.-]+)(?:\s+\d+)?\s*$/);
+    if (!match) throw new Error(`CLUSTAL line ${index + 1} is not a valid alignment row.`);
+    if (block.has(match[1])) throw new Error(`CLUSTAL block repeats sequence identifier "${match[1]}".`);
+    block.set(match[1], match[2]);
   }
+  finishBlock();
   return [...rows].map(([title, sequence]) => ({ title, sequence }));
 }
 
@@ -128,7 +101,7 @@ function parseAlignment(text) {
   const source = String(text ?? "").trim();
   const records = /^(CLUSTAL|MUSCLE)\b/i.test(source)
     ? parseClustal(source)
-    : parseSequenceInput(source, "sequence");
+    : parseSequenceInput(source, "sequence", { strictHeaders: true });
   if (records.length < 2) {
     throw new Error("Sequence logos from alignments require at least two aligned sequences.");
   }
@@ -145,14 +118,21 @@ function parseAlignment(text) {
   return { records: normalized, alignmentLength };
 }
 
-function splitTableLine(line) {
-  return String(line).includes("\t")
-    ? String(line).split("\t").map((value) => value.trim())
-    : String(line).trim().split(/\s*,\s*|\s+/);
+function positionTableRows(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n")
+    .filter(line => line.trim() && !line.trimStart().startsWith("#"));
+  const header = lines[0] ?? "";
+  const delimiter = header.includes("\t") ? "\t" : header.includes(",") ? "," : null;
+  if (!delimiter) return lines.map(line => line.trim().split(/\s+/));
+  const parsed = parseDelimitedRows(lines.join("\n"), delimiter);
+  if (parsed.warnings.length) {
+    throw new Error(`Position table quoting is invalid: ${parsed.warnings.join(" ")}`);
+  }
+  return parsed.rows.map(row => row.map(cell => cell.trim()));
 }
 
 function tableNumber(value, context) {
-  const number = Number(value);
+  const number = String(value ?? "").trim() ? Number(value) : NaN;
   if (!Number.isFinite(number) || number < 0) {
     throw new Error(`${context} must be a non-negative number.`);
   }
@@ -160,11 +140,14 @@ function tableNumber(value, context) {
 }
 
 function parsePositionTable(text, inputFormat) {
-  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n")
-    .map((line) => line.trim()).filter((line) => line && !line.startsWith("#"));
-  if (lines.length < 2) throw new Error("The position table needs a header and at least one data row.");
-  const rawHeaders = splitTableLine(lines[0]);
+  const rows = positionTableRows(text);
+  if (rows.length < 2) throw new Error("The position table needs a header and at least one data row.");
+  const rawHeaders = rows[0];
   const headers = rawHeaders.map((header) => header.toLowerCase());
+  const headerKeys = rawHeaders.map(header => header === "N" ? "biological:N" : header.toLowerCase());
+  if (headerKeys.some((header, index) => !header || headerKeys.indexOf(header) !== index)) {
+    throw new Error("Position table headers must be nonempty and unique (uppercase N and lowercase n are distinct).");
+  }
   const positionIndex = headers.findIndex((header) => ["position", "pos", "site", "column"].includes(header));
   const symbolIndex = headers.findIndex((header) => ["symbol", "residue", "letter", "base", "amino_acid"].includes(header));
   const valueHeader = inputFormat === "frequencies" ? "frequency" : "count";
@@ -186,10 +169,14 @@ function parsePositionTable(text, inputFormat) {
   }
 
   const byPosition = new Map();
-  for (let lineIndex = 1; lineIndex < lines.length; lineIndex += 1) {
-    const cells = splitTableLine(lines[lineIndex]);
-    const position = Number.parseInt(cells[positionIndex], 10);
-    if (!Number.isFinite(position)) throw new Error(`Table row ${lineIndex + 1} has an invalid position.`);
+  for (let lineIndex = 1; lineIndex < rows.length; lineIndex += 1) {
+    const cells = rows[lineIndex];
+    if (cells.length !== rawHeaders.length) {
+      throw new Error(`Table row ${lineIndex + 1} has ${cells.length} cells; its header has ${rawHeaders.length} columns.`);
+    }
+    const position = cells[positionIndex]?.trim() ? Number(cells[positionIndex]) : NaN;
+    if (!Number.isSafeInteger(position)) throw new Error(`Table row ${lineIndex + 1} position must be a safe whole number.`);
+    if (!longFormat && byPosition.has(position)) throw new Error(`Wide position tables must have one row per position; position ${position} is repeated.`);
     const entry = byPosition.get(position) ?? { position, values: {}, total: null };
     if (longFormat) {
       const symbol = String(cells[symbolIndex] ?? "").toUpperCase();
@@ -202,20 +189,23 @@ function parsePositionTable(text, inputFormat) {
       }
     }
     if (totalIndex >= 0 && cells[totalIndex] !== undefined && cells[totalIndex] !== "") {
-      entry.total = tableNumber(cells[totalIndex], `Table row ${lineIndex + 1} sample size`);
+      const total = tableNumber(cells[totalIndex], `Table row ${lineIndex + 1} sample size`);
+      if (entry.total != null && total !== entry.total) throw new Error(`Table row ${lineIndex + 1} has a conflicting sample size for position ${position}.`);
+      entry.total = total;
     }
     byPosition.set(position, entry);
   }
-  const rows = [...byPosition.values()].sort((left, right) => left.position - right.position);
-  if (rows.length === 0) throw new Error(`The ${valueHeader} table does not contain data rows.`);
-  return rows;
+  const positions = [...byPosition.values()].sort((left, right) => left.position - right.position);
+  if (positions.length === 0) throw new Error(`The ${valueHeader} table does not contain data rows.`);
+  return positions;
 }
 
 function inferInputFormat(input, configured) {
   if (configured !== "auto") return configured;
   const source = String(input ?? "").trim();
   if (source.startsWith(">") || /^(CLUSTAL|MUSCLE)\b/i.test(source)) return "alignment";
-  const header = splitTableLine(source.split(/\r?\n/, 1)[0]).map((value) => value.toLowerCase());
+  const first = source.split(/\r?\n/).find(line => line.trim() && !line.trimStart().startsWith("#")) ?? "";
+  const header = (positionTableRows(first)[0] ?? []).map(value => value.toLowerCase());
   if (header.some((value) => ["frequency", "freq", "proportion", "probability"].includes(value))) return "frequencies";
   return "counts";
 }
@@ -384,6 +374,9 @@ function columnsFromPositionTable(rows, alphabet, inputFormat, options) {
       for (const [symbol, fraction] of membership.values) counts[symbol] += rawValue * fraction;
     }
     const sum = Object.values(counts).reduce((total, value) => total + value, 0);
+    if (!Number.isFinite(inputMass) || !Number.isFinite(sum)) {
+      throw new Error(`Position ${row.position} has a total outside the finite numeric range; rescale the table values.`);
+    }
     let frequencies;
     let total;
     let effectiveSampleSize;
@@ -400,10 +393,10 @@ function columnsFromPositionTable(rows, alphabet, inputFormat, options) {
         for (const symbol of symbols) counts[symbol] = null;
       } else {
         const mass = inputMass > 0 ? inputMass : sum;
-        effectiveSampleSize = mass > 0 ? row.total * sum / mass : 0;
+        effectiveSampleSize = mass > 0 ? row.total * (sum / mass) : 0;
         total = effectiveSampleSize;
-        gapCount = mass > 0 ? row.total * gapInput / mass : 0;
-        ambiguousCount = mass > 0 ? row.total * ambiguousInput / mass : 0;
+        gapCount = mass > 0 ? row.total * (gapInput / mass) : 0;
+        ambiguousCount = mass > 0 ? row.total * (ambiguousInput / mass) : 0;
         for (const symbol of symbols) counts[symbol] = frequencies[symbol] * effectiveSampleSize;
       }
     } else {
@@ -591,7 +584,7 @@ export function makeSequenceLogoTsv(logo) {
 }
 
 export async function calculateSequenceLogo(input, rawOptions = {}, context = {}) {
-  const options = normalizeOptions(rawOptions);
+  const options = normalizeSequenceLogoOptions(rawOptions);
   const inputFormat = inferInputFormat(input, options.inputFormat);
   context.reportProgress?.({ phase: "parsing-input", progress: 0.08 });
   context.throwIfCancelled?.();
@@ -685,7 +678,7 @@ export async function calculateSequenceLogo(input, rawOptions = {}, context = {}
     firstPosition: columns[0]?.position ?? options.firstPosition,
     weighting: records ? options.sequenceWeighting : "none",
     ambiguousPolicy: options.ambiguousPolicy,
-    correction: options.correction,
+    correction: columns.some(column => column.effectiveSampleSize > 0) ? options.correction : "none",
     bootstrap,
     columns,
     appearance: {
@@ -702,8 +695,16 @@ export async function calculateSequenceLogo(input, rawOptions = {}, context = {}
     }
   };
   context.reportProgress?.({ phase: "finished", progress: 1 });
+  const { maxInputCells, maxBootstrapObservations, ...settings } = options;
+  const optionsUsed = {
+    ...settings, inputFormat, alphabet, title: logo.title, firstPosition: logo.firstPosition,
+    sequenceWeighting: logo.weighting, correction: logo.correction,
+    uncertainty: bootstrap ? "bootstrap" : "none", bootstrapReplicates: bootstrap?.replicates ?? 0,
+    randomSeed: bootstrap?.seed ?? "", informationModel: "uniform-alphabet-shannon"
+  };
   return {
     logo,
+    optionsUsed,
     warnings,
     recordsProcessed: sequenceCount ?? columns.length,
     symbolsProcessed: records ? records.length * records[0].sequence.length : columns.length * symbols.length

@@ -19,10 +19,12 @@ export function sampleStratifiedPoints(points, limit, options = {}) {
     buckets.set(group, bucket);
   }
 
+  const endpointCount = [...buckets.values()].reduce((total, entries) => total + Math.min(2, entries.length), 0);
+  const endpointsFit = options.preserveEndpoints && target >= endpointCount;
   const groups = [...buckets.entries()].map(([group, entries]) => ({
     group,
     entries,
-    allocation: target >= buckets.size ? 1 : 0,
+    allocation: endpointsFit ? Math.min(2, entries.length) : target >= buckets.size ? 1 : 0,
     remainder: 0
   }));
   let remaining = target - groups.reduce((sum, group) => sum + group.allocation, 0);
@@ -49,7 +51,9 @@ export function sampleStratifiedPoints(points, limit, options = {}) {
   for (const group of groups) {
     const count = Math.min(group.entries.length, group.allocation);
     for (let index = 0; index < count; index += 1) {
-      const sampledIndex = Math.min(
+      const sampledIndex = options.preserveEndpoints && count >= 2
+        ? Math.round(index * (group.entries.length - 1) / (count - 1))
+        : Math.min(
         group.entries.length - 1,
         Math.floor(((index + 0.5) * group.entries.length) / count)
       );
@@ -57,6 +61,18 @@ export function sampleStratifiedPoints(points, limit, options = {}) {
     }
   }
   return source.filter((_point, index) => selected.has(index));
+}
+
+export function sampleScatterExtrema(rows, limit, axes) {
+  if (rows.length <= limit) return rows;
+  const selected = new Set();
+  for (const axis of axes) {
+    selected.add(rows.reduce((min, row) => row[axis] < min[axis] ? row : min));
+    selected.add(rows.reduce((max, row) => row[axis] > max[axis] ? row : max));
+  }
+  const remaining = rows.filter(row => !selected.has(row));
+  for (const row of sampleStratifiedPoints(remaining, limit - selected.size)) selected.add(row);
+  return rows.filter(row => selected.has(row));
 }
 
 export function annotatePointCrowding(points, options = {}) {
@@ -122,9 +138,10 @@ export function pointCrowdingFact(point, options = {}) {
   return `nearest of ${count.toLocaleString()} ${noun} in this dense area`;
 }
 
-export function pointSamplingFact({ displayed, total, noun = "points", method = "group-stratified" } = {}) {
+export function pointSamplingFact({ displayed, total, noun = "points", method = "group-stratified", concise = false } = {}) {
   const shown = Math.max(0, Number(displayed) || 0);
   const available = Math.max(shown, Number(total) || 0);
   if (available <= shown) return "";
-  return `displayed ${noun} are a ${method} sample of ${shown.toLocaleString()} of ${available.toLocaleString()}`;
+  const sample = `${method} sample of ${shown.toLocaleString()} of ${available.toLocaleString()}`;
+  return concise ? `${sample} ${noun}` : `displayed ${noun} are a ${sample}`;
 }

@@ -87,7 +87,7 @@ export const vcfRandomSamplerMetadata = {
           min: 0,
           max: 1,
           step: 0.01,
-          help: "Optional fraction from 0 to 1. Leave blank to ignore sample missingness. When set, records without evaluable FORMAT/GT sample genotypes fail this filter."
+          help: "Fraction of samples with incomplete or invalid genotypes, from 0 to 1. Leave blank to ignore sample missingness. When set, records without evaluable FORMAT/GT sample genotypes fail this filter."
         },
         {
           id: "variantType",

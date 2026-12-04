@@ -37,14 +37,22 @@ export async function runTableSqlQuery(input, options = {}, context = {}) {
 
   const outputFormat = normalizeTableSqlOutputFormat(options.outputFormat);
   const result = runTableSqlQueryCore(input, options, context);
+  if (outputFormat === "json") {
+    const labels = result.columns.map(column => column.label);
+    if (new Set(labels).size !== labels.length) {
+      throw new Error("JSON output requires unique result column labels. Use distinct AS names, or choose a table or CSV output.");
+    }
+  }
+
 
   context.reportProgress?.({ phase: "building-output", progress: 0.75 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
+  const requested = new Set(options.requestedOutputStreams ?? []);
   const streams = {
-    ...(outputFormat === "report" ? { report: makeTextStream(result.report, "text/plain") } : {}),
-    ...(outputFormat !== "report" ? { table: makeTableStream(result.columns, result.rows, "table-sql-query") } : {})
+    ...(outputFormat === "report" || requested.has("report") ? { report: makeTextStream(result.report, "text/plain") } : {}),
+    ...(outputFormat !== "report" || requested.has("table") ? { table: makeTableStream(result.columns, result.rows, "table-sql-query") } : {})
   };
 
   context.reportProgress?.({ phase: "finished", progress: 1 });

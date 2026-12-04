@@ -1,9 +1,14 @@
-import { viewerFeatureLegend } from '../core/viewer-feature-style.js';
+import { viewerFeatureLegend, makeViewerCategoryColors, VIEWER_CATEGORY_PALETTE } from '../core/viewer-feature-style.js';
 
 const legends = new WeakMap();
+const categoryColors = new WeakMap();
+export function getViewerCategoryColors(record) {
+  if (!categoryColors.has(record)) categoryColors.set(record, makeViewerCategoryColors(record.tracks));
+  return categoryColors.get(record);
+}
 export function getViewerFeatureLegend(record) {
   // Derive from source items even when an older adapter supplies a partial legend.
-  if (!legends.has(record)) legends.set(record, viewerFeatureLegend(record.tracks));
+  if (!legends.has(record)) legends.set(record, viewerFeatureLegend(record.tracks, getViewerCategoryColors(record)));
   return legends.get(record);
 }
 
@@ -17,7 +22,7 @@ export function createViewerGeneModelKey(record) {
   key.className = 'dna-viewer-gene-model-key visually-hidden';
   key.setAttribute('role', 'group');
   key.setAttribute('aria-label', 'Feature colors');
-  key.title = 'Colors for annotation types in this record; some types share a color. In transcript models, UTRs are thin, CDS blocks are thick, and lines join introns.';
+  key.title = `Category colors are assigned within this record. The ${VIEWER_CATEGORY_PALETTE.length}-color palette repeats for additional types; use labels to distinguish them. Source colors are preserved. In transcript models, UTRs are thin, CDS blocks are thick, and lines join introns.`;
   for (const entry of entries) {
     const label = document.createElement('span'), swatch = document.createElement('i');
     label.title = entry.types.join(', ');

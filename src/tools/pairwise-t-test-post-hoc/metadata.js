@@ -48,7 +48,7 @@ export const pairwiseTTestPostHocMetadata = {
           label: "Value column",
           defaultValue: "expression",
           suggestionsFrom: "table-numeric-columns",
-          help: "Blank, NA, N/A, null, and - values are excluded before grouping."
+          help: "Blank, NA, N/A, null, and - values are excluded before grouping. Leave the column field blank for automatic selection; a named column must exist."
         },
         {
           id: "groupColumn",
@@ -56,7 +56,7 @@ export const pairwiseTTestPostHocMetadata = {
           label: "Group column",
           defaultValue: "condition",
           suggestionsFrom: "table-columns",
-          help: "Every group with at least two numeric observations is compared with every other usable group."
+          help: "Every group with at least two numeric observations is compared with every other usable group. Leave the column field blank for automatic selection; a named column must exist."
         },
         {
           id: "adjustment",

@@ -1,16 +1,14 @@
+import { GENOMIC_INTERVAL_EXECUTION_LIMITS as executionLimits, groupIntervals, assertIntervalWorkBudget, collectIntervalRows, assertIntervalOutputBudget } from "./genomic-interval-execution.js";
 import { splitPairedAnnotationAndFasta } from "./paired-annotation-input.js";
 import { parseGff3Attributes } from "./gff3-fields.js";
 import { parseUnsignedIntegerToken } from "./integer-token.js";
 import { createBioWasmCli, requireBioWasmRuntime } from "./biowasm-runner.js";
 import { exportDelimitedTable } from "./table.js";
-import { effectiveToolLimit } from "./tool-limit-policy.js";
+import { normalizeGenomicIntervalOptions } from "./genomic-interval-options.js";
+export { normalizeGenomicIntervalOptions } from "./genomic-interval-options.js";
 
 const BEDTOOLS_VERSION = "2.31.0";
 const SPLIT_SEPARATOR = "---";
-const FORMATS = new Set(["auto", "bed", "gff", "gtf", "vcf"]);
-const OPERATIONS = new Set(["intersect", "subtract", "merge", "nearest"]);
-const OUTPUT_FORMATS = new Set(["interval-table", "summary-report", "bed"]);
-
 let bedtoolsCliPromise = null;
 let runCounter = 0;
 
@@ -31,58 +29,25 @@ export const genomicIntervalOperationColumns = [
   { id: "notes", label: "Notes" }
 ];
 
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
-}
-
-function parseInteger(value, fallback, min, max) {
-  const parsed = Number.parseInt(value, 10);
-  return clamp(Number.isFinite(parsed) ? parsed : fallback, min, max);
-}
-
-function parseNumber(value, fallback, min, max) {
-  const parsed = Number(value);
-  return clamp(Number.isFinite(parsed) ? parsed : fallback, min, max);
-}
-
-export function normalizeGenomicIntervalOptions(options = {}) {
-  const queryFormat = FORMATS.has(String(options.queryFormat ?? "auto")) ? String(options.queryFormat ?? "auto") : "auto";
-  const referenceFormat = FORMATS.has(String(options.referenceFormat ?? "auto")) ? String(options.referenceFormat ?? "auto") : "auto";
-  const operation = OPERATIONS.has(String(options.operation ?? "intersect")) ? String(options.operation ?? "intersect") : "intersect";
-  const outputFormat = OUTPUT_FORMATS.has(String(options.outputFormat ?? "interval-table"))
-    ? String(options.outputFormat ?? "interval-table")
-    : "interval-table";
-  return {
-    intervalEngine: options.intervalEngine === "sms3" ? "sms3" : "bedtools",
-    queryFormat,
-    referenceFormat,
-    operation,
-    minOverlapBp: parseInteger(options.minOverlapBp, 1, 1, 1_000_000_000),
-    minReciprocalOverlapPercent: parseNumber(options.minReciprocalOverlapPercent, 0, 0, 100),
-    mergeGapBp: parseInteger(options.mergeGapBp, 0, 0, 1_000_000_000),
-    outputFormat,
-    maxQueryIntervals: effectiveToolLimit(options, "maxQueryIntervals", parseInteger(options.maxQueryIntervals, 100_000, 1, 10_000_000)),
-    maxReferenceIntervals: effectiveToolLimit(options, "maxReferenceIntervals", parseInteger(options.maxReferenceIntervals, 100_000, 1, 10_000_000)),
-    maxOutputRows: effectiveToolLimit(options, "maxOutputRows", parseInteger(options.maxOutputRows, 50_000, 1, 5_000_000)),
-    maxInputCharacters: effectiveToolLimit(options, "maxInputCharacters", parseInteger(options.maxInputCharacters, 20_000_000, 1000, 2_000_000_000))
-  };
-}
-
 function splitInput(input) {
-  const text = String(input ?? "").replace(/\r\n?/g, "\n").trim();
+  const text = String(input ?? "").replace(/\r\n?/g, "\n");
   const parts = text.split(new RegExp(`\\n\\s*${SPLIT_SEPARATOR}\\s*\\n`, "u"));
   return {
-    queryText: (parts[0] ?? "").trim(),
-    referenceText: parts.length > 1 ? parts.slice(1).join(`\n${SPLIT_SEPARATOR}\n`).trim() : ""
+    queryText: parts[0] ?? "",
+    referenceText: parts.length > 1 ? parts.slice(1).join(`\n${SPLIT_SEPARATOR}\n`) : ""
   };
+}
+
+function intervalSourceLines(text) {
+  return String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
 }
 
 function nonCommentLines(text) {
-  return String(text ?? "")
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith("track ") && !line.startsWith("browser "));
+  return intervalSourceLines(text).filter(line => line.trim() && !line.startsWith("track ") && !line.startsWith("browser "));
+}
+
+function isIntervalDataLine(line) {
+  return line.trim() && !line.startsWith("#") && !line.startsWith("track ") && !line.startsWith("browser ");
 }
 
 function detectIntervalFormat(text) {
@@ -94,7 +59,10 @@ function detectIntervalFormat(text) {
   const firstDataLine = lines.find((line) => !line.startsWith("#"));
   if (!firstDataLine) return "bed";
   const columns = firstDataLine.split("\t");
-  if (columns.length >= 9) {
+  // BED optional fields extend through BED12; field count alone is ambiguous.
+  if (columns.length >= 3 && Number.isFinite(parseUnsignedIntegerToken(columns[1]))
+    && Number.isFinite(parseUnsignedIntegerToken(columns[2]))) return "bed";
+  if (columns.length === 9) {
     if (/gene_id\s+"|transcript_id\s+"/u.test(columns[8])) return "gtf";
     return "gff";
   }
@@ -142,10 +110,11 @@ function makeInterval({
 }) {
   return {
     id: `${sourceSet}_${index}`,
-    record: String(record ?? "").trim(),
+    index,
+    record: String(record ?? ""),
     start,
     end,
-    name: String(name ?? `${sourceSet}_${index + 1}`).trim() || `${sourceSet}_${index + 1}`,
+    name: String(name ?? `${sourceSet}_${index + 1}`) || `${sourceSet}_${index + 1}`,
     sourceSet,
     sourceFormat,
     sourceType,
@@ -159,11 +128,17 @@ function makeInterval({
 function parseBed(text, sourceSet, warnings, maxIntervals) {
   const intervals = [];
   let skipped = 0;
-  for (const [lineIndex, line] of nonCommentLines(text).entries()) {
-    if (line.startsWith("#")) continue;
+  for (const [lineIndex, line] of intervalSourceLines(text).entries()) {
+    if (!isIntervalDataLine(line)) continue;
     const columns = line.split("\t");
     if (columns.length < 3) {
       skipped += 1;
+      warnings.push(`${sourceSet}: BED line ${lineIndex + 1} requires at least three tab-separated fields.`);
+      continue;
+    }
+    if (!["+", "-", "."].includes(columns[5] || ".")) {
+      skipped += 1;
+      warnings.push(`${sourceSet}: invalid BED strand on line ${lineIndex + 1}.`);
       continue;
     }
     const start0 = parseUnsignedIntegerToken(columns[1]);
@@ -185,7 +160,8 @@ function parseBed(text, sourceSet, warnings, maxIntervals) {
       raw: line,
       index: intervals.length
     }));
-    if (intervals.length >= maxIntervals) {
+    if (intervals.length > maxIntervals) {
+      intervals.pop();
       warnings.push(`Only the first ${maxIntervals.toLocaleString()} ${sourceSet} interval(s) were parsed.`);
       break;
     }
@@ -206,6 +182,11 @@ function parseGffLike(text, sourceSet, format, warnings, maxIntervals) {
     if (columns.length !== 9) {
       skipped += 1;
       warnings.push(`${sourceSet}: line ${lineIndex + 1} requires exactly 9 tab-separated ${format.toUpperCase()} fields.`);
+      continue;
+    }
+    if (!["+", "-", ".", "?"].includes(columns[6])) {
+      skipped += 1;
+      warnings.push(`${sourceSet}: invalid ${format.toUpperCase()} strand on line ${lineIndex + 1}.`);
       continue;
     }
     const start = parseUnsignedIntegerToken(columns[3]);
@@ -239,7 +220,8 @@ function parseGffLike(text, sourceSet, format, warnings, maxIntervals) {
       raw: line,
       index: intervals.length
     }));
-    if (intervals.length >= maxIntervals) {
+    if (intervals.length > maxIntervals) {
+      intervals.pop();
       warnings.push(`Only the first ${maxIntervals.toLocaleString()} ${sourceSet} feature(s) were parsed.`);
       break;
     }
@@ -253,26 +235,29 @@ function parseGffLike(text, sourceSet, format, warnings, maxIntervals) {
 function parseVcf(text, sourceSet, warnings, maxIntervals) {
   const intervals = [];
   let skipped = 0;
-  for (const line of nonCommentLines(text)) {
-    if (line.startsWith("#")) continue;
+  for (const [lineIndex, line] of intervalSourceLines(text).entries()) {
+    if (!isIntervalDataLine(line)) continue;
     const columns = line.split("\t");
-    if (columns.length < 5) {
-      skipped += 1;
-      continue;
-    }
     const pos = parseUnsignedIntegerToken(columns[1]);
-    if (!columns[0] || !Number.isFinite(pos) || pos < 1) {
+    const ref = columns[3] || "";
+    const inferredEnd = pos + (ref.length - 1);
+    const info = parseInfoAttributes(columns[7]);
+    const endFields = String(columns[7] ?? "").split(";").filter(field => /^END(?:=|$)/.test(field));
+    const hasEnd = endFields.length > 0;
+    const infoEnd = hasEnd ? parseUnsignedIntegerToken(info.END === true ? "" : info.END) : inferredEnd;
+    if (columns.length < 8 || !columns[0] || !Number.isSafeInteger(pos) || pos < 1
+      || !/^[ACGTN]+$/i.test(ref) || !columns[4]
+      || !Number.isSafeInteger(inferredEnd) || !Number.isSafeInteger(infoEnd) || infoEnd < pos || endFields.length > 1) {
       skipped += 1;
+      warnings.push(`${sourceSet}: invalid VCF fields or POS/REF/END span on line ${lineIndex + 1}.`);
       continue;
     }
-    const info = parseInfoAttributes(columns[7] || "");
-    const ref = columns[3] && columns[3] !== "." ? columns[3] : "N";
-    const inferredEnd = pos + Math.max(1, ref.length) - 1;
-    const end = Number.isFinite(Number(info.END)) ? Number.parseInt(info.END, 10) : inferredEnd;
+    // Breakends refer to a local locus, not the interval to their remote mate.
+    const end = /[\[\]]/.test(columns[4]) ? inferredEnd : Math.max(inferredEnd, infoEnd);
     intervals.push(makeInterval({
       record: columns[0],
       start: pos,
-      end: Math.max(pos, end),
+      end,
       name: columns[2] && columns[2] !== "." ? columns[2] : `${columns[3]}>${columns[4]}`,
       sourceSet,
       sourceFormat: "vcf",
@@ -282,7 +267,8 @@ function parseVcf(text, sourceSet, warnings, maxIntervals) {
       raw: line,
       index: intervals.length
     }));
-    if (intervals.length >= maxIntervals) {
+    if (intervals.length > maxIntervals) {
+      intervals.pop();
       warnings.push(`Only the first ${maxIntervals.toLocaleString()} ${sourceSet} variant(s) were parsed.`);
       break;
     }
@@ -306,39 +292,53 @@ export function parseIntervalSet(text, requestedFormat, sourceSet, maxIntervals 
   return { format, intervals, warnings };
 }
 
+function isEmptyVcf(text, parsed) {
+  return parsed.format === "vcf" && /^#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO(?:\t|\r?$)/m.test(text)
+    && nonCommentLines(text).every(line => line.startsWith("#"));
+}
+
 export function parseGenomicIntervalInput(input, options = {}) {
   const normalized = normalizeGenomicIntervalOptions(options);
   const text = String(input ?? "");
+  if (text.length > executionLimits.inputCharacters) throw new Error(`Input exceeds the fixed ${executionLimits.inputCharacters.toLocaleString()} character execution ceiling.`);
   if (text.length > normalized.maxInputCharacters) {
     throw new Error(`Input contains ${text.length.toLocaleString()} characters, which exceeds the current limit of ${normalized.maxInputCharacters.toLocaleString()} characters.`);
   }
   const { queryText, referenceText } = splitInput(text);
-  if (!queryText) {
+  if (!queryText.trim()) {
     throw new Error("BED/GFF/VCF Interval Operations requires intervals to analyze before the separator.");
   }
-  if (normalized.operation !== "merge" && !referenceText) {
+  if (normalized.operation !== "merge" && !referenceText.trim()) {
     throw new Error("This interval operation requires reference intervals after the separator.");
   }
 
-  const query = parseIntervalSet(queryText, normalized.queryFormat, "query", normalized.maxQueryIntervals);
-  const reference = referenceText
-    ? parseIntervalSet(referenceText, normalized.referenceFormat, "reference", normalized.maxReferenceIntervals)
-    : { format: normalized.referenceFormat, intervals: [], warnings: [] };
+  const query = parseIntervalSet(queryText, normalized.queryFormat, "query", Math.min(normalized.maxQueryIntervals, executionLimits.intervalsPerSet));
+  const reference = referenceText && normalized.operation !== "merge"
+    ? parseIntervalSet(referenceText, normalized.referenceFormat, "reference", Math.min(normalized.maxReferenceIntervals, executionLimits.intervalsPerSet))
+    : { format: normalized.operation === "merge" ? "ignored by merge" : normalized.referenceFormat, intervals: [], warnings: [] };
   // A filtered, header-only VCF is a valid empty set. Invalid data rows must
   // still fail rather than masquerading as an absence of overlaps.
-  const emptyVcf = query.format === "vcf" && /^#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO(?:\t|\r?$)/m.test(queryText)
-    && nonCommentLines(queryText).every(line => line.startsWith("#"));
-  if (query.intervals.length === 0 && !emptyVcf) {
-    throw new Error("No query intervals could be parsed.");
+  const notes = [];
+  if (isEmptyVcf(queryText, query)) {
+    query.warnings = [];
+    notes.push("The analyze VCF contains no variant records; there are no query intervals to process.");
   }
-  if (normalized.operation !== "merge" && reference.intervals.length === 0) {
-    throw new Error("No reference intervals could be parsed.");
+  if (normalized.operation !== "merge" && isEmptyVcf(referenceText, reference)) {
+    reference.warnings = [];
+    notes.push("The compare VCF contains no variant records; an empty compare set was used.");
+  }
+  if (query.intervals.length === 0 && !isEmptyVcf(queryText, query)) {
+    throw new Error(`No query intervals could be parsed. ${query.warnings.slice(0, 3).join(" ")}`);
+  }
+  if (normalized.operation !== "merge" && reference.intervals.length === 0 && !isEmptyVcf(referenceText, reference)) {
+    throw new Error(`No reference intervals could be parsed. ${reference.warnings.slice(0, 3).join(" ")}`);
   }
 
   return {
     query,
     reference,
     options: normalized,
+    notes,
     warnings: [...query.warnings, ...reference.warnings]
   };
 }
@@ -382,97 +382,75 @@ function makeOperationRow(interval, operation, partner = null, details = {}) {
   };
 }
 
-function limitRows(rows, options, warnings) {
-  if (rows.length <= options.maxOutputRows) return rows;
-  warnings.push(`Only the first ${options.maxOutputRows.toLocaleString()} output row(s) were retained.`);
-  return rows.slice(0, options.maxOutputRows);
-}
-
 function sortIntervals(intervals) {
   return [...intervals].sort((left, right) =>
-    left.record.localeCompare(right.record) ||
+    (left.record < right.record ? -1 : left.record > right.record ? 1 : 0) ||
     left.start - right.start ||
     left.end - right.end ||
-    left.name.localeCompare(right.name)
+    left.index - right.index
   );
 }
 
-function runFallbackIntervals(queryIntervals, referenceIntervals, options, warnings) {
-  if (options.operation === "intersect") {
-    const rows = [];
+function* runFallbackIntervals(queryIntervals, referenceIntervals, options) {
+  queryIntervals = sortIntervals(queryIntervals);
+  const referenceGroups = groupIntervals(sortIntervals(referenceIntervals));
+  let work = 0;
+  if (options.operation === "intersect" || options.operation === "nearest") {
     for (const query of queryIntervals) {
-      for (const reference of referenceIntervals) {
+      let best = null, bestDistance = Infinity;
+      for (const reference of referenceGroups.get(query.record) ?? []) {
+        if ((++work & 1023) === 0) yield null;
         const overlapBp = intervalOverlapBp(query, reference);
-        if (passesOverlap(query, reference, overlapBp, options)) {
-          rows.push(makeOperationRow(query, "intersect", reference, { overlapBp }));
+        if (options.operation === "intersect") {
+          if (passesOverlap(query, reference, overlapBp, options)) yield makeOperationRow(query, "intersect", reference, { overlapBp });
+        } else {
+          const distance = intervalDistanceBp(query, reference);
+          if (distance < bestDistance) { best = reference; bestDistance = distance; }
         }
       }
+      if (options.operation === "nearest") yield best
+        ? makeOperationRow(query, "nearest", best, { overlapBp: intervalOverlapBp(query, best), distanceBp: bestDistance })
+        : makeOperationRow(query, "nearest", null, { notes: "No compare interval on this record" });
     }
-    return limitRows(rows, options, warnings);
+    return;
   }
-
-  if (options.operation === "nearest") {
-    const rows = [];
-    for (const query of queryIntervals) {
-      let best = null;
-      let bestDistance = Number.POSITIVE_INFINITY;
-      for (const reference of referenceIntervals) {
-        const distance = intervalDistanceBp(query, reference);
-        if (distance < bestDistance) {
-          best = reference;
-          bestDistance = distance;
-        }
-      }
-      if (best) {
-        rows.push(makeOperationRow(query, "nearest", best, {
-          overlapBp: intervalOverlapBp(query, best),
-          distanceBp: bestDistance
-        }));
-      }
-    }
-    return limitRows(rows, options, warnings);
-  }
-
   if (options.operation === "subtract") {
-    const rows = [];
     for (const query of queryIntervals) {
-      let fragments = [{ start: query.start, end: query.end }];
-      for (const reference of referenceIntervals.filter((item) => item.record === query.record)) {
-        fragments = fragments.flatMap((fragment) => {
-          const overlapStart = Math.max(fragment.start, reference.start);
-          const overlapEnd = Math.min(fragment.end, reference.end);
-          if (overlapEnd < overlapStart) return [fragment];
-          const pieces = [];
-          if (fragment.start < overlapStart) pieces.push({ start: fragment.start, end: overlapStart - 1 });
-          if (overlapEnd < fragment.end) pieces.push({ start: overlapEnd + 1, end: fragment.end });
-          return pieces;
-        });
+      let cursor = query.start;
+      for (const reference of referenceGroups.get(query.record) ?? []) {
+        if ((++work & 1023) === 0) yield null;
+        if (reference.end < cursor) continue;
+        if (reference.start > query.end) break;
+        if (reference.start > cursor) yield makeOperationRow({ ...query, start: cursor, end: reference.start - 1 }, "subtract", null, { notes: "Query segment remaining after subtracting reference intervals" });
+        cursor = Math.max(cursor, reference.end + 1);
+        if (cursor > query.end) break;
       }
-      for (const fragment of fragments) {
-        rows.push(makeOperationRow({ ...query, start: fragment.start, end: fragment.end, length: fragment.end - fragment.start + 1 }, "subtract", null, {
-          notes: "Query segment remaining after subtracting reference intervals"
-        }));
-      }
+      if (cursor <= query.end) yield makeOperationRow({ ...query, start: cursor }, "subtract", null, { notes: "Query segment remaining after subtracting reference intervals" });
     }
-    return limitRows(rows, options, warnings);
+    return;
   }
+  let group = [], end = 0;
+  for (const interval of queryIntervals) {
+    if ((++work & 1023) === 0) yield null;
+    if (group.length && (group[0].record !== interval.record || end + options.mergeGapBp + 1 < interval.start)) {
+      yield makeMergedRow(group);
+      group = [];
+    }
+    group.push(interval);
+    end = group.length === 1 ? interval.end : Math.max(end, interval.end);
+  }
+  if (group.length) yield makeMergedRow(group);
+}
 
-  const rows = [];
-  for (const interval of sortIntervals(queryIntervals)) {
-    const previous = rows[rows.length - 1];
-    if (
-      previous &&
-      previous.record === interval.record &&
-      Number(previous.end) + options.mergeGapBp + 1 >= interval.start
-    ) {
-      previous.end = Math.max(Number(previous.end), interval.end);
-      previous.name = Array.from(new Set(String(previous.name).split(",").concat(interval.name))).join(",");
-      previous.notes = "Merged query intervals";
-    } else {
-      rows.push(makeOperationRow(interval, "merge", null, { notes: "Merged query intervals" }));
-    }
-  }
-  return limitRows(rows, options, warnings);
+function makeMergedRow(intervals) {
+  const ordered = sortIntervals(intervals);
+  const strands = new Set(ordered.map(interval => interval.strand));
+  return makeOperationRow({
+    ...ordered[0],
+    end: ordered.reduce((end, interval) => Math.max(end, interval.end), 0),
+    name: [...new Set(ordered.map(interval => interval.name))].join(","),
+    strand: strands.size === 1 ? ordered[0].strand : "."
+  }, "merge", null, { notes: "Merged query intervals" });
 }
 
 function nextRunId() {
@@ -523,6 +501,8 @@ function bedtoolsArgsForOperation(options, queryPath, referencePath) {
 function parseBedtoolsRows(stdout, queryMap, referenceMap, operation, options) {
   const rows = [];
   for (const line of String(stdout ?? "").trim().split("\n")) {
+    if (rows.length > options.maxOutputRows) break;
+    if (rows.length > executionLimits.materializedRows) throw new Error("Native interval output exceeds the fixed materialized-row budget.");
     if (!line) continue;
     const fields = line.split("\t");
     if (operation === "intersect" && fields.length >= 12) {
@@ -537,7 +517,9 @@ function parseBedtoolsRows(stdout, queryMap, referenceMap, operation, options) {
     } else if (operation === "nearest" && fields.length >= 13) {
       const query = queryMap.get(fields[3]);
       const reference = referenceMap.get(fields[9]);
-      if (query && reference) {
+      if (query && !reference) {
+        rows.push(makeOperationRow(query, "nearest", null, { notes: "No compare interval on this record" }));
+      } else if (query && reference) {
         rows.push(makeOperationRow(query, "nearest", reference, {
           overlapBp: intervalOverlapBp(query, reference),
           distanceBp: Number(fields[12])
@@ -553,17 +535,8 @@ function parseBedtoolsRows(stdout, queryMap, referenceMap, operation, options) {
         }, "subtract", null, { notes: "Query segment remaining after subtracting reference intervals" }));
       }
     } else if (operation === "merge" && fields.length >= 5) {
-      const ids = fields[3].split(",");
-      const first = queryMap.get(ids[0]);
-      rows.push(makeOperationRow({
-        ...(first ?? {}),
-        record: fields[0],
-        start: Number.parseInt(fields[1], 10) + 1,
-        end: Number.parseInt(fields[2], 10),
-        name: ids.map((id) => queryMap.get(id)?.name ?? id).join(","),
-        sourceSet: "query",
-        strand: fields[4] || "."
-      }, "merge", null, { notes: "Merged query intervals" }));
+      const intervals = fields[3].split(",").map(id => queryMap.get(id)).filter(Boolean);
+      if (intervals.length) rows.push(makeMergedRow(intervals));
     }
   }
   return rows;
@@ -583,6 +556,9 @@ async function runBedtoolsIntervals(queryIntervals, referenceIntervals, options,
   const cli = await getBioWasmBedtoolsCli();
   // bedtools 2.31.0 closest retains unsafe native state across callMain runs.
   // Aioli reinit resets the WASM module while retaining the worker/mounted inputs.
+  // Aioli mount retains File/Blob references between calls. These are temporary
+  // interval inputs; release the previous set before reinitializing its mount.
+  cli.files = [];
   await cli.reinit("bedtools");
   const runId = nextRunId();
   const queryName = `${runId}_query.bed`;
@@ -615,7 +591,7 @@ async function runBedtoolsIntervals(queryIntervals, referenceIntervals, options,
 }
 
 function makeIntervalTable(rows) {
-  return exportDelimitedTable(genomicIntervalOperationColumns, rows);
+  return exportDelimitedTable(genomicIntervalOperationColumns.map(column => ({ ...column, label: column.id })), rows);
 }
 
 function makeBedOutput(rows) {
@@ -623,17 +599,19 @@ function makeBedOutput(rows) {
     row.record,
     Number(row.start) - 1,
     row.end,
-    row.name || ".",
+    String(row.name || ".").replace(/[%\u0000-\u001f\u007f]/g, character => "%" + character.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")),
     0,
     row.strand || "."
   ].join("\t")).join("\n") + (rows.length ? "\n" : "");
 }
 
-function makeReport({ query, reference, rows, options, warnings, engine, command }) {
+function makeReport({ query, reference, rows, options, warnings, notes, engine, command }) {
   const lines = [
     "BED/GFF/VCF Interval Operations report",
     "",
     `Operation: ${options.operation}`,
+    ...(options.operation === "intersect" ? [`Minimum overlap: ${options.minOverlapBp} bp`, `Minimum reciprocal overlap: ${options.minReciprocalOverlapPercent}% of each interval`] : []),
+    ...(options.operation === "merge" ? [`Merge gap: ${options.mergeGapBp} bp`] : []),
     `Engine: ${engine}`,
     ...(command ? [`Command: ${command}`] : []),
     `Query intervals: ${query.intervals.length.toLocaleString()} (${query.format.toUpperCase()})`,
@@ -643,13 +621,21 @@ function makeReport({ query, reference, rows, options, warnings, engine, command
     "Coordinate conventions:",
     "Input BED rows are interpreted as 0-based half-open intervals. SMS3 table/report output uses 1-based inclusive coordinates. GFF/GTF and VCF input coordinates are interpreted as 1-based.",
     "",
+    "Run notes:",
+    ...notes.map(note => `- ${note}`),
+    "",
     warnings.length ? `Warnings:\n${warnings.map((warning) => `- ${warning}`).join("\n")}` : "Warnings: none reported."
   ];
   return lines.join("\n");
 }
 
 export async function runGenomicIntervalOperationsCore(input, options = {}, context = {}) {
+  context.throwIfCancelled?.();
   const parsed = parseGenomicIntervalInput(input, options);
+  context.reportProgress?.({phase: "checking-interval-bounds", progress: 0.15});
+  await context.yieldIfNeeded?.();
+  context.throwIfCancelled?.();
+  assertIntervalWorkBudget(parsed.query.intervals, parsed.reference.intervals, parsed.options);
   const warnings = [...parsed.warnings];
   let rows;
   let engine = "sms3";
@@ -658,27 +644,43 @@ export async function runGenomicIntervalOperationsCore(input, options = {}, cont
   if (parsed.query.intervals.length === 0) {
     rows = [];
     engine = "not run (empty query set)";
-    warnings.push("The input VCF contains no variant records; there are no intervals to compare.");
+
+  } else if (parsed.options.operation !== "merge" && parsed.reference.intervals.length === 0) {
+    rows = await collectIntervalRows(runFallbackIntervals(parsed.query.intervals, [], parsed.options), parsed.options, warnings, context);
+    engine = "not run (empty compare set)";
   } else if (parsed.options.intervalEngine === "bedtools") {
     const bedtoolsResult = await runBedtoolsIntervals(parsed.query.intervals, parsed.reference.intervals, parsed.options, context);
-    rows = limitRows(bedtoolsResult.rows, parsed.options, warnings);
+    rows = await collectIntervalRows(bedtoolsResult.rows, parsed.options, warnings, context);
     engine = `bedtools ${BEDTOOLS_VERSION}`;
     command = bedtoolsResult.command;
   } else {
-    rows = runFallbackIntervals(parsed.query.intervals, parsed.reference.intervals, parsed.options, warnings);
+    rows = await collectIntervalRows(runFallbackIntervals(parsed.query.intervals, parsed.reference.intervals, parsed.options), parsed.options, warnings, context);
   }
 
-  const table = makeIntervalTable(rows);
-  const bed = makeBedOutput(rows);
-  const report = makeReport({
+  context.throwIfCancelled?.();
+  assertIntervalOutputBudget(rows, parsed.options.outputFormat);
+  const table = parsed.options.outputFormat === "interval-table" ? makeIntervalTable(rows) : undefined;
+  const bed = parsed.options.outputFormat === "bed" ? makeBedOutput(rows) : undefined;
+  const notes = [...parsed.notes,
+    "Contig identifiers match exactly. BED inputs are 0-based half-open; interval tables use 1-based inclusive coordinates, and BED exports use 0-based half-open coordinates.",
+    "Operations compare whole, non-empty spans without strand filtering or BED block splitting. GFF/GTF feature rows are independent intervals. VCF spans include the REF anchor and valid END; breakends use only the local REF span, with no mate-locus or uncertainty expansion.",
+    "Rows use contig/start/end order; exact coordinate ties retain source order.",
+    ...(parsed.options.operation === "intersect" ? ["Intersect reports the complete analyze span once per qualifying pair. Both intervals must meet the reciprocal percentage threshold; duplicate input intervals and multiple matching partners can repeat analyze spans in BED output."] : []),
+    ...(parsed.options.operation === "subtract" ? ["Subtract removes the union of compare spans and retains each remaining analyze fragment with its source name."] : []),
+    ...(parsed.options.operation === "merge" ? ["Merge uses only the analyze set, joins overlapping or nearby spans including permitted gaps, lists distinct whole source names separated by commas, and reports mixed strand as unknown (.)."] : []),
+    ...(parsed.options.operation === "nearest" ? ["Nearest selects the first compare interval in contig/start/end/source order among equal-distance ties. Overlap distance is 0; adjacent spans have distance 1 bp. Unmatched queries retain blank partner and distance fields."] : [])
+  ];
+  if (parsed.options.outputFormat === "bed" && rows.some(row => /[%\u0000-\u001f\u007f]/.test(row.name))) notes.push("BED names have percent-encoded percent signs and control characters to preserve six fields per row; the interval table retains the original names.");
+  const report = parsed.options.outputFormat === "summary-report" ? makeReport({
     query: parsed.query,
     reference: parsed.reference,
     rows,
     options: parsed.options,
     warnings,
+    notes,
     engine,
     command
-  });
+  }) : undefined;
 
   return {
     ...parsed,
@@ -689,6 +691,7 @@ export async function runGenomicIntervalOperationsCore(input, options = {}, cont
     warnings,
     engine,
     command,
+    notes,
     recordsProcessed: parsed.query.intervals.length + parsed.reference.intervals.length
   };
 }

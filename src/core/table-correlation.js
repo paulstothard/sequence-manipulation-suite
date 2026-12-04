@@ -1,5 +1,5 @@
-import { findColumn, parseColumnList, parseDelimitedTable } from "./table.js";
-import { renderHeatmapSvg, plotRowsToTsv } from "./plot-tools.js";
+import { distinctColumnLabels, exportDelimitedTable, findColumnByLabel, parseColumnList, parseDelimitedTable } from "./table.js";
+import { renderHeatmapSvg } from "./plot-tools.js";
 import { isNumericStatisticsColumn, parseStatisticsNumber } from "./statistics-utils.js";
 
 export const tableCorrelationColumns = [
@@ -20,31 +20,39 @@ function round(value, digits = 6) {
   return Number.isFinite(value) ? Number(value.toFixed(digits)) : "";
 }
 
-function mean(values) {
-  return values.reduce((sum, value) => sum + value, 0) / values.length;
+function finiteOrMissing(value) {
+  return Number.isFinite(value) ? value : "";
 }
 
-function sampleVariance(values, valueMean = mean(values)) {
-  if (values.length < 2) return Number.NaN;
-  return values.reduce((sum, value) => sum + (value - valueMean) ** 2, 0) / (values.length - 1);
+function centeredValues(values) {
+  const magnitude = values.reduce((max, value) => Math.max(max, Math.abs(value)), 0);
+  const exponent = magnitude ? Math.min(1023, Math.floor(Math.log2(magnitude))) : 0;
+  const scale = 2 ** exponent;
+  // Translate before taking the mean to preserve variation around a large offset.
+  const origin = values[0] / scale;
+  const offsets = values.map(value => value / scale - origin);
+  const mean = offsets.reduce((sum, value) => sum + value, 0) / offsets.length;
+  return { values: offsets.map(value => value - mean), exponent };
 }
 
-function sampleCovariance(xValues, yValues, xMean = mean(xValues), yMean = mean(yValues)) {
-  if (xValues.length < 2 || yValues.length < 2 || xValues.length !== yValues.length) return Number.NaN;
-  let total = 0;
-  for (let index = 0; index < xValues.length; index += 1) {
-    total += (xValues[index] - xMean) * (yValues[index] - yMean);
+function pairedMoments(xValues, yValues) {
+  if (xValues.length < 2) return { correlation: NaN, covariance: NaN };
+  const x = centeredValues(xValues);
+  const y = centeredValues(yValues);
+  let xx = 0, yy = 0, xy = 0;
+  for (let i = 0; i < xValues.length; i++) {
+    xx += x.values[i] ** 2;
+    yy += y.values[i] ** 2;
+    xy += x.values[i] * y.values[i];
   }
-  return total / (xValues.length - 1);
-}
-
-function pearsonCorrelation(xValues, yValues) {
-  if (xValues.length < 2 || yValues.length < 2 || xValues.length !== yValues.length) return Number.NaN;
-  const xMean = mean(xValues);
-  const yMean = mean(yValues);
-  const covariance = sampleCovariance(xValues, yValues, xMean, yMean);
-  const denominator = Math.sqrt(sampleVariance(xValues, xMean) * sampleVariance(yValues, yMean));
-  return denominator > 0 ? covariance / denominator : Number.NaN;
+  const denominator = Math.sqrt(xx * yy);
+  const exponent = x.exponent + y.exponent;
+  const first = Math.max(-1022, Math.min(1023, exponent));
+  const covariance = (xy / (xValues.length - 1)) * (2 ** first) * (2 ** (exponent - first));
+  return {
+    correlation: denominator ? Math.max(-1, Math.min(1, xy / denominator)) : NaN,
+    covariance: covariance === 0 && xy !== 0 ? NaN : covariance
+  };
 }
 
 function averageRanks(values) {
@@ -70,7 +78,7 @@ function averageRanks(values) {
 
 function spearmanCorrelation(xValues, yValues) {
   if (xValues.length < 2 || yValues.length < 2 || xValues.length !== yValues.length) return Number.NaN;
-  return pearsonCorrelation(averageRanks(xValues), averageRanks(yValues));
+  return pairedMoments(averageRanks(xValues), averageRanks(yValues)).correlation;
 }
 
 function kendallTauB(xValues, yValues) {
@@ -121,7 +129,7 @@ export function calculateTableCorrelationMatrix(input, options = {}) {
   });
   const requestedColumns = parseColumnList(options.numericColumns);
   const columns = requestedColumns.length > 0
-    ? requestedColumns.map((name) => findColumn(table.columns, name)).filter(Boolean)
+    ? requestedColumns.map((name) => findColumnByLabel(table.columns, name)).filter(Boolean)
     : table.columns.filter((column) => isNumericStatisticsColumn(table.rows, column.id));
   const warnings = [...table.warnings];
   if (requestedColumns.length > 0 && columns.length !== requestedColumns.length) {
@@ -133,32 +141,33 @@ export function calculateTableCorrelationMatrix(input, options = {}) {
   for (const column of columns) {
     const values = table.rows.map((row) => asNumber(row[column.id])).filter((value) => value !== null);
     const missing = table.rows.length - values.length;
-    const variance = sampleVariance(values);
     if (missing > 0) {
       warnings.push(`${column.label}: skipped ${missing} missing or nonnumeric value(s) in pairwise calculations.`);
     }
-    if (values.length >= 2 && variance === 0) {
+    if (values.length >= 2 && values.every(value => value === values[0])) {
       warnings.push(`${column.label}: zero variance; correlations involving this column are reported as n/a when the statistic is undefined.`);
     }
   }
 
+  const labeledColumns = distinctColumnLabels(columns);
   const rows = [];
-  for (const rowColumn of columns) {
-    for (const column of columns) {
+  for (const rowColumn of labeledColumns) {
+    for (const column of labeledColumns) {
       const { x, y } = pairedValues(table.rows, rowColumn, column);
-      const xMean = x.length > 0 ? mean(x) : Number.NaN;
-      const yMean = y.length > 0 ? mean(y) : Number.NaN;
-      const covariance = sampleCovariance(x, y, xMean, yMean);
+      const { covariance, correlation } = pairedMoments(x, y);
       rows.push({
         row_column: rowColumn.label,
         column: column.label,
         n: x.length,
-        correlation: round(pearsonCorrelation(x, y)),
-        spearman: round(spearmanCorrelation(x, y)),
-        kendall: round(kendallTauB(x, y)),
-        covariance: round(covariance)
+        correlation: finiteOrMissing(correlation),
+        spearman: finiteOrMissing(spearmanCorrelation(x, y)),
+        kendall: finiteOrMissing(kendallTauB(x, y)),
+        covariance: finiteOrMissing(covariance)
       });
     }
+  }
+  if (rows.some(row => row.n >= 2 && row.covariance === "")) {
+    warnings.push("Sample covariance outside the numeric range is reported as n/a.");
   }
   return { table, columns, rows, warnings };
 }
@@ -173,7 +182,7 @@ export function makeCorrelationReport(result) {
     ...result.rows
       .filter((row) => row.row_column !== row.column)
       .slice(0, 12)
-      .map((row) => `${row.row_column} vs ${row.column}: n=${row.n}, Pearson r=${Number.isFinite(row.correlation) ? row.correlation : "n/a"}, Spearman rho=${Number.isFinite(row.spearman) ? row.spearman : "n/a"}, Kendall tau-b=${Number.isFinite(row.kendall) ? row.kendall : "n/a"}, covariance=${Number.isFinite(row.covariance) ? row.covariance : "n/a"}`)
+      .map((row) => `${row.row_column} vs ${row.column}: n=${row.n}, Pearson r=${Number.isFinite(row.correlation) ? round(row.correlation) : "n/a"}, Spearman rho=${Number.isFinite(row.spearman) ? round(row.spearman) : "n/a"}, Kendall tau-b=${Number.isFinite(row.kendall) ? round(row.kendall) : "n/a"}, covariance=${Number.isFinite(row.covariance) ? round(row.covariance) : "n/a"}`)
   ].join("\n").trimEnd() + "\n";
 }
 
@@ -200,6 +209,7 @@ export function makeCorrelationHeatmap(result, options = {}) {
       xLabel: "Column",
       yLabel: "Column",
       valueLabel,
+      countLabel: "paired n",
       colorDomain: isCorrelationMetric ? [-1, 1] : undefined,
       colorScale: "blue-orange"
     }
@@ -207,5 +217,5 @@ export function makeCorrelationHeatmap(result, options = {}) {
 }
 
 export function correlationRowsToTsv(rows) {
-  return plotRowsToTsv(tableCorrelationColumns, rows);
+  return exportDelimitedTable(tableCorrelationColumns.map(column => ({ ...column, label: column.id })), rows);
 }

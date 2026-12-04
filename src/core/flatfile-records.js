@@ -44,7 +44,7 @@ function parseHeaderLines(recordText) {
     if (key) {
       currentKey = key;
       fields.set(key, value);
-    } else if (currentKey && value) {
+    } else if (currentKey && value && currentKey !== "ORGANISM") {
       fields.set(currentKey, `${fields.get(currentKey)} ${value}`);
     }
   }
@@ -272,7 +272,7 @@ function parseGenbankRecord(recordText) {
     format: isProtein ? "GenPept" : recordText.startsWith("LOCUS") ? "GenBank/DDBJ" : "GenBank",
     accession,
     title: normalizeHeaderValue(fields.get("DEFINITION") || accession),
-    organism: normalizeHeaderValue(fields.get("SOURCE") || ""),
+    organism: normalizeHeaderValue(fields.get("ORGANISM") || fields.get("SOURCE") || ""),
     molecule: isProtein ? "protein" : locusParts.includes("RNA") ? "RNA" : locusParts.includes("DNA") ? "DNA" : "",
     topology: locusParts.includes("circular") ? "circular" : locusParts.includes("linear") ? "linear" : "",
     sequence,
@@ -326,6 +326,7 @@ function parseEmblRecord(recordText) {
   const sequence = cleanSequence(recordText.match(/\nSQ\s+.*\n([\s\S]*?)(?:\n\/\/|$)/)?.[1] ?? "");
   return makeParsedRecord({
     format: "EMBL",
+    sequenceVersion: idLine.match(/;\s*SV (\d+)\s*;/iu)?.[1],
     accession,
     title: definition || accession,
     organism,
@@ -390,7 +391,7 @@ function parseUniprotRecord(recordText) {
   });
 }
 
-function makeParsedRecord({ format, accession, title, organism, molecule, topology, sequence, features, sourceRegion }) {
+function makeParsedRecord({ format, accession, title, organism, molecule, topology, sequence, features, sourceRegion, sequenceVersion }) {
   const warnings = sequence ? [] : [`${accession}: no sequence section was found.`];
   const normalizedFeatures = features.map((feature, index) => {
     const parsedLocation = parseInsdcLocation(feature.locationLines.join(""));
@@ -425,6 +426,7 @@ function makeParsedRecord({ format, accession, title, organism, molecule, topolo
     topology,
     sequence,
     ...(sourceRegion ? { sourceRegion } : {}),
+    ...(sequenceVersion ? { sequenceVersion } : {}),
     features: normalizedFeatures,
     warnings
   };

@@ -183,13 +183,13 @@ function recordsFromInput(input, warnings, options = {}) {
   const biologicalRecordInput = parseBiologicalRecordInput(input, options);
   const dnaFlatfileRecords = flatfileRecordsToGenomeFigureRecords(biologicalRecordInput.records);
 
-  if (dnaFlatfileRecords.length > 0) {
-    warnings.push(...biologicalRecordInput.warnings);
-    return dnaFlatfileRecords;
+  warnings.push(...biologicalRecordInput.warnings);
+  for (const record of biologicalRecordInput.records) {
+    if (record.molecule === "protein") warnings.push(`${record.accession || record.title}: skipped protein record in the nucleotide figure.`);
   }
-  if (biologicalRecordInput.records.length > 0 || biologicalRecordInput.warnings.length > 0) {
-    warnings.push(...biologicalRecordInput.warnings);
-    return [];
+  if (biologicalRecordInput.records.length || warnings.length) return dnaFlatfileRecords;
+  if (options.inputFormat && !["sequence", "auto"].includes(options.inputFormat)) {
+    throw new Error(`No nucleotide records could be read as ${options.inputFormat}. Check the selected format and matching sequence input.`);
   }
 
   return parseSequenceInput(input, "sequence").map((record) => cleanSequenceRecord(record, warnings));
@@ -206,7 +206,7 @@ export function makeGcPlot(sequence, options = {}) {
     const chunk = circular && end - start < windowSize
       ? sequence.slice(start) + sequence.slice(0, windowSize - (length - start))
       : sequence.slice(start, end);
-    const informative = chunk.replace(/[^ACGT]/g, "");
+    const informative = chunk.replace(/[^ACGTU]/g, "");
     const gc = informative.length
       ? (informative.match(/[GC]/g)?.length ?? 0) / informative.length
       : 0;
@@ -247,7 +247,7 @@ export function makeGcSkewPlot(sequence, options = {}) {
 function makePlotTracks(sequence, options = {}) {
   const windowSize = normalizedPlotWindowSize(sequence.length, options);
   const circular = options.circular === true;
-  const informative = sequence.replace(/[^ACGT]/g, "");
+  const informative = sequence.replace(/[^ACGTU]/g, "");
   const sequenceAverageGc = informative.length
     ? (informative.match(/[GC]/g)?.length ?? 0) / informative.length
     : 0;
@@ -397,7 +397,7 @@ export function projectGenomeFigureRecords(records, options = {}) {
       aggregatePlot.windowSize = plot.windowSize;
       if (plot.id === "gc") {
         const previousWeight = Number(aggregatePlot.sequenceAverageWeight || 0);
-        const nextWeight = Number(plot.sequenceAverageWeight || record.length || 0);
+        const nextWeight = Number(plot.sequenceAverageWeight ?? record.length ?? 0);
         const weightedTotal = Number(aggregatePlot.sequenceAverage || 0) * previousWeight
           + Number(plot.sequenceAverage || 0) * nextWeight;
         aggregatePlot.sequenceAverageWeight = previousWeight + nextWeight;

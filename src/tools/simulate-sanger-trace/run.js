@@ -11,7 +11,8 @@ export async function runSimulateSangerTrace(input, options = {}, context = {}) 
   if (!['interactive-trace', 'svg-trace', 'trace-json', 'ab1', 'scf', 'tsv', 'fasta', 'fastq', 'template-fasta', 'report'].includes(format)) throw new Error('Choose a supported output format.');
   context.throwIfCancelled?.();
   const runOptions = { ...options, outputFormat: format };
-  const simulation = ['report', 'template-fasta'].includes(format)
+  const requested = new Set(Array.isArray(options.requestedOutputStreams) ? options.requestedOutputStreams : []);
+  const simulation = !requested.has("traceJson") && ['report', 'template-fasta'].includes(format)
     ? { ...prepareSangerSimulation(input, runOptions), seed: resolveRandom(options).seed }
     : await simulateSangerTrace(input, runOptions, context);
   const { trace, templates, settings, seed, rows, readLength } = simulation;
@@ -72,6 +73,10 @@ export async function runSimulateSangerTrace(input, options = {}, context = {}) 
     filename = 'simulated-sanger-templates.fasta'; mimeType = 'text/x-fasta';
     streams.templates = { kind: 'sequence-records', alphabet: 'dna-rna', records: templates.map(t => ({ title: `${t.id} ${t.title}`, sequence: t.sequence })) };
   } else streams.report = makeTextStream(report);
+  if (requested.has("traceJson") && !streams.traceJson) {
+    streams.traceJson = makeTextStream(JSON.stringify(trace, null, 2), "application/json");
+  }
+  if (requested.has("report") && !streams.report) streams.report = makeTextStream(report);
   context.throwIfCancelled?.(); context.reportProgress?.({ phase: 'Finished', progress: 1 });
   return makeToolResult({ output, download: { filename, mimeType }, downloads, visual, streams,
     warnings: simulation.warnings, charactersRemoved: simulation.charactersRemoved,

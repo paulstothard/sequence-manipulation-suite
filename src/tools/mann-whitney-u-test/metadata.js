@@ -4,6 +4,7 @@ export const mannWhitneyUTestMetadata = {
   id: "mann-whitney-u-test",
   name: "Mann-Whitney U Test",
   category: "Statistics",
+  inputRecordUnit: "row",
   tags: ["table", "CSV", "TSV", "Excel", "statistics"],
   summary: "Compare two independent groups using a rank-based Mann-Whitney U test.",
   inputType: "CSV, TSV, or Excel table",

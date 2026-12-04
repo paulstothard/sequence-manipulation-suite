@@ -7,16 +7,17 @@ export const sankeyPlotMetadata = {
   category: "Plots",
   tags: ["table", "CSV", "TSV", "Excel", "plot"],
   summary: "Draw a Sankey-style flow diagram from source, target, and value columns.",
+  whenToUse: "Compare the weights of directed flows between named stages in an acyclic table.",
   inputType: "CSV, TSV, or Excel table",
   outputType: "Sankey plot or flow table",
   runInWorker: true,
   workerModule: "../tools/sankey-plot/run.js",
   workerExport: "runSankeyPlot",
   workflow: {
-    inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
+    inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }, { id: "table", kind: "table" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
-      { id: "flowTable", kind: "table", schema: "sankey-flows", columns: sankeyFlowColumns },
+      { id: "primary", kind: "text", label: "Selected plot or flow table" },
+      { id: "flowTable", kind: "table", label: "Flow table", outputFormat: "flow-tsv", schema: "sankey-flows", columns: sankeyFlowColumns },
       { id: "warnings", kind: "warnings" }
     ]
   },
@@ -43,7 +44,7 @@ export const sankeyPlotMetadata = {
         { id: "targetColumn", type: "text", label: "Target column", defaultValue: "target", suggestionsFrom: "table-columns" },
         { id: "valueColumn", type: "text", label: "Value column", defaultValue: "reads_million", suggestionsFrom: "table-numeric-columns" },
         { id: "valueUnit", type: "text", label: "Value unit (optional)", defaultValue: "", help: "Use a unit such as reads, million reads, or samples when the column name does not make it clear." },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "Read assignment flow" }
+        { id: "title", type: "text", label: "Plot title", defaultValue: "", placeholder: "Automatic" }
       ]
     },
     makePublicationPlotGroup({ x: false, y: false, grid: false }),
@@ -64,6 +65,7 @@ export const sankeyPlotMetadata = {
       collapsible: true,
       collapsed: true,
       options: [
+        { type: "note", text: "Accepts up to 2,000,000 characters, 20,000 data rows, 64 columns and 250,000 cells including the header. Titles are limited to 240 characters and units to 120 characters. Node labels are limited to 120 characters; graphs must be acyclic with at most 8 flow stages. Figures above 20,000 SVG units high are rejected. Invalid or nonpositive weights are skipped; repeated source-target pairs are summed. Node size uses the larger of displayed incoming/outgoing totals; color identifies the source node and may repeat. Widths use one common weight scale." },
         {
           id: "maxFlows",
           type: "number",

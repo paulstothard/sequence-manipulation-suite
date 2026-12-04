@@ -13,6 +13,17 @@ export function installStructureZoomInput(host, viewer, onZoom) {
     onZoom();
     viewer.zoom(factor);
   };
+  let wheelFrame = null;
+  let wheelExponent = 0;
+  const flushWheel = () => {
+    if (wheelFrame === null) return;
+    window.cancelAnimationFrame(wheelFrame);
+    wheelFrame = null;
+    // 3Dmol applies its own camera limits. Keep the submitted factor finite.
+    const factor = 2 ** Math.max(-1022, Math.min(1023, wheelExponent));
+    wheelExponent = 0;
+    viewer.zoom(factor);
+  };
   host.addEventListener('wheel', event => {
     // Block 3Dmol's second interpretation, including horizontal-only input.
     // The outer Showcase guard still owns whether scroll zoom is enabled.
@@ -20,12 +31,20 @@ export function installStructureZoomInput(host, viewer, onZoom) {
     const factor = viewerWheelZoomFactor(event);
     if (factor === 1) return;
     event.preventDefault();
-    if (gestureScale === null && !touching) zoom(factor);
+    if (gestureScale !== null || touching) return;
+    onZoom();
+    const exponent = Math.log2(factor);
+    // Apply a direction reversal in order so that 3Dmol's zoom limits still
+    // take effect. A same-direction wheel burst needs only one camera redraw.
+    if (wheelExponent * exponent < 0) flushWheel();
+    wheelExponent += exponent;
+    if (wheelFrame === null) wheelFrame = window.requestAnimationFrame(flushWheel);
   }, options);
 
   // Safari trackpads use cumulative GestureEvent.scale. Touchscreens also emit
   // these events alongside TouchEvents; keep those with 3Dmol's working handler.
   host.addEventListener('touchstart', () => {
+    flushWheel();
     touching = true;
     resetGesture();
   }, { ...options, passive: true });
@@ -34,6 +53,7 @@ export function installStructureZoomInput(host, viewer, onZoom) {
   document.addEventListener('touchcancel', endTouch, { ...options, passive: true });
   host.addEventListener('gesturestart', event => {
     if (touching) return;
+    flushWheel();
     event.preventDefault();
     gestureScale = Number.isFinite(event.scale) && event.scale > 0 ? event.scale : 1;
     onZoom();
@@ -50,5 +70,9 @@ export function installStructureZoomInput(host, viewer, onZoom) {
     resetGesture();
   }, options);
   window.addEventListener('blur', () => { touching = false; resetGesture(); }, { signal: controller.signal });
-  return () => { controller.abort(); resetGesture(); };
+  return () => {
+    controller.abort();
+    if (wheelFrame !== null) window.cancelAnimationFrame(wheelFrame);
+    resetGesture();
+  };
 }

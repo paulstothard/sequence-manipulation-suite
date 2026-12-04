@@ -60,6 +60,16 @@ function svgElement(name, attributes = {}, text = "") {
   return element;
 }
 
+// Number ambiguous collections by displayed position, without changing source identity.
+export function proteinFigureRecordChoices(records) {
+  const labels = records.map((record, index) => record.accession || record.title || `Protein ${index + 1}`);
+  const ambiguous = new Set(labels).size !== labels.length;
+  return labels.map((label, index) => ({
+    value: String(index),
+    label: ambiguous ? `${index + 1}. ${label}` : label
+  }));
+}
+
 function makeTextMeasurer() {
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d");
@@ -718,7 +728,7 @@ export function renderProteinSequenceFigure(container, figure) {
   if (records.length > 1) {
     const recordChoice = makeSelect(
       "Protein",
-      records.map((record, index) => ({ value: String(index), label: record.accession || record.title })),
+      proteinFigureRecordChoices(records),
       "0",
       (value) => {
         state.recordIndex = Number(value) || 0;

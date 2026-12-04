@@ -1,6 +1,6 @@
 import { isolateSvgStyles } from "./svg-style-scope.js";
 import "../vendor/d3/d3.min.js";
-import { fCdf, twoTailedPValue } from "./hypothesis-tests.js";
+import { fRightTailPValue, twoTailedPValue } from "./hypothesis-tests.js";
 import { escapeXml } from "./plot-renderer.js";
 import {
   annotatePointCrowding,
@@ -14,8 +14,8 @@ import {
   publicationSvgAttributes,
   SMS3_PLOT_THEME
 } from "./publication-plot-style.js";
-import { parseStatisticsNumber } from "./statistics-utils.js";
-import { findColumn, parseColumnList, parseDelimitedTable } from "./table.js";
+import { isNumericStatisticsColumn, parseStatisticsNumber } from "./statistics-utils.js";
+import { distinctColumnLabels, escapeDelimitedValue, findColumnByLabel, parseColumnList, parseDelimitedTable } from "./table.js";
 
 export const multipleLinearRegressionModelColumns = [
   { id: "model", label: "Model", type: "string" },
@@ -57,7 +57,17 @@ function getD3() {
 }
 
 function round(value, digits = 6) {
-  return Number.isFinite(value) ? Number(value.toFixed(digits)) : "";
+  if (!Number.isFinite(value)) return "";
+  return value !== 0 && Math.abs(value) < 10 ** -digits
+    ? Number(value.toPrecision(digits)) : Number(value.toFixed(digits));
+}
+
+function finiteOrMissing(value) {
+  return Number.isFinite(value) ? value : "";
+}
+
+function reportNumber(value, digits = 6) {
+  return Number.isFinite(value) ? String(round(value, digits)) : "n/a";
 }
 
 function mean(values) {
@@ -66,8 +76,8 @@ function mean(values) {
 
 function rowsToTsv(columns, rows) {
   return [
-    columns.map((column) => column.id).join("\t"),
-    ...rows.map((row) => columns.map((column) => String(row[column.id] ?? "").replace(/\t/g, " ")).join("\t"))
+    columns.map((column) => escapeDelimitedValue(column.id, "\t")).join("\t"),
+    ...rows.map((row) => columns.map((column) => escapeDelimitedValue(row[column.id], "\t")).join("\t"))
   ].join("\n");
 }
 
@@ -83,37 +93,31 @@ export function multipleLinearRegressionFitRowsToTsv(rows) {
   return rowsToTsv(multipleLinearRegressionFitColumns, rows);
 }
 
-function invertMatrix(matrix, tolerance = 1e-12) {
-  const size = matrix.length;
-  const working = matrix.map((row, index) => [
-    ...row,
-    ...Array.from({ length: size }, (_, col) => (col === index ? 1 : 0))
-  ]);
-  for (let column = 0; column < size; column += 1) {
-    let pivot = column;
-    for (let row = column + 1; row < size; row += 1) {
-      if (Math.abs(working[row][column]) > Math.abs(working[pivot][column])) {
-        pivot = row;
-      }
-    }
-    if (Math.abs(working[pivot][column]) <= tolerance) {
-      return null;
-    }
-    [working[column], working[pivot]] = [working[pivot], working[column]];
-    const pivotValue = working[column][column];
-    for (let col = 0; col < size * 2; col += 1) {
-      working[column][col] /= pivotValue;
-    }
-    for (let row = 0; row < size; row += 1) {
-      if (row === column) continue;
-      const factor = working[row][column];
-      if (Math.abs(factor) <= tolerance) continue;
-      for (let col = 0; col < size * 2; col += 1) {
-        working[row][col] -= factor * working[column][col];
-      }
-    }
+function dot(left, right) {
+  return left.reduce((sum, value, i) => sum + value * right[i], 0);
+}
+
+function solveUnitUpper(matrix, rhs) {
+  const result = rhs.slice();
+  for (let i = result.length - 1; i >= 0; i--) {
+    for (let j = i + 1; j < result.length; j++) result[i] -= matrix[i][j] * result[j];
   }
-  return working.map((row) => row.slice(size));
+  return result;
+}
+
+function unitExponent(values) {
+  const maximum = values.reduce((largest, value) => Math.max(largest, Math.abs(value)), 0);
+  return maximum ? Math.min(1023, Math.floor(Math.log2(maximum))) : 0;
+}
+
+function restoreUnits(value, exponent) {
+  // Keep each factor representable, even for opposite extreme units.
+  while (exponent < -1022 || exponent > 1023) {
+    const part = Math.max(-1022, Math.min(1023, exponent));
+    value *= 2 ** part;
+    exponent -= part;
+  }
+  return value * 2 ** exponent;
 }
 
 function fitOls(design, response) {
@@ -131,28 +135,43 @@ function fitOls(design, response) {
     i === 0 ? (j === 0 ? 1 : -centers[j] / scales[j]) : (i === j ? 1 / scales[j] : 0)));
   const coefficients = transform.map(row => row.reduce((sum, value, j) => sum + value * fit.coefficients[j], 0));
   coefficients[0] += responseCenter;
-  const intermediate = transform.map(row => fit.xtxInverse[0].map((_, j) => row.reduce((sum, value, k) => sum + value * fit.xtxInverse[k][j], 0)));
-  const xtxInverse = intermediate.map(row => transform.map(t => row.reduce((sum, value, j) => sum + value * t[j], 0)));
-  const fitted = normalized.map(row => responseCenter + row.reduce((sum, value, j) => sum + value * fit.coefficients[j], 0));
-  return {coefficients, xtxInverse, fitted};
+  const errorFactors = transform.map(row => Math.hypot(...fit.errorBasis.map(column => dot(row, column))));
+  const fitted = fit.fitted.map(value => responseCenter + value);
+  return { coefficients, errorFactors, fitted };
 }
 
 function fitNormalizedOls(design, response) {
-  const columnCount = design[0]?.length ?? 0;
-  const xtx = Array.from({ length: columnCount }, () => Array(columnCount).fill(0));
-  const xty = Array(columnCount).fill(0);
-  for (let row = 0; row < design.length; row += 1) {
-    for (let i = 0; i < columnCount; i += 1) {
-      xty[i] += design[row][i] * response[row];
-      for (let j = 0; j < columnCount; j += 1) {
-        xtx[i][j] += design[row][i] * design[row][j];
+  // Reorthogonalized QR with unnormalized basis vectors. Forming X'X would
+  // square the condition number and can reject distinct predictors as singular.
+  const width = design[0].length;
+  const basis = [];
+  const normSquared = [];
+  const upper = Array.from({length: width}, () => Array(width).fill(0));
+  const rankTolerance = Number.EPSILON * Math.max(design.length, width);
+  for (let j = 0; j < width; j++) {
+    const column = design.map(row => row[j]);
+    const originalNorm = Math.sqrt(dot(column, column));
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < j; i++) {
+        const projection = dot(basis[i], column) / normSquared[i];
+        upper[i][j] += projection;
+        for (let k = 0; k < column.length; k++) column[k] -= projection * basis[i][k];
       }
     }
+    const squared = dot(column, column);
+    if (Math.sqrt(squared) <= rankTolerance * originalNorm) return null;
+    basis.push(column);
+    normSquared.push(squared);
   }
-  const xtxInverse = invertMatrix(xtx);
-  if (!xtxInverse) return null;
-  const coefficients = xtxInverse.map((row) => row.reduce((sum, value, index) => sum + value * xty[index], 0));
-  return { coefficients, xtxInverse };
+  const projections = basis.map((column, j) => dot(column, response) / normSquared[j]);
+  const coefficients = solveUnitUpper(upper, projections);
+  const fitted = response.map((_, i) => basis.reduce((sum, column, j) => sum + column[i] * projections[j], 0));
+  const errorBasis = normSquared.map((squared, j) => {
+    const rhs = Array(width).fill(0);
+    rhs[j] = 1 / Math.sqrt(squared);
+    return solveUnitUpper(upper, rhs);
+  });
+  return { coefficients, fitted, errorBasis };
 }
 
 function extent(values) {
@@ -214,14 +233,15 @@ function renderMultipleRegressionResidualSvgUnscoped(result, options = {}) {
       `<style>${publicationPlotCss(emptyStyle)}</style>`,
       `<rect width="900" height="300" fill="${SMS3_PLOT_THEME.surface}"/>`,
       `<text class="title" x="34" y="42">${escapeXml(title)}</text>`,
-      '<text class="note" x="34" y="86">No complete rows were available for residual plotting.</text>',
+      '<text class="note" x="34" y="86">No fitted residuals were available.</text>',
       "</svg>"
     ].join("");
   }
   const style = makePublicationPlotStyle(width, height);
   const [xMin, xMax] = extent(rows.map((row) => row.fitted));
   const [rawYMin, rawYMax] = extent(rows.map((row) => row.residual));
-  const yMaxAbs = Math.max(Math.abs(rawYMin), Math.abs(rawYMax), 1);
+  const residualMagnitude = Math.max(Math.abs(rawYMin), Math.abs(rawYMax));
+  const yMaxAbs = residualMagnitude > 0 ? residualMagnitude : 1;
   const yMin = -yMaxAbs * 1.08;
   const yMax = yMaxAbs * 1.08;
   const xTicks = makeTicks(xMin, xMax).filter((tick) => tick >= xMin && tick <= xMax);
@@ -271,23 +291,37 @@ function renderMultipleRegressionResidualSvgUnscoped(result, options = {}) {
   ].join("");
 }
 
+export const regressionDefaultRoles = {
+  responseColumn: "yield_ng",
+  predictorColumns: "input_ng,fragment_kb,gc_percent",
+  labelColumn: "sample_id"
+};
+
+function selectedColumn(columns, name, role) {
+  if (!String(name ?? "").trim()) return null;
+  const column = findColumnByLabel(columns, name);
+  if (!column) throw new Error(`${role} column "${name}" was not found. Choose an available column or leave the field blank for automatic selection.`);
+  return column;
+}
+
 export function calculateMultipleLinearRegression(input, options = {}) {
   const table = parseDelimitedTable(input, {
     delimiter: options.delimiter ?? "auto",
     hasHeader: options.hasHeader !== false
   });
   const warnings = [...table.warnings];
-  const numericColumns = table.columns.filter((column) => column.type === "number");
-  const responseColumn =
-    findColumn(table.columns, options.responseColumn) ??
-    findColumn(table.columns, "response") ??
-    numericColumns[numericColumns.length - 1];
-  const requestedPredictors = parseColumnList(options.predictorColumns);
-  const requestedPredictorColumns = requestedPredictors.map((name) => findColumn(table.columns, name));
-  const rawPredictorColumns = requestedPredictors.length > 0
-    ? requestedPredictorColumns.filter(Boolean)
-    : numericColumns.filter((column) => column.id !== responseColumn?.id).slice(0, 6);
-  const predictorColumns = [];
+  const numericColumns = table.columns.filter(column => isNumericStatisticsColumn(table.rows, column.id));
+  const preferred = (key) => options[key] == null ? findColumnByLabel(table.columns, regressionDefaultRoles[key]) : null;
+  const responseColumn = selectedColumn(table.columns, options.responseColumn, "Response")
+    ?? preferred("responseColumn") ?? findColumnByLabel(table.columns, "response") ?? numericColumns.at(-1);
+  const labelColumn = selectedColumn(table.columns, options.labelColumn, "Label") ?? preferred("labelColumn") ?? table.columns[0];
+  const presetPredictors = parseColumnList(regressionDefaultRoles.predictorColumns);
+  const usePreset = options.predictorColumns == null && presetPredictors.every(name => findColumnByLabel(table.columns, name));
+  const requestedPredictors = usePreset ? presetPredictors : parseColumnList(options.predictorColumns);
+  const rawPredictorColumns = requestedPredictors.length
+    ? requestedPredictors.map(name => selectedColumn(table.columns, name, "Predictor"))
+    : numericColumns.filter(column => column.id !== responseColumn?.id).slice(0, 6);
+  const uniquePredictors = [];
   const seenPredictorIds = new Set();
   for (const column of rawPredictorColumns) {
     if (column.id === responseColumn?.id) {
@@ -299,12 +333,9 @@ export function calculateMultipleLinearRegression(input, options = {}) {
       continue;
     }
     seenPredictorIds.add(column.id);
-    predictorColumns.push(column);
+    uniquePredictors.push(column);
   }
-  const labelColumn = findColumn(table.columns, options.labelColumn) ?? table.columns[0] ?? null;
-  if (requestedPredictors.length > 0 && requestedPredictorColumns.some((column) => !column)) {
-    warnings.push("One or more requested predictor columns could not be found.");
-  }
+  const predictorColumns = distinctColumnLabels(uniquePredictors);
   if (!responseColumn || predictorColumns.length === 0) {
     warnings.push("A numeric response column and at least one numeric predictor column are required.");
     return { table, rows: [], coefficientRows: [], fitRows: [], warnings, report: makeMultipleLinearRegressionReport({ rows: [], coefficientRows: [], fitRows: [], warnings }), svg: options.outputFormat === "residual-plot-svg" ? renderMultipleRegressionResidualSvg({ fitRows: [] }, options) : "" };
@@ -342,17 +373,24 @@ export function calculateMultipleLinearRegression(input, options = {}) {
     return { table, rows: [], coefficientRows: [], fitRows: [], warnings, report: makeMultipleLinearRegressionReport({ rows: [], coefficientRows: [], fitRows: [], warnings }), svg: options.outputFormat === "residual-plot-svg" ? renderMultipleRegressionResidualSvg({ fitRows: [] }, options) : "" };
   }
 
-  const fit = fitOls(design, response);
+  // Fit and form sums of squares in scaled units. Physical units are restored
+  // only for dimensional results; t, F and R² are invariant to these scales.
+  const xExponents = design[0].map((_, j) => unitExponent(design.map(row => row[j])));
+  const xUnits = xExponents.map(exponent => 2 ** exponent);
+  const yExponent = unitExponent(response);
+  const yUnit = 2 ** yExponent;
+  const scaledResponse = response.map(value => value / yUnit);
+  const fit = fitOls(design.map(row => row.map((value, j) => value / xUnits[j])), scaledResponse);
   if (!fit) {
     warnings.push("The selected predictor columns are collinear or otherwise singular; remove redundant predictors and try again.");
     return { table, rows: [], coefficientRows: [], fitRows: [], warnings, report: makeMultipleLinearRegressionReport({ rows: [], coefficientRows: [], fitRows: [], warnings }), svg: options.outputFormat === "residual-plot-svg" ? renderMultipleRegressionResidualSvg({ fitRows: [] }, options) : "" };
   }
 
   const fittedExact = fit.fitted;
-  const residualExact = response.map((value, index) => value - fittedExact[index]);
-  const yMean = mean(response);
+  const residualExact = scaledResponse.map((value, index) => value - fittedExact[index]);
+  const yMean = mean(scaledResponse);
   const sse = residualExact.reduce((sum, value) => sum + value ** 2, 0);
-  const tss = response.reduce((sum, value) => sum + (value - yMean) ** 2, 0);
+  const tss = scaledResponse.reduce((sum, value) => sum + (value - yMean) ** 2, 0);
   const mse = sse / dfResidual;
   const residualStandardError = Math.sqrt(mse);
   const rSquared = tss > 0 ? 1 - sse / tss : Number.NaN;
@@ -360,31 +398,35 @@ export function calculateMultipleLinearRegression(input, options = {}) {
     ? 1 - (1 - rSquared) * ((response.length - 1) / dfResidual)
     : Number.NaN;
   const dfModel = predictorColumns.length;
-  const ssr = Math.max(0, tss - sse);
+  const ssr = fittedExact.reduce((sum, value) => sum + (value - yMean) ** 2, 0);
   const fStatistic = dfModel > 0 && mse > 0 ? (ssr / dfModel) / mse : Number.NaN;
-  const fPValue = Number.isFinite(fStatistic) ? Math.min(1, Math.max(0, 1 - fCdf(fStatistic, dfModel, dfResidual))) : "";
+  const fPValue = Number.isFinite(fStatistic) ? Math.min(1, Math.max(0, fRightTailPValue(fStatistic, dfModel, dfResidual))) : "";
   const coefficientRows = fit.coefficients.map((estimate, index) => {
-    const se = Math.sqrt(Math.max(0, mse * fit.xtxInverse[index][index]));
+    const se = residualStandardError * fit.errorFactors[index];
     const tStatistic = se > 0 ? estimate / se : Number.NaN;
     const pValue = Number.isFinite(tStatistic) ? twoTailedPValue(tStatistic, dfResidual) : "";
     const significant = typeof pValue === "number" && Number.isFinite(pValue) && pValue < 0.05;
     return {
       term: index === 0 ? "Intercept" : predictorColumns[index - 1].label,
-      estimate: estimate !== 0 && Math.abs(estimate) < 1e-6 ? Number(estimate.toPrecision(6)) : round(estimate),
-      standard_error: round(se),
-      t_statistic: round(tStatistic),
-      p_value: round(pValue, 8),
+      estimate: finiteOrMissing(restoreUnits(estimate, yExponent - xExponents[index])),
+      standard_error: finiteOrMissing(restoreUnits(se, yExponent - xExponents[index])),
+      t_statistic: finiteOrMissing(tStatistic),
+      p_value: finiteOrMissing(pValue),
       df: dfResidual,
-      interpretation: significant ? "Term p value is below 0.05." : "Term p value is not below 0.05."
+      interpretation: !Number.isFinite(pValue) ? "Term p value could not be calculated." : significant ? "Term p value is below 0.05." : "Term p value is not below 0.05."
     };
   });
   const fitRows = response.map((observed, index) => ({
     row_index: sourceRowIndexes[index],
     label: labels[index],
-    observed: round(observed),
-    fitted: round(fittedExact[index]),
-    residual: round(residualExact[index])
+    observed: finiteOrMissing(observed),
+    fitted: finiteOrMissing(fittedExact[index] * yUnit),
+    residual: finiteOrMissing(residualExact[index] * yUnit)
   }));
+  if (coefficientRows.some(row => row.estimate === "" || row.standard_error === "") ||
+      fitRows.some(row => row.fitted === "" || row.residual === "") || !Number.isFinite(residualStandardError * yUnit)) {
+    warnings.push("Some regression results exceed the numeric range in the selected units.");
+  }
   const suitabilityNotes = [
     response.length < 12 ? "Small sample size for a multi-predictor model; inspect residuals and overfitting risk." : "",
     predictorColumns.length > 6 ? "Many predictors can make interpretation unstable without enough rows." : "",
@@ -392,7 +434,9 @@ export function calculateMultipleLinearRegression(input, options = {}) {
   ].filter(Boolean).join(" ");
   if (response.length < 12) warnings.push("Small sample size for a multi-predictor model; inspect residuals and overfitting risk.");
   const modelSignificant = typeof fPValue === "number" && Number.isFinite(fPValue) && fPValue < 0.05;
-  const interpretation = modelSignificant
+  const interpretation = !Number.isFinite(fPValue)
+    ? "The overall model F-test p value could not be calculated."
+    : modelSignificant
     ? "The overall model F-test p value is below 0.05."
     : "The overall model F-test p value is not below 0.05.";
   const rows = [{
@@ -403,11 +447,11 @@ export function calculateMultipleLinearRegression(input, options = {}) {
     predictor_count: predictorColumns.length,
     df_model: dfModel,
     df_residual: dfResidual,
-    r_squared: round(rSquared),
-    adjusted_r_squared: round(adjustedRSquared),
-    residual_standard_error: round(residualStandardError),
-    f_statistic: round(fStatistic),
-    f_p_value: round(fPValue, 8),
+    r_squared: finiteOrMissing(rSquared),
+    adjusted_r_squared: finiteOrMissing(adjustedRSquared),
+    residual_standard_error: finiteOrMissing(residualStandardError * yUnit),
+    f_statistic: finiteOrMissing(fStatistic),
+    f_p_value: finiteOrMissing(fPValue),
     interpretation,
     suitability_notes: suitabilityNotes
   }];
@@ -441,10 +485,10 @@ export function makeMultipleLinearRegressionReport(result) {
     `Response column: ${model.response_column}`,
     `Predictor columns: ${model.predictor_columns}`,
     `Complete rows: ${model.n}`,
-    `R squared: ${model.r_squared}`,
-    `Adjusted R squared: ${model.adjusted_r_squared}`,
-    `Residual standard error: ${model.residual_standard_error} on ${model.df_residual} df`,
-    `Overall F(${model.df_model}, ${model.df_residual}) = ${model.f_statistic}, p = ${model.f_p_value}`,
+    `R squared: ${reportNumber(model.r_squared)}`,
+    `Adjusted R squared: ${reportNumber(model.adjusted_r_squared)}`,
+    `Residual standard error: ${reportNumber(model.residual_standard_error)} on ${model.df_residual} df`,
+    `Overall F(${model.df_model}, ${model.df_residual}) = ${reportNumber(model.f_statistic)}, p = ${reportNumber(model.f_p_value, 8)}`,
     model.interpretation,
     `Suitability notes: ${model.suitability_notes}`,
     "Method note: ordinary least squares is fit with an intercept. Rows with missing or nonnumeric selected values are excluded before fitting."

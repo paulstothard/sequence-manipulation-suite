@@ -507,6 +507,11 @@ function renderShowcaseViewer(preview, viewer, context) {
   } else if (showcaseViewer?.layout === "circular") {
     context.renderCircularDnaViewer?.(preview, showcaseViewer, viewerOptions);
   } else {
+    if (showcaseViewer.records?.some(recordHasVariantSites)) {
+      // Keep bases legible beside the inspector. Wide previews retain the usual context.
+      viewerOptions.initialRangeForPlotWidth = (record, width) =>
+        chooseShowcaseFocusRange(record, Math.max(10, Math.min(48, Math.floor(width / 12))));
+    }
     context.renderDnaViewer?.(preview, showcaseViewer, viewerOptions);
   }
 }

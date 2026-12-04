@@ -124,9 +124,18 @@ export function createReferencePageController({
         tr.dataset.referenceRow = "";
         tr.dataset.searchText = row.join(" ").toLowerCase();
       }
-      for (const cell of row) {
+      for (const [index, cell] of row.entries()) {
         const td = document.createElement("td");
-        td.textContent = cell;
+        if (topic.linkColumns?.includes(topic.columns[index]) && /^https?:\/\//i.test(cell)) {
+          const link = document.createElement("a");
+          link.href = cell;
+          link.textContent = cell;
+          link.target = "_blank";
+          link.rel = "noreferrer";
+          td.append(link);
+        } else {
+          td.textContent = cell;
+        }
         tr.append(td);
       }
       tbody.append(tr);

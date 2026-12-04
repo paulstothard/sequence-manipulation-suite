@@ -4,12 +4,6 @@ import {
 } from "../../core/genomic-interval-operations.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
-const OUTPUT_FORMATS = new Set(["interval-table", "bed", "summary-report"]);
-
-function normalizeOutputFormat(value) {
-  return OUTPUT_FORMATS.has(value) ? value : "interval-table";
-}
-
 function selectedOutput(result, outputFormat) {
   if (outputFormat === "bed") return result.bed;
   if (outputFormat === "summary-report") return result.report;
@@ -54,15 +48,18 @@ function selectedStreams(result, outputFormat) {
 export async function runGenomicIntervalOperations(input, options = {}, context = {}) {
   context.reportProgress?.({ phase: "starting", progress: 0.02 });
   context.throwIfCancelled?.();
-  const outputFormat = normalizeOutputFormat(options.outputFormat);
-  const result = await runGenomicIntervalOperationsCore(input, { ...options, outputFormat }, context);
+  const result = await runGenomicIntervalOperationsCore(input, options, context);
+  const outputFormat = result.options.outputFormat;
   context.reportProgress?.({ phase: "finished", progress: 1 });
 
   return makeToolResult({
     output: selectedOutput(result, outputFormat),
     download: downloadMetadata(outputFormat),
     warnings: result.warnings,
+    notes: result.notes,
     recordsProcessed: result.recordsProcessed,
+    basesProcessed: result.recordsProcessed,
+    processedUnitLabel: "interval",
     streams: selectedStreams(result, outputFormat),
     optionsUsed: {
       ...result.options,

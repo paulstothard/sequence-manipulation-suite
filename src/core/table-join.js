@@ -1,13 +1,46 @@
 import {
+  detectDelimiter,
   exportDelimitedTable,
-  findColumn,
+  findColumnByLabel,
   parseColumnList,
   parseDelimitedTable
 } from "./table.js";
 
-function splitTableInputs(input, separator) {
+function splitTableInputs(input, separator, delimiterChoice) {
   const lines = String(input ?? "").replace(/\r\n?/g, "\n").split("\n");
-  const splitIndex = lines.findIndex((line) => line.trim() === separator);
+  const firstMarker = lines.findIndex((line) => line.trim() === separator);
+  // Detect from the left prefix, so a differently delimited right table cannot
+  // change which left-table quotes protect a marker-looking cell line.
+  const leftPrefix = lines.slice(0, firstMarker < 0 ? lines.length : firstMarker).join("\n");
+  const delimiter = delimiterChoice === "auto"
+    ? detectDelimiter(leftPrefix).delimiter
+    : ({ tab: "\t", comma: ",", semicolon: ";", pipe: "|" }[delimiterChoice] ?? "\t");
+  let inQuotes = false;
+  let atFieldStart = true;
+  let splitIndex = -1;
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex];
+    if (!inQuotes && line.trim() === separator) {
+      splitIndex = lineIndex;
+      break;
+    }
+    // Locate only the table boundary. The shared table parser remains
+    // responsible for cell decoding, malformed-input diagnostics and limits.
+    for (let index = 0; index < line.length; index += 1) {
+      const character = line[index];
+      if (character === '"') {
+        if (inQuotes && line[index + 1] === '"') index += 1;
+        else if (inQuotes) inQuotes = false;
+        else if (atFieldStart) inQuotes = true;
+        atFieldStart = false;
+      } else if (!inQuotes && character === delimiter) {
+        atFieldStart = true;
+      } else {
+        atFieldStart = false;
+      }
+    }
+    if (!inQuotes) atFieldStart = true;
+  }
   if (splitIndex === -1) {
     return {
       leftText: String(input ?? ""),
@@ -39,17 +72,11 @@ function normalizeColumnId(label, usedIds) {
 }
 
 function resolveKeyColumns(columns, value, side, warnings) {
-  const names = parseColumnList(value);
-  const resolved = [];
-  for (const name of names) {
-    const column = findColumn(columns, name);
-    if (column) {
-      resolved.push(column);
-    } else {
-      warnings.push(`${side} key column "${name}" was not found.`);
-    }
-  }
-  return resolved;
+  return parseColumnList(value).map(name => {
+    const column = findColumnByLabel(columns, name);
+    if (!column) warnings.push(`${side} key column "${name}" was not found.`);
+    return column;
+  });
 }
 
 function makeKey(row, columns, caseSensitive) {
@@ -92,9 +119,15 @@ function addOutputColumns(leftColumns, rightColumns, leftKeyColumns, rightKeyCol
     }
   }
   for (const column of leftColumns) {
+    let label = column.label;
+    let suffix = 2;
+    while (usedLabels.has(label.toLowerCase())) {
+      label = `${column.label}_${suffix}`;
+      suffix += 1;
+    }
     const output = {
-      id: normalizeColumnId(column.label, usedIds),
-      label: column.label,
+      id: normalizeColumnId(label, usedIds),
+      label,
       type: column.type ?? "string"
     };
     outputColumns.push(output);
@@ -148,8 +181,8 @@ function combineRows(leftRow, rightRow, mappings) {
 
 export function joinTables(input, options = {}) {
   const separator = String(options.separator ?? "---").trim() || "---";
-  const split = splitTableInputs(input, separator);
   const delimiter = options.delimiter ?? "auto";
+  const split = splitTableInputs(input, separator, delimiter);
   const left = parseDelimitedTable(split.leftText, {
     delimiter,
     hasHeader: options.hasHeader !== false
@@ -163,10 +196,19 @@ export function joinTables(input, options = {}) {
   const rightKeyColumns = resolveKeyColumns(right.columns, options.rightKeyColumns ?? options.leftKeyColumns ?? "sample_id", "Right", warnings);
   const joinType = ["inner", "left", "full"].includes(options.joinType) ? options.joinType : "inner";
   const caseSensitive = options.caseSensitive === true;
-  const pairedKeyCount = Math.min(leftKeyColumns.length, rightKeyColumns.length);
-  const activeLeftKeyColumns = leftKeyColumns.slice(0, pairedKeyCount);
-  const activeRightKeyColumns = rightKeyColumns.slice(0, pairedKeyCount);
-  if (pairedKeyCount === 0) {
+  if (leftKeyColumns.length !== rightKeyColumns.length) {
+    warnings.push("The left and right join key lists have different lengths; matching uses complete key pairs in their selected positions.");
+  }
+  const activeLeftKeyColumns = [];
+  const activeRightKeyColumns = [];
+  for (const [index, leftKey] of leftKeyColumns.entries()) {
+    const rightKey = rightKeyColumns[index];
+    if (leftKey && rightKey) {
+      activeLeftKeyColumns.push(leftKey);
+      activeRightKeyColumns.push(rightKey);
+    }
+  }
+  if (activeLeftKeyColumns.length === 0) {
     warnings.push("No complete join key was available; no rows were joined.");
     return {
       left,
@@ -185,9 +227,6 @@ export function joinTables(input, options = {}) {
       ].join("\n"),
       warnings
     };
-  }
-  if (leftKeyColumns.length !== rightKeyColumns.length) {
-    warnings.push("The left and right join key lists have different lengths; matching uses the paired keys that were found.");
   }
   const leftRowsWithIncompleteKeys = left.rows.filter((row) => makeKey(row, activeLeftKeyColumns, caseSensitive) === null).length;
   const rightRowsWithIncompleteKeys = right.rows.filter((row) => makeKey(row, activeRightKeyColumns, caseSensitive) === null).length;

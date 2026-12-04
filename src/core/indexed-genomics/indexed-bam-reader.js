@@ -1,24 +1,20 @@
+import { SAM_HARD_LIMITS, SamResourceLimitError, checkSamFileSize, checkSamTextSize, checkSamCancelled } from "../sam-summary-limits.js";
+import { requireSamRegionPosition as normalizePositiveInteger, normalizeSamAnalysisOptions } from "../sam-summary-options.js";
 import {
   BamFile,
   BlobFile
 } from "../../vendor/indexed-genomics/indexed-vcf-runtime.bundle.js";
 import { makeBioWasmFallbackWarning } from "../biowasm-runner.js";
-import { canRunBioWasmHtsTools, runSamtoolsIndexedBamRegion } from "./biowasm-hts.js";
-
-function normalizePositiveInteger(value, label) {
-  const parsed = Number.parseInt(String(value ?? "").replace(/,/g, "").trim(), 10);
-  if (!Number.isInteger(parsed) || parsed < 1) {
-    throw new Error(`Indexed BAM region queries require a positive 1-based ${label}.`);
-  }
-  return parsed;
-}
+import { SAMTOOLS_VERSION, canRunBioWasmHtsTools, runSamtoolsIndexedBamRegion } from "./biowasm-hts.js";
 
 function qualityString(record) {
   const quality = record.qual;
   if (!quality || quality.length === 0) {
     return "*";
   }
-  return Array.from(quality, (score) => String.fromCharCode(Math.max(0, Math.min(93, score)) + 33)).join("");
+  if (quality.every(score => score === 255)) return "*";
+  if (quality.some(score => !Number.isInteger(score) || score < 0 || score > 93)) throw new Error("Indexed BAM contains invalid or partially unavailable base qualities.");
+  return Array.from(quality, (score) => String.fromCharCode(score + 33)).join("");
 }
 
 function optionalSamTags(record) {
@@ -132,6 +128,7 @@ async function readIndexedBamRegionWithBioWasm(options = {}, context = {}) {
     indexFile,
     region: makeBamRegionString(chromosome, start1, end1)
   }, context);
+  checkSamTextSize(samText);
   const headerText = samHeaderFromText(samText);
   const references = parseSamHeaderReferences(headerText);
   const requestedReference = references.find((reference) => reference.name === chromosome);
@@ -141,14 +138,13 @@ async function readIndexedBamRegionWithBioWasm(options = {}, context = {}) {
   }
 
   const recordCount = countSamAlignmentLines(samText);
-  const warnings = [
-    "Indexed BAM mode summarizes only the requested region, not the entire BAM file."
-  ];
+  const warnings = [];
+  const notes = ["Indexed BAM mode summarizes only the requested region."];
   if (requestedReference?.length && end1 > requestedReference.length) {
     warnings.push(`Requested region ends at ${end1.toLocaleString()}, beyond ${chromosome} length ${requestedReference.length.toLocaleString()} in the BAM header.`);
   }
   if (recordCount === 0) {
-    warnings.push("Indexed BAM query returned no alignment records for the requested region.");
+    notes.push("Indexed BAM query returned no alignment records for the requested region.");
   }
   return {
     samText: String(samText ?? "").trimEnd(),
@@ -156,8 +152,9 @@ async function readIndexedBamRegionWithBioWasm(options = {}, context = {}) {
     recordCount,
     query: { chromosome, start1, end1, start0, end0Exclusive },
     warnings,
+    notes,
     engine: "samtools",
-    engineLabel: "samtools view via vendored BioWasm/Aioli"
+    engineLabel: `samtools view via vendored BioWasm/Aioli (samtools ${SAMTOOLS_VERSION})`
   };
 }
 
@@ -208,20 +205,39 @@ async function readIndexedBamRegionWithJsReader(options = {}, context = {}, init
   const start0 = start1 - 1;
   const end0Exclusive = end1;
   context.reportProgress?.({ phase: "querying-indexed-bam-region", progress: 0.35 });
-  const records = await bam.getRecordsForRange(chromosome, start0, end0Exclusive, { signal: context.signal });
+  const candidates = await bam.getRecordsForRange(chromosome, start0, end0Exclusive, { signal: context.signal });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const lines = records.map((record) => recordToSamLine(record, bam.indexToChr ?? []));
-  const warnings = [
-    ...initialWarnings,
-    "Indexed BAM mode summarizes only the requested region, not the entire BAM file."
-  ];
+  // GMOD may include records ending exactly at the query start. Recheck the
+  // half-open overlap ourselves; zero-reference-span/placed-unmapped records
+  // use the one-base anchor specified for BAM indexing.
+  const records = [];
+  for (const [index, record] of candidates.entries()) {
+    if (index % 2000 === 0) { checkSamCancelled(context); await context.yieldIfNeeded?.(); }
+    const span = record.length_on_ref;
+    if (!Number.isInteger(record.start) || record.start < 0 || !Number.isSafeInteger(span) || span < 0) throw new Error("Indexed BAM contains invalid alignment coordinates.");
+    if (record.start < end0Exclusive && record.start + Math.max(1, span) > start0) {
+      records.push(record);
+      if (records.length > SAM_HARD_LIMITS.alignments) throw new SamResourceLimitError("Indexed BAM alignment count", SAM_HARD_LIMITS.alignments);
+    }
+  }
+  const lines = [];
+  let decodedBytes = new TextEncoder().encode(headerText).byteLength;
+  for (const [index, record] of records.entries()) {
+    if (index % 2000 === 0) { checkSamCancelled(context); await context.yieldIfNeeded?.(); }
+    const line = recordToSamLine(record, bam.indexToChr ?? []);
+    decodedBytes += new TextEncoder().encode(line).byteLength + 1;
+    if (decodedBytes > SAM_HARD_LIMITS.decodedBytes) throw new SamResourceLimitError("Decoded SAM bytes", SAM_HARD_LIMITS.decodedBytes);
+    lines.push(line);
+  }
+  const warnings = [...initialWarnings];
+  const notes = ["Indexed BAM mode summarizes only the requested region."];
   if (requestedReference?.length && end1 > requestedReference.length) {
     warnings.push(`Requested region ends at ${end1.toLocaleString()}, beyond ${chromosome} length ${requestedReference.length.toLocaleString()} in the BAM header.`);
   }
   if (records.length === 0) {
-    warnings.push("Indexed BAM query returned no alignment records for the requested region.");
+    notes.push("Indexed BAM query returned no alignment records for the requested region.");
   }
   return {
     samText: [headerText.trimEnd(), ...lines].filter(Boolean).join("\n"),
@@ -229,16 +245,22 @@ async function readIndexedBamRegionWithJsReader(options = {}, context = {}, init
     recordCount: records.length,
     query: { chromosome, start1, end1, start0, end0Exclusive },
     warnings,
+    notes,
     engine: "gmod",
     engineLabel: "JS indexed BAM fallback"
   };
 }
 
 export async function readIndexedBamRegion(options = {}, context = {}) {
+  options = normalizeSamAnalysisOptions(options);
+  checkSamCancelled(context);
+  checkSamFileSize(options.bamIndexFile);
   if (canRunBioWasmHtsTools()) {
     try {
       return await readIndexedBamRegionWithBioWasm(options, context);
     } catch (error) {
+      if (error.name === "AbortError" || error.name === "SamResourceLimitError" || context.signal?.aborted) throw error;
+      context.throwIfCancelled?.();
       return readIndexedBamRegionWithJsReader(options, context, [
         `Primary indexed BAM backend failed (${error.message}); used the fallback indexed BAM reader.`
       ]);

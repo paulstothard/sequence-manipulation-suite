@@ -1458,7 +1458,7 @@ function renderSingleSangerTraceViewer(container, data, documentActions) {
       if (!Number.isInteger(snapshot.clipStart) || !Number.isInteger(snapshot.clipEnd) || snapshot.clipStart < 1 || snapshot.clipEnd > state.calls.length || snapshot.clipStart > snapshot.clipEnd) throw new Error('Invalid trace clipping coordinates.');
       state.calls.forEach((call,i) => {call.base=snapshot.bases[i];call.edited=call.base!==originalDisplayBase(call);});
       state.clipStart=snapshot.clipStart;state.clipEnd=snapshot.clipEnd;state.selectedIndex=state.clipStart;state.visibleStart=state.clipStart;
-      state.excludeClippedBases=snapshot.excludeClippedBases!==false;
+      state.excludeClippedBases=snapshot.excludeClippedBases;
       state.lowQualityThreshold = Math.max(0, Math.min(93, Number(snapshot.lowQualityThreshold ?? data.lowQualityThreshold ?? 20) || 0));
       state.geneticCode=String(snapshot.geneticCode||data.geneticCode||'1');state.showForwardTranslations=snapshot.showForwardTranslations===true;state.showReverseTranslations=snapshot.showReverseTranslations===true;
       render('Trace edits restored.');
@@ -1511,7 +1511,7 @@ function renderSangerTraceSetViewer(container, data, documentActions) {
   panel.append(header, traceHost, warningBox);
   container.append(panel);
 
-  const traceStates = new Map(data.traceViews.map((trace,index)=>[index,{bases:trace.baseCalls.map(c=>c.base).join(""),clipStart:trace.clipStart??1,clipEnd:trace.clipEnd??trace.baseCalls.length,geneticCode:String(trace.geneticCode||'1'),showForwardTranslations:trace.showForwardTranslations===true,showReverseTranslations:trace.showReverseTranslations===true}]));
+  const traceStates = new Map(data.traceViews.map((trace,index)=>[index,{bases:trace.baseCalls.map(c=>c.base).join(""),clipStart:trace.clipStart??1,clipEnd:trace.clipEnd??trace.baseCalls.length,excludeClippedBases:true,geneticCode:String(trace.geneticCode||'1'),showForwardTranslations:trace.showForwardTranslations===true,showReverseTranslations:trace.showReverseTranslations===true}]));
   let previousIndex = null;
   const renderSelected = () => preserveRenderHeight(traceHost, () => {
     if (previousIndex !== null && traceHost._sms3TraceState) traceStates.set(previousIndex,traceHost._sms3TraceState.read());

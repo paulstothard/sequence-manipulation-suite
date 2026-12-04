@@ -85,7 +85,7 @@ export const biologicalRecordFormatConverterMetadata = {
             { showcase: false, value: "gff3", label: "GFF3-like feature rows" },
             { showcase: false, value: "gff3-bundle", label: "GFF3 + FASTA bundle" },
             { showcase: false, value: "genbank", label: "GenBank flatfile" },
-            { showcase: false, value: "embl", label: "EMBL flatfile" },
+            { showcase: false, value: "embl", label: "EMBL nucleotide flatfile" },
             { showcase: false, value: "ddbj", label: "DDBJ-style flatfile" },
             { showcase: false, value: "bed", label: "BED-like interval rows" },
             { showcase: false, value: "bed-bundle", label: "BED + FASTA bundle" },

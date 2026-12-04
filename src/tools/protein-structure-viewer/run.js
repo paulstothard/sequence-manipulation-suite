@@ -112,8 +112,10 @@ export async function runProteinStructureViewer(input, options = {}, context = {
   if (summary.atomCount > 75000) {
     warnings.push("This is a large structure. Interactive surface rendering may be slow; start without the surface if the browser feels sluggish.");
   }
+  const requested = new Set(Array.isArray(options.requestedOutputStreams) ? options.requestedOutputStreams : []);
+  const wantsViewer = normalized.outputFormat === "interactive-viewer" || requested.has("viewer");
   const viewerWithinLimit = summary.atomCount <= normalized.maxViewerAtoms;
-  if (normalized.outputFormat === "interactive-viewer" && !viewerWithinLimit) {
+  if (wantsViewer && !viewerWithinLimit) {
     warnings.push(`Protein structure viewer was not opened because the selected structure has ${summary.atomCount.toLocaleString()} atom(s), above the ${normalized.maxViewerAtoms.toLocaleString()}-atom limit. Select a model or chain subset, or avoid generated assemblies.`);
   }
   if (summary.omittedAlternateLocationAtomCount > 0) {
@@ -134,9 +136,9 @@ export async function runProteinStructureViewer(input, options = {}, context = {
   const atomTsv = normalized.outputFormat === "atom-tsv"
     ? exportDelimitedTable(proteinStructureAtomColumns, summary.atomRows, "\t")
     : "";
-  const materializeViewer = normalized.outputFormat === "json" || (normalized.outputFormat === "interactive-viewer" && viewerWithinLimit);
+  const materializeViewer = normalized.outputFormat === "json" || (wantsViewer && viewerWithinLimit);
   const viewer = materializeViewer ? makeViewerPayload(input, summary, normalized) : null;
-  const json = normalized.outputFormat === "json" || normalized.outputFormat === "interactive-viewer"
+  const json = normalized.outputFormat === "json"
     ? JSON.stringify(viewer ?? {
         kind: "protein-structure-viewer",
         omitted: true,
@@ -188,7 +190,7 @@ export async function runProteinStructureViewer(input, options = {}, context = {
     streams: {
       report: makeTextStream(report, "text/plain"),
       residues: makeTableStream(proteinStructureResidueColumns, summary.residueRows, "protein-structure-residues"),
-      ...(summary.missingResidueRows.length
+      ...(summary.missingResidueRows.length || requested.has("missingResidues")
         ? {
             missingResidues: makeTableStream(
               proteinStructureMissingResidueColumns,
@@ -197,7 +199,7 @@ export async function runProteinStructureViewer(input, options = {}, context = {
             )
           }
         : {}),
-      ...(summary.biologicalAssemblyRows.length
+      ...(summary.biologicalAssemblyRows.length || requested.has("biologicalAssemblies")
         ? {
             biologicalAssemblies: makeTableStream(
               proteinStructureAssemblyColumns,
@@ -206,7 +208,7 @@ export async function runProteinStructureViewer(input, options = {}, context = {
             )
           }
         : {}),
-      ...(normalized.outputFormat === "atom-tsv"
+      ...(normalized.outputFormat === "atom-tsv" || requested.has("atoms")
         ? { atoms: makeTableStream(proteinStructureAtomColumns, summary.atomRows, "protein-structure-atoms") }
         : {}),
       ...(viewer ? { viewer: { kind: "viewer", viewerType: "protein-structure-viewer", viewer } } : {})

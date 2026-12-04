@@ -1,8 +1,8 @@
 import { createBioWasmCli, requireBioWasmRuntime } from "./biowasm-runner.js";
-import { axisRenderOptions, plotRowsToTsv, renderScatterSvg, stratifiedRowsForSvg } from "./plot-tools.js";
+import { axisRenderOptions, renderScatterSvg, stratifiedRowsForSvg } from "./plot-tools.js";
 import { makePlotAxisLabel } from "./publication-plot-style.js";
-import { isNumericStatisticsColumn, parseStatisticsNumber } from "./statistics-utils.js";
-import { findColumn, parseColumnList, parseDelimitedTable } from "./table.js";
+import { binaryScale, isNumericStatisticsColumn, parseStatisticsNumber, sumAndMean } from "./statistics-utils.js";
+import { exportDelimitedTable, findColumnByLabel, parseColumnList, parseDelimitedTable } from "./table.js";
 import { effectiveToolLimit } from "./tool-limit-policy.js";
 
 export const tsneEmbeddingColumns = [
@@ -22,19 +22,6 @@ const MAX_ROWS_DEFAULT = 500;
 const MAX_ROWS_MAX = 2000;
 const MAX_COLUMNS_DEFAULT = 100;
 const MAX_COLUMNS_MAX = 500;
-
-function mean(values) {
-  return values.reduce((sum, value) => sum + value, 0) / values.length;
-}
-
-function sampleSd(values, valueMean = mean(values)) {
-  if (values.length < 2) return 0;
-  return Math.sqrt(values.reduce((sum, value) => sum + (value - valueMean) ** 2, 0) / (values.length - 1));
-}
-
-function round(value, digits = 6) {
-  return Number.isFinite(value) ? Number(value.toFixed(digits)) : "";
-}
 
 function clampInteger(value, fallback, min, max) {
   const parsed = Number.parseInt(value, 10);
@@ -96,7 +83,7 @@ export function prepareTsneInput(input, options = {}) {
   const warnings = [...table.warnings];
   const requested = parseColumnList(options.numericColumns);
   let columns = requested.length > 0
-    ? requested.map((name) => findColumn(table.columns, name)).filter(Boolean)
+    ? requested.map((name) => findColumnByLabel(table.columns, name)).filter(Boolean)
     : table.columns.filter((column) => isNumericStatisticsColumn(table.rows, column.id));
   if (requested.length > 0 && columns.length !== requested.length) {
     warnings.push("One or more requested numeric columns could not be found.");
@@ -108,8 +95,8 @@ export function prepareTsneInput(input, options = {}) {
     columns = columns.slice(0, maxNumericColumns);
   }
 
-  const labelColumn = findColumn(table.columns, options.labelColumn) ?? table.columns[0] ?? null;
-  const groupColumn = findColumn(table.columns, options.groupColumn);
+  const labelColumn = findColumnByLabel(table.columns, options.labelColumn) ?? table.columns[0] ?? null;
+  const groupColumn = findColumnByLabel(table.columns, options.groupColumn);
   const scaleColumns = options.scaleColumns !== false;
   const completeRows = [];
   let skipped = 0;
@@ -121,8 +108,8 @@ export function prepareTsneInput(input, options = {}) {
       continue;
     }
     completeRows.push({
-      label: cleanTsvField(row[labelColumn?.id] || `Row ${rowIndex + 1}`),
-      group: groupColumn ? cleanTsvField(row[groupColumn.id]) : "Data",
+      label: String(row[labelColumn?.id] || `Row ${rowIndex + 1}`),
+      group: groupColumn ? String(row[groupColumn.id] ?? "") : "Data",
       values
     });
   }
@@ -140,11 +127,16 @@ export function prepareTsneInput(input, options = {}) {
     return { table, columns, rows: [], warnings, sndText: "" };
   }
 
-  const columnValues = columns.map((column, columnIndex) => limitedRows.map((row) => row.values[columnIndex]));
-  const means = columnValues.map((values) => mean(values));
-  const sds = columnValues.map((values, index) => sampleSd(values, means[index]));
-  const usableIndexes = columns.map((column, index) => ({ column, index, sd: sds[index] }))
-    .filter((item) => item.sd > 0 || !scaleColumns);
+  const usableIndexes = columns.map((column, index) => {
+    const values = limitedRows.map(row => row.values[index]);
+    const unit = binaryScale(values);
+    const origin = (values.reduce((a, b) => Math.min(a, b)) / unit + values.reduce((a, b) => Math.max(a, b)) / unit) / 2;
+    const deltas = values.map(value => value / unit - origin);
+    const center = sumAndMean(deltas).mean;
+    const radius = deltas.reduce((max, value) => Math.max(max, Math.abs(value - center)), 0);
+    const sd = radius && radius * Math.sqrt(deltas.reduce((sum, value) => sum + ((value - center) / radius) ** 2, 0) / (values.length - 1));
+    return { column, index, unit, origin, center, sd };
+  }).filter(item => item.sd > 0 || !scaleColumns);
   const dropped = columns.length - usableIndexes.length;
   if (dropped > 0) {
     warnings.push(`Dropped ${dropped} zero-variance numeric column(s) before t-SNE.`);
@@ -157,16 +149,27 @@ export function prepareTsneInput(input, options = {}) {
 
   const preparedRows = limitedRows.map((row) => ({
     label: row.label,
-    group: row.group || "Data",
+    group: row.group,
     values: usableIndexes.map((item) => {
-      const centered = row.values[item.index] - means[item.index];
-      return scaleColumns ? centered / item.sd : centered;
+      const centered = (row.values[item.index] / item.unit - item.origin) - item.center;
+      if (scaleColumns) return centered / item.sd;
+      const value = centered * item.unit;
+      if (!Number.isFinite(value)) throw new Error("Centered t-SNE measurements exceed the numerical range. Enable column scaling or rescale the input.");
+      return value;
     })
   }));
   const header = ["#sample", ...usableColumns.map((column) => cleanTsvField(column.label))].join("\t");
+  const maxMagnitude = preparedRows.reduce((max, row) => row.values.reduce((m, value) => Math.max(m, Math.abs(value)), max), 0);
+  if (maxMagnitude === 0) {
+    warnings.push("All centered t-SNE observations are identical. Provide varying measurements.");
+    return { table, columns: usableColumns, rows: [], warnings, sndText: "", scaleColumns };
+  }
+  // The engine normalizes the whole matrix. A common divisor
+  // preserves relative distances for centered-only data across measurement units.
+  const inputUnit = scaleColumns ? 1 : maxMagnitude;
   const sndText = [
     header,
-    ...preparedRows.map((row) => [row.label, ...row.values.map((value) => String(round(value, 12)))].join("\t"))
+    ...preparedRows.map((row) => [cleanTsvField(row.label) || "row", ...row.values.map((value) => String(value / inputUnit))].join("\t"))
   ].join("\n") + "\n";
   return { table, columns: usableColumns, rows: preparedRows, warnings, sndText, scaleColumns };
 }
@@ -249,12 +252,12 @@ export async function runTsneEmbedding(input, options = {}, context = {}) {
     return {
       label: row.label,
       group: row.group,
-      tsne_1: round(Number.isFinite(callbackX) ? callbackX : stdout?.x),
-      tsne_2: round(Number.isFinite(callbackY) ? callbackY : stdout?.y),
+      tsne_1: Number.isFinite(callbackX) ? callbackX : stdout?.x,
+      tsne_2: Number.isFinite(callbackY) ? callbackY : stdout?.y,
       iteration: latest?.iter ?? "",
-      kl_divergence: Number.isFinite(latest?.error) ? round(latest.error) : ""
+      kl_divergence: Number.isFinite(latest?.error) ? latest.error : ""
     };
-  }).filter((row) => row.tsne_1 !== "" && row.tsne_2 !== "");
+  }).filter((row) => Number.isFinite(row.tsne_1) && Number.isFinite(row.tsne_2));
 
   if (embeddingRows.length !== prepared.rows.length) {
     warnings.push("BioWasm bhtsne returned fewer embedded rows than expected.");
@@ -264,7 +267,7 @@ export async function runTsneEmbedding(input, options = {}, context = {}) {
   }
 
   const pointLimit = clampInteger(options.maxPointsDrawn, 5000, 100, 20000);
-  const plottedRows = stratifiedRowsForSvg(embeddingRows, pointLimit, warnings, "t-SNE", (row) => row.group || "Data");
+  const plottedRows = stratifiedRowsForSvg(embeddingRows, pointLimit, warnings, "t-SNE", (row) => row.group);
   const svgRows = plottedRows.map((row) => ({
     label: row.label,
     group: row.group,
@@ -292,7 +295,7 @@ export async function runTsneEmbedding(input, options = {}, context = {}) {
 }
 
 export function tsneEmbeddingToTsv(rows) {
-  return plotRowsToTsv(tsneEmbeddingColumns, rows);
+  return exportDelimitedTable(tsneEmbeddingColumns.map(column => ({ ...column, label: column.id })), rows, "\t");
 }
 
 export function makeTsneReport(result) {

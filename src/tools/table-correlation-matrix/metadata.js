@@ -4,6 +4,7 @@ export const tableCorrelationMatrixMetadata = {
   id: "table-correlation-matrix",
   name: "Correlation / Covariance Matrix",
   category: "Statistics",
+  inputRecordUnit: "row",
   tags: ["table", "CSV", "TSV", "Excel", "plot", "statistics"],
   summary: "Calculate pairwise Pearson, Spearman, Kendall, and covariance values for numeric table columns.",
   inputType: "CSV, TSV, or Excel table",
@@ -47,10 +48,11 @@ export const tableCorrelationMatrixMetadata = {
           type: "text",
           label: "Numeric columns",
           defaultValue: "",
-          suggestionsFrom: "table-numeric-columns",
+          suggestionsFrom: "table-columns",
+          autofill: false,
           help: "Optional comma-separated column names. Leave blank to compare columns that parse as numeric after blanks, NA, N/A, null, and - are treated as missing. Pairwise calculations use rows where both selected columns have numeric values."
         },
-        { id: "title", type: "text", label: "Heatmap title", defaultValue: "RNA QC pairwise heatmap" }
+        { id: "title", type: "text", label: "Heatmap title", defaultValue: "" }
       ]
     },
     {

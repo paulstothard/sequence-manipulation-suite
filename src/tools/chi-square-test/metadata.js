@@ -80,8 +80,8 @@ export const chiSquareTestMetadata = {
           label: "Format",
           defaultValue: "result-tsv",
           choices: [
-            { showcase: false, value: "result-tsv", label: "Result table" },
-            { showcase: false, value: "expected-tsv", label: "Observed/expected table" },
+            { showcase: false, value: "result-tsv", label: "Result table", resultView: { kind: "table", streamId: "resultTable" } },
+            { showcase: false, value: "expected-tsv", label: "Observed/expected table", resultView: { kind: "table", streamId: "expectedTable" } },
             { showcase: false, value: "report", label: "Summary report" }
           ]
         }

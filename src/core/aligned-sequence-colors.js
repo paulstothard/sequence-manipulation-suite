@@ -79,7 +79,7 @@ export function alignmentColorKeys(scheme, alphabet, settings = {}) {
   else if (scheme === 'hydrophobicity') keys = Object.entries(HYDROPHOBICITY).map(([s,c]) => [s,s,s,c]);
   else if (scheme === 'custom') keys = [...(alphabet === 'protein' ? 'ACDEFGHIKLMNPQRSTVWYBXZJUO*?' : 'ACGTURYSWKMBDHVN?')].map(s => [s,s,s,'#dddddd']);
   else keys = [];
-  return [...keys, ['other','Unshaded','','#ffffff'], ['gap','Gap','-.','#ffffff']].map(([key,label,symbols,color]) => ({key,label,symbols,color}));
+  return [...keys, ['other','Unshaded','','#ffffff'], ['gap','Gap','-.~','#ffffff']].map(([key,label,symbols,color]) => ({key,label,symbols,color}));
 }
 export function alignmentColumnStats(model, rows, start, end, gapPolicy = 'include') {
   const stats = [];

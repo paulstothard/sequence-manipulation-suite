@@ -1,7 +1,10 @@
+import { listName, packItemLists } from "../core/list-overlap.js";
+import { updateSamFileSourceUi } from './sam-file-source-ui.js';
 import {readGraphicFile} from './graphic-input-ui.js';
 import { measureImageText } from './text-table-image-ui.js';
 import { layoutImage, IMAGE_EDITOR_TOOLS } from '../core/text-table-image.js';
 import { workflowInputDisplayText } from "../core/workflow-input-state.js";
+import { packFastaExtractByIdInput } from "../core/fasta-extract-by-id.js";
 import { updateDesignFeatureOptions } from "./design-feature-options-ui.js";
 import { appendHandoffActions } from './external-handoff-ui.js';
 import { createExternalResourcesController } from './external-resources-ui.js';
@@ -91,7 +94,7 @@ import { createAppLayoutController } from "./app-layout-ui.js";
 import { createOutputShellController } from "./output-shell-ui.js";
 import { createToolInputShellController } from "./tool-input-shell-ui.js";
 import { createToolOptionsController } from "./tool-options-ui.js";
-import { createTableInputPreview } from "./table-input-preview-ui.js";
+import { createTableInputPreview, getTableInputPreviewConfig } from "./table-input-preview-ui.js";
 import { createWorkflowBuilderController } from "./workflow-builder-ui.js";
 import {
   formatPcrPrimerDesignSummary,
@@ -142,6 +145,7 @@ const state = {
   workflowRunSummary: null,
   toolRun: null,
   alignmentViewerHistorySession: 0,
+  workspaceLoaded: false,
   workspaceSequences: [],
   workspaceFeatureLayers: [],
   workspaceStorageStatus: "Loading workspace...",
@@ -383,6 +387,7 @@ const workspaceInputSources = createWorkspaceInputSourceController({
   getWorkspaceFeatureLayers: () => state.workspaceFeatureLayers,
   toolRequiresInput,
   isTabbedInputWorkflowTool,
+  isToolInputTableActive: (tool) => Boolean(getTableInputPreviewConfig(tool?.metadata, getOptions())),
   selectTool,
   applyWorkspaceSequenceToToolInput,
   syncToolOptionsForWorkspaceSequences,
@@ -770,8 +775,11 @@ function renderToolList() {
     for (const tool of toolsInCategory) {
       const button = document.createElement("button");
       button.type = "button";
-      button.className =
-        tool === state.selectedTool && state.activeView === "tool" ? "tool-link active" : "tool-link";
+      const isCurrentTool = tool === state.selectedTool && state.activeView === "tool";
+      button.className = isCurrentTool ? "tool-link active" : "tool-link";
+      if (isCurrentTool) {
+        button.setAttribute("aria-current", "page");
+      }
       button.textContent = tool.metadata.name;
       button.dataset.toolId = tool.metadata.id;
       button.addEventListener("click", () => {
@@ -784,16 +792,20 @@ function renderToolList() {
   }
 }
 
+function setCurrentSidebarPage(button, current) {
+  button.classList.toggle("active", current);
+  if (current) button.setAttribute("aria-current", "page");
+  else button.removeAttribute("aria-current");
+}
+
 function renderReferenceList() {
   elements.referenceList.textContent = "";
 
   for (const topic of referenceTopics) {
     const button = document.createElement("button");
     button.type = "button";
-    button.className =
-      topic.id === state.selectedReference && state.activeView === "reference"
-        ? "reference-link active"
-        : "reference-link";
+    button.className = "reference-link";
+    setCurrentSidebarPage(button, topic.id === state.selectedReference && state.activeView === "reference");
     button.textContent = topic.label;
     button.addEventListener("click", () => {
       selectReference(topic.id);
@@ -863,14 +875,11 @@ function renderActiveView() {
   elements.feedbackView.hidden = state.activeView !== "feedback";
   elements.workspaceView.hidden = state.activeView !== "workspace";
   elements.workflowView.hidden = state.activeView !== "workflow";
-  elements.homeLink.classList.toggle("active", state.activeView === "home");
-  elements.showcaseLink.classList.toggle(
-    "active",
-    state.activeView === "reference" && state.selectedReference === SHOWCASE_REFERENCE_ID
-  );
-  elements.feedbackLink.classList.toggle("active", state.activeView === "feedback");
-  elements.workspaceLink.classList.toggle("active", state.activeView === "workspace");
-  elements.workflowLink.classList.toggle("active", state.activeView === "workflow");
+  setCurrentSidebarPage(elements.homeLink, state.activeView === "home");
+  setCurrentSidebarPage(elements.showcaseLink, state.activeView === "reference" && state.selectedReference === SHOWCASE_REFERENCE_ID);
+  setCurrentSidebarPage(elements.feedbackLink, state.activeView === "feedback");
+  setCurrentSidebarPage(elements.workspaceLink, state.activeView === "workspace");
+  setCurrentSidebarPage(elements.workflowLink, state.activeView === "workflow");
 }
 
 function scrollWorkspaceToTop() {
@@ -1116,6 +1125,7 @@ async function refreshWorkspaceSequences() {
     state.workspaceFeatureLayers = [];
     state.workspaceStorageStatus = error?.message || "Workspace storage is unavailable.";
   }
+  state.workspaceLoaded = true;
   renderWorkspaceView();
   workspaceInputSources.renderToolSource();
   if (state.activeView === "workflow") {
@@ -1124,6 +1134,12 @@ async function refreshWorkspaceSequences() {
 }
 
 function renderWorkspaceView() {
+  if (!state.workspaceLoaded) {
+    elements.workspaceBody.setAttribute("aria-busy", "true");
+    elements.workspaceBody.textContent = state.workspaceStorageStatus;
+    return;
+  }
+  elements.workspaceBody.removeAttribute("aria-busy");
   workspaceView.render();
 }
 
@@ -1268,7 +1284,37 @@ function updateSplitInputAddButtonVisibility() {
   const actions = elements.splitInputPanel.querySelector('.split-input-actions');
   if (!actions) return;
   const panelCount = elements.splitInputPanel.querySelectorAll('.split-input-textarea').length;
-  actions.hidden = panelCount >= splitInputPanelLimit(state.selectedTool?.metadata?.splitInput);
+  const splitInput = state.selectedTool?.metadata?.splitInput;
+  const atLimit = panelCount >= splitInputPanelLimit(splitInput);
+  const removeLast = actions.querySelector("[data-remove-last-panel]");
+  if (removeLast) {
+    removeLast.disabled = panelCount <= splitInput.minPanels;
+    actions.firstElementChild.hidden = atLimit;
+  } else {
+    actions.hidden = atLimit;
+  }
+}
+
+function textFilePickerActionLabel(multiple) {
+  return multiple ? "Choose files" : "Choose file";
+}
+
+function setTextFilePickerFieldLabel(fileInput, fieldLabel) {
+  fileInput.setAttribute("aria-label", `${textFilePickerActionLabel(fileInput.multiple)} for ${fieldLabel}`);
+}
+
+function createTextFilePicker({ fieldLabel, accept, multiple = false }) {
+  const fileLabel = document.createElement("label");
+  fileLabel.className = "file-button";
+  const fileInput = document.createElement("input");
+  fileInput.type = "file";
+  fileInput.accept = accept;
+  fileInput.multiple = multiple;
+  const fileText = document.createElement("span");
+  fileText.textContent = textFilePickerActionLabel(multiple);
+  setTextFilePickerFieldLabel(fileInput, fieldLabel);
+  fileLabel.append(fileInput, fileText);
+  return { fileLabel, fileInput };
 }
 
 function renderSplitInputPanel(tool) {
@@ -1282,7 +1328,7 @@ function renderSplitInputPanel(tool) {
     return;
   }
   if (tool.metadata.id === 'variant-consensus-builder') {
-    renderVariantConsensusInput({ root: elements.splitInputPanel, tool, onChange: () => { clearToolOutput(); updateInputActionButtons(); }, onMessage: addMessage });
+    renderVariantConsensusInput({ root: elements.splitInputPanel, tool, getOptions, onChange: () => { clearToolOutput(); updateInputActionButtons(); }, onMessage: addMessage });
     return;
   }
   if (isSangerTraceViewerTool(tool)) {
@@ -1322,7 +1368,7 @@ function renderSplitInputPanel(tool) {
         label: repeatPanel.numberedLabel === false ? labelBase : `${labelBase} ${repeatNumber}`
       };
     }
-    const listLabel = `List ${String.fromCharCode(65 + index)}`;
+    const listLabel = `List ${listName(index)}`;
     return definedPanel ?? {
       id: `input-${index + 1}`,
       label: listLabel,
@@ -1337,15 +1383,11 @@ function renderSplitInputPanel(tool) {
     heading.className = "split-input-heading";
     const title = document.createElement("h4");
     title.textContent = panel.label ?? `Input ${index + 1}`;
-    const fileLabel = document.createElement("label");
-    fileLabel.className = "file-button";
-    const fileInput = document.createElement("input");
-    fileInput.type = "file";
-    fileInput.accept = panel.accept ?? ".txt,.csv,.tsv,.tab";
-    fileInput.multiple = Boolean(panel.multipleFiles);
-    const fileText = document.createElement("span");
-    fileText.textContent = panel.multipleFiles ? "Choose files" : "Choose file";
-    fileLabel.append(fileInput, fileText);
+    const { fileLabel, fileInput } = createTextFilePicker({
+      fieldLabel: title.textContent,
+      accept: panel.accept ?? ".txt,.csv,.tsv,.tab",
+      multiple: Boolean(panel.multipleFiles)
+    });
     heading.append(title);
     const headingActions = document.createElement("div");
     headingActions.className = "split-input-heading-actions";
@@ -1425,16 +1467,25 @@ function renderSplitInputPanel(tool) {
       if (!panel.multipleFiles && files.length > 1) {
         files.splice(1);
       }
-      const oversized = selectedToolLimitIsEnforced("standardFileUploadLimit")
-        ? files.find((file) => file.size > STANDARD_BROWSER_FILE_BYTES)
-        : null;
+      const standardFileLimit = selectedToolLimitIsEnforced("standardFileUploadLimit") ? STANDARD_BROWSER_FILE_BYTES : Infinity;
+      const panelFileLimit = Number.isSafeInteger(panel.maxUploadBytes) && panel.maxUploadBytes > 0 ? panel.maxUploadBytes : Infinity;
+      const fileLimit = Math.min(standardFileLimit, panelFileLimit);
+      const oversized = files.find((file) => file.size > fileLimit);
       if (oversized) {
-        addMessage(`${oversized.name}: file is larger than 25 MiB.`, "warning");
+        addMessage(`${oversized.name}: file is larger than ${(fileLimit / 1048576).toLocaleString()} MiB.`, "warning");
         return;
       }
       const texts = [];
       for (const file of files) {
-        texts.push(await readToolInputFileText(file, selectedToolTextReadOptions()));
+        try {
+          const readerOptions = selectedToolTextReadOptions();
+          const boundedOptions = panelFileLimit === Infinity ? readerOptions : { ...readerOptions,
+            maxDecodedBytes: Math.min(readerOptions.maxDecodedBytes ?? Infinity, panelFileLimit) };
+          texts.push(await readToolInputFileText(file, boundedOptions));
+        } catch (error) {
+          addMessage(`${file.name}: ${error.message || "Could not read file."}`, "warning");
+          return;
+        }
       }
       textarea.value = texts.join("\n");
       tableInputPreview?.refresh({ preferPreview: true });
@@ -1496,7 +1547,7 @@ function renderSplitInputPanel(tool) {
         return;
       }
       appendSection(index, makePanel(index));
-      if (splitInput.allowRemove) {
+      if (splitInput.allowRemove || splitInput.removeLastLabel) {
         elements.splitInputPanel.querySelector(`textarea[data-split-input-index="${index}"]`).value = '';
       }
       elements.splitInputPanel.append(actions);
@@ -1505,6 +1556,22 @@ function renderSplitInputPanel(tool) {
       updateSplitInputAddButtonVisibility();
     });
     actions.append(addButton);
+    if (splitInput.removeLastLabel) {
+      const removeLast = document.createElement("button");
+      removeLast.type = "button";
+      removeLast.className = "secondary-button";
+      removeLast.dataset.removeLastPanel = "";
+      removeLast.textContent = splitInput.removeLastLabel;
+      removeLast.addEventListener("click", () => {
+        const sections = elements.splitInputPanel.querySelectorAll(".split-input-section");
+        if (sections.length <= splitInput.minPanels) return;
+        sections[sections.length - 1].remove();
+        clearToolOutput();
+        updateInputActionButtons();
+        updateSplitInputAddButtonVisibility();
+      });
+      actions.append(removeLast);
+    }
     elements.splitInputPanel.append(actions);
     updateSplitInputAddButtonVisibility();
   }
@@ -2129,6 +2196,14 @@ function updateAlignmentViewerFileStatuses() {
       ? `${file.name || "selected file"} (${Number(file.size || 0).toLocaleString()} bytes)`
       : "No file selected";
   });
+  if (getToolOptionValue("dataSourceMode", "sam-text") === "sam-text") {
+    updateSamFileSourceUi({
+      fileInput: panel.querySelector("#samInputFile"), textarea: panel.querySelector('[data-split-input-index="0"]'),
+      feedback: panel.querySelector('[data-alignment-viewer-sam-summary]'),
+      onSourceChange() { updateAlignmentViewerInputUi(); clearToolOutput(); },
+      onSuggestions(names) { panel.dataset.referenceSuggestions = names.join("\n"); updateToolOptionSuggestions(); }
+    });
+  }
 }
 
 function formatAlignmentViewerSamSummary(summary) {
@@ -2212,7 +2287,8 @@ function updateAlignmentViewerInputUi() {
 function getAlignmentViewerInputText() {
   const separator = state.selectedTool?.metadata?.splitInput?.separator ?? "##VCF";
   const panel = document.querySelector("#alignmentViewerInputPanel");
-  const samText = panel?.querySelector('[data-split-input-index="0"]')?.value ?? "";
+  const samFileActive = getToolOptionValue("dataSourceMode", "sam-text") === "indexed-bam" || Boolean(panel?.querySelector("#samInputFile")?.files?.length);
+  const samText = samFileActive ? "" : panel?.querySelector('[data-split-input-index="0"]')?.value ?? "";
   const vcfText = getToolOptionValue("vcfSourceMode", "paste-upload") === "none"
     ? ""
     : panel?.querySelector('[data-split-input-index="1"]')?.value ?? "";
@@ -2592,14 +2668,18 @@ function createReadMappingInputSlot({
       addMessage(`${file.name}: file is larger than 25 MiB.`, "warning");
       return;
     }
-    textarea.value = await readToolInputFileText(file, selectedToolTextReadOptions());
-    clearToolOutput();
-    updateInputActionButtons();
-    updateToolOptionSuggestions();
-    if (showFileStatus) {
-      fileStatus.textContent = file.name;
+    try {
+      textarea.value = await readToolInputFileText(file, selectedToolTextReadOptions());
+      clearToolOutput();
+      updateInputActionButtons();
+      updateToolOptionSuggestions();
+      if (showFileStatus) {
+        fileStatus.textContent = file.name;
+      }
+      addMessage(`Loaded ${file.name} (${file.size.toLocaleString()} bytes).`);
+    } catch (error) {
+      addMessage(`Could not load ${file.name}: ${error.message}`, "error");
     }
-    addMessage(`Loaded ${file.name} (${file.size.toLocaleString()} bytes).`);
   };
   fileInput.addEventListener("change", async () => {
     await loadFile(fileInput.files?.[0]);
@@ -3384,24 +3464,39 @@ function createBiologicalRecordInputSection({ key, panel, index, value, headingL
   textarea.placeholder = panel?.placeholder ?? "";
   textarea.setAttribute("aria-labelledby", title.id);
 
+  let inputRevision = 0;
   const loadFile = async (file) => {
-    if (!file) {
-      return;
-    }
-    if (key === "annotation" && await tryOpenEditorDocumentFile(file)) return;
+    if (!file) return;
+    const revision = ++inputRevision;
+    const previousText = textarea.value;
+    const isCurrent = () => revision === inputRevision && section.isConnected && textarea.value === previousText;
+    const report = (message, kind) => {
+      if (isCurrent()) addMessage(message, kind);
+    };
+    if (key === "annotation" && await tryOpenEditorDocumentFile(file, { isCurrent })) return;
+    if (!isCurrent()) return;
     if (selectedToolLimitIsEnforced("standardFileUploadLimit") && file.size > STANDARD_BROWSER_FILE_BYTES) {
       addMessage(`${file.name}: file is larger than 25 MiB.`, "warning");
       return;
     }
-    textarea.value = await readToolInputFileText(file, selectedToolTextReadOptions());
+    try {
+      const text = await readToolInputFileText(file, selectedToolTextReadOptions(report));
+      if (!isCurrent()) return;
+      textarea.value = text;
+    } catch (error) {
+      const detail = error?.message ? ` ${error.message}` : "";
+      report(`${file.name}: could not read this file as text.${detail}`, "warning");
+      return;
+    }
     clearToolOutput();
     updateInputActionButtons();
     updateToolOptionSuggestions();
     addMessage(`Loaded ${file.name} (${file.size.toLocaleString()} bytes).`);
   };
   fileInput.addEventListener("change", async () => {
-    await loadFile(fileInput.files?.[0]);
-    fileInput.value = "";
+    const file = fileInput.files?.[0];
+    await loadFile(file);
+    if (fileInput.files?.[0] === file) fileInput.value = "";
   });
   dropZone.addEventListener("dragover", (event) => {
     event.preventDefault();
@@ -3414,6 +3509,7 @@ function createBiologicalRecordInputSection({ key, panel, index, value, headingL
     await loadFile(event.dataTransfer.files?.[0]);
   });
   textarea.addEventListener("input", () => {
+    inputRevision++;
     updateInputActionButtons();
     updateToolOptionSuggestions();
   });
@@ -3432,6 +3528,7 @@ function setBiologicalRecordSourceMode(mode, { syncOption = true, maybeLoadExamp
   const sourceModes = getBiologicalRecordSourceModes();
   const sourceMode = sourceModes[mode] ? mode : "flatfile";
   const config = sourceModes[sourceMode];
+  const sourceModeChanged = panel.dataset.sourceMode !== sourceMode;
   panel.dataset.sourceMode = sourceMode;
 
   updateTabbedInputWorkflowTabs(panel, sourceMode, { tabSelector: ".bio-record-source-tab" });
@@ -3458,7 +3555,7 @@ function setBiologicalRecordSourceMode(mode, { syncOption = true, maybeLoadExamp
   if (fastaSection) {
     fastaSection.hidden = !config.showFasta;
   }
-  if (maybeLoadExample) {
+  if (maybeLoadExample && sourceModeChanged) {
     loadBiologicalRecordModeExampleIfSafe(panel, sourceMode);
   }
   if (syncOption) {
@@ -3600,15 +3697,7 @@ function createPcrTextPane({
   title.className = "input-pane-title";
   title.id = `pcr-${key}-heading`;
   title.textContent = label;
-  const fileLabel = document.createElement("label");
-  fileLabel.className = "file-button";
-  const fileInput = document.createElement("input");
-  fileInput.type = "file";
-  fileInput.accept = accept;
-  fileInput.setAttribute("aria-label", label);
-  const fileText = document.createElement("span");
-  fileText.textContent = "Choose file";
-  fileLabel.append(fileInput, fileText);
+  const { fileLabel, fileInput } = createTextFilePicker({ fieldLabel: label, accept });
   heading.append(title, fileLabel);
 
   const dropZone = document.createElement("div");
@@ -3777,7 +3866,7 @@ function setPcrTemplateSourceMode(mode, { clearOutput = true, maybeLoadExample =
   }
   if (annotationFileInput) {
     annotationFileInput.accept = config.annotationAccept ?? ".txt";
-    annotationFileInput.setAttribute("aria-label", config.annotationLabel);
+    setTextFilePickerFieldLabel(annotationFileInput, config.annotationLabel);
   }
 
   const fastaPane = panel.querySelector('[data-pcr-template-pane="fasta"]');
@@ -3798,7 +3887,7 @@ function setPcrTemplateSourceMode(mode, { clearOutput = true, maybeLoadExample =
     fastaInput.placeholder = config.fastaPlaceholder ?? "";
   }
   if (fastaFileInput) {
-    fastaFileInput.setAttribute("aria-label", config.fastaLabel ?? "Template FASTA sequence");
+    setTextFilePickerFieldLabel(fastaFileInput, config.fastaLabel ?? "Template FASTA sequence");
   }
   if (maybeLoadExample) {
     loadPcrTemplateModeExampleIfSafe(panel, sourceMode);
@@ -4006,6 +4095,9 @@ const indexedInputPanels = createIndexedInputPanelsController({
   loadInputFile,
   clearToolOutput,
   updateToolOptionSuggestions,
+  onFastaSourceModeChange: () => {
+    if (state.selectedTool?.metadata?.id === "fasta-extract-by-id") toolOptionsUi.refreshDependentToolOptions();
+  },
   maybeLoadInputModeExampleIfSafe: () => toolInputShell.maybeLoadInputModeExampleIfSafe(),
   flattenOptions,
   pluralize
@@ -4162,6 +4254,15 @@ function getLocalSelectedToolInputText() {
     return workspaceInputText;
   }
   if (!splitInput) {
+    if (state.selectedTool?.metadata?.id === "fasta-header-rename" &&
+        ["indexed", "bgzf"].includes(getToolOptionValue("sourceMode", "loaded")) &&
+        elements.inputPanel.querySelector("#fastaFile")?.files?.length &&
+        elements.inputPanel.querySelector("#faiFile")?.files?.length) return "";
+    if (isFastaRegionExtractorTool() && getToolOptionValue("sourceMode", "loaded") !== "loaded") return "";
+    if (state.selectedTool?.metadata?.id === "fasta-to-table" &&
+        (getToolOptionValue("sourceMode", "loaded") !== "loaded" || elements.inputPanel.querySelector("#loadedFastaFile")?.files?.length)) return "";
+    if (isSamBamSummaryRegionViewerTool() && (getToolOptionValue("dataSourceMode", "sam-text") === "indexed-bam" || elements.inputPanel.querySelector("#samInputFile")?.files?.length)) return "";
+    if (isVcfTabbedInputTool() && (getToolOptionValue("vcfSourceMode", "paste-upload") === "indexed-vcf" || elements.inputPanel.querySelector("#vcfInputFile")?.files?.length)) return "";
     return elements.sequenceInput.value;
   }
   if (isBiologicalRecordTabbedInputTool()) {
@@ -4186,12 +4287,21 @@ function getLocalSelectedToolInputText() {
   const parts = [...elements.splitInputPanel.querySelectorAll(".split-input-textarea")]
     .sort((left, right) => Number(left.dataset.splitInputIndex) - Number(right.dataset.splitInputIndex))
     .map((textarea) => {
+      if (state.selectedTool?.metadata?.id === 'variant-consensus-builder' &&
+          (textarea.hidden || textarea.closest('.split-input-section')?.querySelector('input[type=file]')?.files?.length)) return '';
       const amount = textarea.closest('.split-input-section')?.querySelector('[data-relative-amount]');
       return amount && textarea.value.trim()
         ? JSON.stringify({ format: 'sms3-weighted-sequence-v1', input: textarea.value, weight: amount.value })
         : textarea.value;
     });
+  if (state.selectedTool?.metadata?.id === 'variant-consensus-builder' && parts.every(part=>!part.trim())) return '';
+  if (state.selectedTool?.metadata?.id === "fasta-extract-by-id") {
+    const hasActiveFile = getToolOptionValue("sourceMode", "loaded") !== "loaded" ||
+      elements.inputPanel.querySelector("#loadedFastaFile")?.files?.length;
+    return packFastaExtractByIdInput(hasActiveFile ? "" : parts[0] ?? "", parts[1] ?? "");
+  }
   if (separator === "##FASTA" && parts.length === 2 && !parts[1].trim()) return parts[0];
+  if (splitInput.itemLists) return packItemLists(parts, separator);
   return parts.join(`\n${separator}\n`);
 }
 
@@ -4207,7 +4317,7 @@ function getReadMappingCoverageInputText() {
     ? [
         elements.splitInputPanel.querySelector('[data-read-mapping-input="reads-r1"]')?.value ?? "",
         elements.splitInputPanel.querySelector('[data-read-mapping-input="reads-r2"]')?.value ?? ""
-      ].filter((value) => value.trim().length > 0).join("\n")
+      ].join(`\n${separator}\n`)
     : elements.splitInputPanel.querySelector('[data-read-mapping-input="reads-single"]')?.value ?? "";
   return [reference, reads].join(`\n${separator}\n`);
 }
@@ -4690,8 +4800,12 @@ function autofillSuggestedOptionValues(suggestionsBySource, { force = false } = 
     if (!canAutofill) {
       continue;
     }
-    const suggested = chooseSuggestedColumnForOption(option, suggestions);
-    if (suggested && current !== suggested) {
+    const otherRoles = (option.excludeSuggestedColumnsFrom ?? [])
+      .map(id => elements.toolOptions.querySelector(`#${id}`)?.value);
+    const candidates = option.optionalColumn && suggestions.length === 1 ? []
+      : otherRoles.length ? suggestions.filter(name => !otherRoles.includes(name)) : suggestions;
+    const suggested = chooseSuggestedColumnForOption(option, candidates);
+    if ((suggested || option.optionalColumn) && current !== suggested) {
       input.value = suggested;
       input.dataset.autofilledColumn = "true";
     }
@@ -5084,6 +5198,7 @@ async function loadAlignmentViewerRegion(region, { onProgress } = {}) {
     if (!isCurrent() || abortController.signal.aborted) throw makeRunAbortError();
     const inputText = getSelectedToolInputText();
     const options = getOptions();
+    const imported = state.inputImport;
     const result = await runAppTool(tool, inputText, options, {
       signal: abortController.signal,
       onProgress: (message) => {
@@ -5095,7 +5210,7 @@ async function loadAlignmentViewerRegion(region, { onProgress } = {}) {
       throw new Error("The selected tool changed before the region finished loading.");
     }
     if (retrieved.length) result.downloads = [...(result.downloads ?? []), ...identifierDownloads(retrieved)];
-    await displayToolResult(result, inputText, options, isCurrent, abortController.signal);
+    await displayToolResult(result, inputText, options, isCurrent, abortController.signal, imported);
     return result;
   } catch (error) {
     if (!isCurrent()) throw error;
@@ -5141,12 +5256,12 @@ function appendOutputDetails(parent, detailsRows) {
   outputShell.appendOutputDetails(parent, detailsRows);
 }
 
-function appendWorkflowWorkspacePromotionActions(parent, result, workflowDefinition) {
-  outputShell.appendWorkflowWorkspacePromotionActions(parent, result, workflowDefinition);
+function appendWorkflowWorkspacePromotionActions(parent, result, workflowDefinition, sourceRecord) {
+  outputShell.appendWorkflowWorkspacePromotionActions(parent, result, workflowDefinition, sourceRecord);
 }
 
-async function buildToolOutputDescription(result, inputText, options) {
-  return outputShell.buildToolOutputDescription(result, inputText, options);
+async function buildToolOutputDescription(result, inputText, options, imported) {
+  return outputShell.buildToolOutputDescription(result, inputText, options, imported);
 }
 
 function getWorkflowOutputDetails(result, formatted) {
@@ -5914,7 +6029,7 @@ async function runSelectedWorkflow() {
       stepCount: result.steps.length
     };
     renderWorkflowView();
-    const hasWorkflowVisual = Boolean(formatted.handoff || formatted.filePreview || formatted.svg || formatted.viewer || formatted.figure || formatted.proteinFigure || formatted.sequenceLogo || formatted.sequenceExtractor || formatted.treeViewer || formatted.graphicEditor || formatted.alignedSequence || formatted.textTableImage || formatted.plateLayout);
+    const hasWorkflowVisual = Boolean(formatted.handoff || formatted.filePreview || formatted.svg || formatted.viewer || formatted.figure || formatted.proteinFigure || formatted.proteinStructure || formatted.sequenceLogo || formatted.sequenceExtractor || formatted.treeViewer || formatted.graphicEditor || formatted.alignedSequence || formatted.textTableImage || formatted.plateLayout);
     elements.workflowOutput.value = formatted.text;
     elements.workflowOutput.dataset.rawOutput = formatted.rawText;
     elements.workflowOutput.dataset.filename = formatted.filename ?? "sms3-workflow-output.txt";
@@ -5929,6 +6044,7 @@ async function runSelectedWorkflow() {
       viewer: formatted.viewer,
       figure: formatted.figure,
       proteinFigure: formatted.proteinFigure,
+      proteinStructure: formatted.proteinStructure,
       sequenceLogo: formatted.sequenceLogo,
       sequenceExtractor: formatted.sequenceExtractor,
       treeViewer: formatted.treeViewer,
@@ -5957,7 +6073,10 @@ async function runSelectedWorkflow() {
     for (const { plan, title } of handoffs) appendHandoffActions(elements.workflowMessages, plan, workflowHandoffController.signal, handoffs.length > 1 ? title : '');
     addWorkflowMessage(`Ran ${pluralize(result.steps.length, "step")}.`);
     appendOutputDetails(elements.workflowMessages, getWorkflowOutputDetails(result, formatted));
-    appendWorkflowWorkspacePromotionActions(elements.workflowMessages, result, workflow);
+    const sourceRecord = outputUsesWorkspaceSourceDirectly
+      ? state.workspaceSequences.find(record => record.id === workflowSource.id)
+      : null;
+    appendWorkflowWorkspacePromotionActions(elements.workflowMessages, result, workflow, sourceRecord);
     appendWarningSummary(
       elements.workflowMessages,
       result.warnings,
@@ -5992,17 +6111,17 @@ async function runSelectedWorkflow() {
   }
 }
 
-async function displayToolResult(result, inputText, options, isCurrent = () => true, signal = null) {
+async function displayToolResult(result, inputText, options, isCurrent = () => true, signal = null, source = null) {
   if (!isCurrent()) return;
   // Retain material import warnings (for example ignored Excel worksheets) with
   // results only while the same tool and unchanged imported source are in use.
-  const imported = state.inputImport;
-  if (imported?.toolId === state.selectedTool.metadata.id && imported.text === inputText && imported.warnings.length) {
+  const imported = source?.toolId === state.selectedTool.metadata.id && source.text === inputText ? source : null;
+  if (imported?.warnings.length) {
     const warnings = [...(result.warnings ?? [])];
     for (const message of imported.warnings) if (!warnings.some(w => (typeof w === "string" ? w : w.message) === message)) warnings.push(message);
     result = { ...result, warnings, streams: { ...result.streams, warnings: makeWarningsStream(warnings) } };
   }
-  const description = await buildToolOutputDescription(result, inputText, options);
+  const description = await buildToolOutputDescription(result, inputText, options, imported);
   if (!isCurrent()) return;
   if (signal?.aborted) throw makeRunAbortError();
   state.currentToolDescription = description;
@@ -6039,9 +6158,11 @@ async function runSelectedTool() {
       throw new Error(workspaceValidation.message);
     }
     const retrieved = await identifierInput.resolve(abortController.signal);
-    if (!isCurrent() || abortController.signal.aborted) return;
+    if (!isCurrent()) return;
+    if (abortController.signal.aborted) throw makeRunAbortError();
     const inputText = getSelectedToolInputText();
     const options = getOptions();
+    const imported = state.inputImport;
     const result = await runAppTool(tool, inputText, options, {
         signal: abortController.signal,
         onProgress: (message) => {
@@ -6060,7 +6181,8 @@ async function runSelectedTool() {
       inputText,
       options,
       isCurrent,
-      abortController.signal
+      abortController.signal,
+      imported
     );
     if (isCurrent()) {
       trackPlausibleToolRun(tool.metadata, appVersion);
@@ -6104,11 +6226,12 @@ async function loadInputFile(file) {
   try {
     workspaceInputSources.setToolSourceMode(state.selectedTool?.metadata?.id, "paste");
     const importMessages = [];
+    let worksheet;
     elements.sequenceInput.value = state.selectedTool.metadata.graphicInput ? await readGraphicFile(file, state.selectedTool.metadata.graphicInput) : await readToolInputFileText(
       file,
-      selectedToolTextReadOptions((...args) => importMessages.push(args))
+      { ...selectedToolTextReadOptions((...args) => importMessages.push(args)), onWorksheet: name => { worksheet = name; } }
     );
-    state.inputImport = { toolId: state.selectedTool.metadata.id, text: elements.sequenceInput.value,
+    state.inputImport = { filename: file.name, worksheet, toolId: state.selectedTool.metadata.id, text: elements.sequenceInput.value,
       warnings: importMessages.filter(([, level]) => level === "warning").map(([message]) => message) };
     if (isMarkdownNotebookSelected()) {
       elements.markdownInputFileName.value = markdownFilenameFromLoadedFile(file.name);
@@ -6449,7 +6572,8 @@ elements.downloadOutput.addEventListener("click", () => {
   downloadText(
     elements.toolOutput.dataset.rawOutput || elements.toolOutput.value,
     elements.toolOutput.dataset.filename || "sms3-output.txt",
-    elements.toolOutput.dataset.mimeType || "text/plain"
+    elements.toolOutput.dataset.mimeType || "text/plain",
+    { exactFilename: elements.toolOutput.dataset.exactFilename === "true" }
   );
 });
 elements.downloadPngOutput.addEventListener("click", async () => {
@@ -6542,17 +6666,18 @@ async function openEditorDocument(doc, {recovered = false} = {}) {
 window.addEventListener('sms3-open-editor-document', event => {
   openEditorDocument(event.detail).catch(error => addMessage(error.message, 'warning'));
 });
-async function tryOpenEditorDocumentFile(file, { multiple = false } = {}) {
+async function tryOpenEditorDocumentFile(file, { multiple = false, isCurrent = () => true } = {}) {
   if (!file) return false;
   // Stop pending recovery before reading a newly selected file.
   editorRecoveryEpoch++;
   try {
     const doc = await readEditorDocumentFile(file);
+    if (!isCurrent()) return true;
     if (!doc) return false;
     if (multiple) throw new Error("Load an SMS3 document by itself.");
     await openEditorDocument(doc);
   } catch (error) {
-    addMessage(error.message, 'warning');
+    if (isCurrent()) addMessage(error.message, 'warning');
   }
   return true;
 }

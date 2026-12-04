@@ -1,9 +1,10 @@
-import { fisherExactTestColumns } from "../../core/hypothesis-tests.js";
+import { FISHER_MAX_TABLES, fisherDefaultAxes, fisherExactTestColumns } from "../../core/hypothesis-tests.js";
 
 export const fisherExactTestMetadata = {
   id: "fisher-exact-test",
   name: "Fisher Exact Test",
   category: "Statistics",
+  inputRecordUnit: "row",
   tags: ["table", "CSV", "TSV", "Excel", "statistics"],
   summary: "Run Fisher's exact test on a 2 x 2 contingency count table.",
   inputType: "CSV, TSV, or Excel 2 x 2 contingency count table",
@@ -52,7 +53,7 @@ export const fisherExactTestMetadata = {
           id: "rowLabelColumn",
           type: "text",
           label: "Row category column",
-          defaultValue: "phenotype",
+          defaultValue: fisherDefaultAxes.rowLabelColumn,
           suggestionsFrom: "table-columns",
           help: "This column supplies the two row categories."
         },
@@ -60,7 +61,7 @@ export const fisherExactTestMetadata = {
           id: "countColumns",
           type: "text",
           label: "Two count columns",
-          defaultValue: "control,treatment",
+          defaultValue: fisherDefaultAxes.countColumns,
           suggestionsFrom: "table-numeric-columns",
           help: "Comma-separated count columns. Fisher's exact test requires exactly two selected count columns and two non-empty row categories."
         },
@@ -93,7 +94,10 @@ export const fisherExactTestMetadata = {
           ]
         }
       ]
-    }
+    },
+    { type: "group", label: "Limits", id: "advancedLimits", collapsible: true, collapsed: true, options: [
+      { type: "limit-value", label: "Possible fixed-margin tables", value: FISHER_MAX_TABLES.toLocaleString("en-US"), detail: "The smaller row or column margin determines how many tables must be enumerated." }
+    ] }
   ],
   citations: [
     {

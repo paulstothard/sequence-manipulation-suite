@@ -1,6 +1,7 @@
 import {
   deleteWorkspaceFeatureLayer,
   deleteWorkspaceSequence,
+  importWorkspaceBackup,
   saveWorkspaceBatch,
   saveWorkspaceSequence
 } from "./workspace-storage.js";
@@ -461,6 +462,22 @@ export function createWorkspaceViewController({
     render();
   }
 
+  async function openWorkspaceFile(file) {
+    if (!file) return;
+    try {
+      const backup = JSON.parse(await file.text());
+      const added = await importWorkspaceBackup(backup);
+      workspaceStatusMessage = `Imported ${pluralize(added.sequences, "sequence record")} and ${pluralize(added.featureLayers, "feature layer")}.`;
+      await refresh();
+    } catch (error) {
+      workspaceStatusMessage = error instanceof SyntaxError
+        ? "Could not read the workspace JSON. Nothing was imported."
+        : error.message;
+    }
+    setStorageStatus(workspaceStatusMessage);
+    render();
+  }
+
   function exportWorkspace() {
     const sequences = getSequences();
     const featureLayers = getFeatureLayers();
@@ -659,12 +676,15 @@ export function createWorkspaceViewController({
     deleteButton.className = "workspace-danger-button";
     deleteButton.textContent = "Remove from workspace";
     deleteButton.addEventListener("click", async () => {
-      for (const layer of getFeatureLayersForSequence(sequence)) {
-        await deleteWorkspaceFeatureLayer(layer.id);
+      try {
+        await deleteWorkspaceSequence(sequence.id);
+        selectWorkspaceSequence("");
+        await refresh();
+      } catch (error) {
+        workspaceStatusMessage = error.message;
+        setStorageStatus(workspaceStatusMessage);
+        render();
       }
-      await deleteWorkspaceSequence(sequence.id);
-      selectWorkspaceSequence("");
-      await refresh();
     });
     managementSection.append(managementHeading, renameRow, managementButtons, managementNote, deleteButton);
 
@@ -849,7 +869,16 @@ export function createWorkspaceViewController({
     exportWorkspaceButton.textContent = "Export workspace";
     exportWorkspaceButton.disabled = sequences.length === 0 && getFeatureLayers().length === 0;
     exportWorkspaceButton.addEventListener("click", exportWorkspace);
-    setupActions.append(exportWorkspaceButton);
+    const backupInput = document.createElement("input");
+    backupInput.type = "file";
+    backupInput.accept = ".json,application/json";
+    backupInput.hidden = true;
+    backupInput.addEventListener("change", () => openWorkspaceFile(backupInput.files[0]));
+    const importButton = document.createElement("button");
+    importButton.type = "button";
+    importButton.textContent = "Import workspace";
+    importButton.addEventListener("click", () => backupInput.click());
+    setupActions.append(importButton, backupInput, exportWorkspaceButton);
     overview.append(overviewCopy, setupActions);
 
     const makeSetupPanelHeading = (titleText) => {

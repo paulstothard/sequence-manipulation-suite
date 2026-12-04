@@ -294,12 +294,12 @@ function makeVennDiagramSvgUnscoped({
   const rightX = shownCount === 2 ? 600 : 640;
   const setTotalsSvg = circles.map((node, index) => {
     const y = 116 + index * 22;
-    return `<g><rect x="${rightX}" y="${y - 11}" width="10" height="10" rx="2" fill="${node.color}" fill-opacity="0.72"></rect><text class="intersection-label" x="${rightX + 18}" y="${y}">${escapeXml(node.label)}</text><text class="intersection-count" x="${width - 34}" y="${y}" text-anchor="end">${escapeXml(formatCompactNumber(node.size))}</text></g>`;
+    return `<g><rect x="${rightX}" y="${y - 11}" width="10" height="10" rx="2" fill="${node.color}" fill-opacity="0.72"></rect><text class="intersection-label" x="${rightX + 18}" y="${y}">${escapeXml(node.label)}</text><text class="intersection-count" x="${width - 34}" y="${y}" text-anchor="end">${escapeXml(node.size.toLocaleString("en-US"))}</text></g>`;
   }).join("");
   const exactY = 130 + circles.length * 22;
   const exactSvg = exactRows.map((row, index) => {
     const y = exactY + 34 + index * 22;
-    return `<g><text class="intersection-label" x="${rightX}" y="${y}">${escapeXml(row.label)}</text><text class="intersection-count" x="${width - 34}" y="${y}" text-anchor="end">${escapeXml(formatCompactNumber(row.count))}</text></g>`;
+    return `<g><text class="intersection-label" x="${rightX}" y="${y}">${escapeXml(row.label)}</text><text class="intersection-count" x="${width - 34}" y="${y}" text-anchor="end">${escapeXml(row.count.toLocaleString("en-US"))}</text></g>`;
   }).join("");
   const note = "Region counts are exact; circle areas are schematic.";
 

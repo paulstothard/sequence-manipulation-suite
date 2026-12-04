@@ -54,23 +54,25 @@ export const twoWayAnovaMetadata = {
           label: "Value column",
           defaultValue: "expression",
           suggestionsFrom: "table-numeric-columns",
-          help: "Blank, NA, N/A, null, and - values are excluded before model fitting."
+          help: "Blank, NA, N/A, null, and - values are excluded before model fitting. Leave the column field blank for automatic selection; a named column must exist."
         },
         {
           id: "factorAColumn",
+          excludeSuggestedColumnsFrom: ["valueColumn", "factorBColumn"],
           type: "text",
           label: "Factor A",
           defaultValue: "genotype",
           suggestionsFrom: "table-columns",
-          help: "SMS3 reports sequential Type I sums of squares in Factor A then Factor B order."
+          help: "SMS3 reports sequential Type I sums of squares in Factor A then Factor B order. Choose distinct source columns for the value and both factors; blank fields use automatic selection."
         },
         {
           id: "factorBColumn",
+          excludeSuggestedColumnsFrom: ["valueColumn", "factorAColumn"],
           type: "text",
           label: "Factor B",
           defaultValue: "treatment",
           suggestionsFrom: "table-columns",
-          help: "The model includes Factor A, Factor B, and their interaction."
+          help: "The model includes Factor A, Factor B, and their interaction. Choose a different column from Factor A and the value column."
         }
       ]
     },

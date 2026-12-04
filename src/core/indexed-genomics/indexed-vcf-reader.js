@@ -2,6 +2,7 @@ import {
   BlobFile,
   TabixIndexedFile
 } from "../../vendor/indexed-genomics/indexed-vcf-runtime.bundle.js";
+import { VcfExtractorLimitError, checkVcfExtractorLimit } from "../vcf-extractor-limits.js";
 import { makeBioWasmFallbackWarning } from "../biowasm-runner.js";
 import { canRunBioWasmHtsTools, runBcftoolsIndexedRegion } from "./biowasm-hts.js";
 
@@ -71,6 +72,7 @@ async function readIndexedVcfRegionWithBioWasm(options = {}, context = {}) {
   const { headerText, dataText } = await runBcftoolsIndexedRegion({
     vcfFile,
     indexFile,
+    indexedVcfLimits: options.indexedVcfLimits,
     region: makeVcfRegionString(chromosome, start1, end1)
   }, context);
   const contigs = parseVcfHeaderContigs(headerText);
@@ -83,6 +85,9 @@ async function readIndexedVcfRegionWithBioWasm(options = {}, context = {}) {
   const start0 = start1 - 1;
   const end0Exclusive = end1;
   const dataLines = splitVcfDataLines(dataText);
+  if (options.indexedVcfLimits) {
+    checkVcfExtractorLimit("Indexed VCF records", dataLines.length, options.indexedVcfLimits.records);
+  }
   const warnings = [];
   if (requestedContig?.length && end1 !== undefined && end1 > requestedContig.length) {
     warnings.push(`Requested region ends at ${end1.toLocaleString()}, beyond ${chromosome} length ${requestedContig.length.toLocaleString()} in the VCF header.`);
@@ -145,15 +150,24 @@ async function readIndexedVcfRegionWithJsReader(options = {}, context = {}, init
   const start0 = start1 - 1;
   const end0Exclusive = end1;
   const dataLines = [];
+  let indexedCharacters = headerText.length;
+  const limits = options.indexedVcfLimits;
+  if (limits) checkVcfExtractorLimit("Indexed VCF decoded characters", indexedCharacters, limits.textCharacters);
   context.reportProgress?.({ phase: "querying-indexed-vcf-region", progress: 0.35 });
   try {
     await indexedFile.getLines(chromosome, start0, end0Exclusive, {
       signal: context.signal,
       lineCallback: (line) => {
+        if (limits) {
+          indexedCharacters += line.length + 1;
+          checkVcfExtractorLimit("Indexed VCF records", dataLines.length + 1, limits.records);
+          checkVcfExtractorLimit("Indexed VCF decoded characters", indexedCharacters, limits.textCharacters);
+        }
         dataLines.push(line);
       }
     });
   } catch (error) {
+    if (error?.name === "AbortError" || error instanceof VcfExtractorLimitError) throw error;
     const detail = /gzip|bgzf|tabix|index/i.test(error.message ?? "")
       ? " Indexed VCF region queries require a bgzip-compressed VCF.GZ and a matching TBI or CSI index."
       : "";
@@ -182,6 +196,7 @@ export async function readIndexedVcfRegion(options = {}, context = {}) {
     try {
       return await readIndexedVcfRegionWithBioWasm(options, context);
     } catch (error) {
+      if (error?.name === "AbortError" || error instanceof VcfExtractorLimitError) throw error;
       return readIndexedVcfRegionWithJsReader(options, context, [
         `Primary indexed VCF backend failed (${error.message}); used the fallback indexed VCF reader.`
       ]);

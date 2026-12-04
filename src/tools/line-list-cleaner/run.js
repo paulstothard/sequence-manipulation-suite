@@ -3,20 +3,10 @@ import {
   processLineList,
   summarizeLineList
 } from "../../core/line-list.js";
+import { exportDelimitedTable } from "../../core/table.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
-const OPERATION_LABELS = {
-  clean: "Clean only",
-  sort: "Sort",
-  unique: "Remove duplicates",
-  "sort-unique": "Sort and remove duplicates",
-  count: "Count occurrences"
-};
-
-function describeOperation(options, result) {
-  if (OPERATION_LABELS[options.operation]) {
-    return OPERATION_LABELS[options.operation];
-  }
+function describeOperation(result) {
   const steps = ["Clean"];
   if (result.settings?.removeDuplicates) {
     steps.push("remove duplicates");
@@ -40,15 +30,14 @@ function getOutputFormat(options) {
 export function runLineListCleaner(input, options = {}, context = {}) {
   context.reportProgress?.({ phase: "parsing-input", progress: 0.05 });
   const result = processLineList(input, options, context);
-  const operationLabel = describeOperation(options, result);
+  const operationLabel = describeOperation(result);
   context.reportProgress?.({ phase: "building-output", progress: 0.85 });
   context.throwIfCancelled?.();
   const report = summarizeLineList(result, operationLabel);
   const outputFormat = getOutputFormat(options);
-  const tsv = result.countRows.length > 0
-    ? ["item\tcount", ...result.countRows.map((row) => `${row.item}\t${row.count}`)].join("\n")
-    : "";
-  const output = outputFormat === "report" ? report : outputFormat === "tsv" ? tsv : result.output;
+  const output = outputFormat === "report" ? report : outputFormat === "tsv"
+    ? exportDelimitedTable(lineListCountColumns.map(column => ({ ...column, label: column.id })), result.countRows)
+    : result.output;
 
   return makeToolResult({
     output,

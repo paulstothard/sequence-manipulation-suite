@@ -1,6 +1,7 @@
 import {
+  aggregateTableNumbers,
   exportDelimitedTable,
-  findColumn,
+  findColumnByLabel,
   parseColumnList,
   parseDelimitedTable
 } from "./table.js";
@@ -40,7 +41,7 @@ function resolveColumns(columns, value, warnings, label) {
   const names = parseColumnList(value);
   const resolved = [];
   for (const name of names) {
-    const column = findColumn(columns, name);
+    const column = findColumnByLabel(columns, name);
     if (column) {
       resolved.push(column);
     } else {
@@ -58,12 +59,11 @@ function aggregateValues(values, mode) {
     return values[values.length - 1];
   }
   if (mode === "sum" || mode === "mean") {
-    const numeric = values.map(Number).filter((value) => Number.isFinite(value));
+    const numeric = values.filter(value => value.trim() !== "").map(Number).filter(Number.isFinite);
     if (numeric.length === 0) {
       return "";
     }
-    const sum = numeric.reduce((total, value) => total + value, 0);
-    return Number((mode === "mean" ? sum / numeric.length : sum).toFixed(6));
+    return Number(aggregateTableNumbers(numeric, mode).toFixed(6));
   }
   return values[0];
 }
@@ -75,8 +75,8 @@ function normalizeCell(value, trimCells) {
 
 function reshapeLongToWide(parsed, options, warnings, notes) {
   const idColumns = resolveColumns(parsed.columns, options.idColumns, warnings, "ID");
-  const namesColumn = findColumn(parsed.columns, options.namesFrom);
-  const valuesColumn = findColumn(parsed.columns, options.valuesFrom);
+  const namesColumn = findColumnByLabel(parsed.columns, options.namesFrom);
+  const valuesColumn = findColumnByLabel(parsed.columns, options.valuesFrom);
   const trimCells = options.trimCells !== false;
   if (!namesColumn) {
     warnings.push(`Names-from column "${options.namesFrom ?? ""}" was not found.`);
@@ -97,20 +97,23 @@ function reshapeLongToWide(parsed, options, warnings, notes) {
   const outputColumnByName = new Map();
   const grouped = new Map();
   const aggregate = options.duplicateMode ?? "first";
+  const numericAggregation = aggregate === "sum" || aggregate === "mean";
   let duplicateCellCount = 0;
+  let missingNameCount = 0;
 
   for (const row of parsed.rows) {
     const idValues = idColumns.map((column) => normalizeCell(row[column.id], trimCells));
     const groupKey = JSON.stringify(idValues);
     const wideName = normalizeCell(row[namesColumn.id], true);
     if (!wideName) {
+      missingNameCount++;
       continue;
     }
     if (!outputColumnByName.has(wideName)) {
       const column = {
         id: normalizeColumnId(wideName, usedIds),
         label: wideName,
-        type: valuesColumn.type ?? "string"
+        type: numericAggregation ? "number" : valuesColumn.type ?? "string"
       };
       outputColumnByName.set(wideName, column);
       outputColumns.push(column);
@@ -127,29 +130,43 @@ function reshapeLongToWide(parsed, options, warnings, notes) {
     group.values.get(wideName).push(normalizeCell(row[valuesColumn.id], trimCells));
   }
 
+  if (missingNameCount) warnings.push(`${missingNameCount} input row(s) were omitted because the names-from column "${namesColumn.label}" was blank.`);
   if (duplicateCellCount > 0) {
-    const messages = ["sum", "mean"].includes(aggregate) ? notes : warnings;
+    const messages = numericAggregation ? notes : warnings;
     messages.push(`${duplicateCellCount} duplicate long-format value(s) were combined using "${aggregate}".`);
   }
 
-  if (["sum", "mean"].includes(aggregate)) {
+  if (numericAggregation) {
     let ignored = 0;
+    let missing = 0;
     for (const group of grouped.values()) for (const values of group.values.values()) {
-      ignored += values.filter(value => !Number.isFinite(Number(value))).length;
+      for (const value of values) {
+        if (!value.trim()) missing++;
+        else if (!Number.isFinite(Number(value))) ignored++;
+      }
     }
+    if (missing) warnings.push(`${missing} blank value(s) were omitted from "${aggregate}" aggregation.`);
     if (ignored) warnings.push(`${ignored} nonnumeric value(s) were omitted from "${aggregate}" aggregation.`);
   }
 
+  let overflowCount = 0;
   const rows = [...grouped.values()].map((group) => {
     const outputRow = {};
     idColumns.forEach((column, index) => {
       outputRow[outputColumns[index].id] = group.idValues[index];
     });
     for (const [wideName, column] of outputColumnByName.entries()) {
-      outputRow[column.id] = aggregateValues(group.values.get(wideName) ?? [], aggregate);
+      const value = aggregateValues(group.values.get(wideName) ?? [], aggregate);
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        outputRow[column.id] = "";
+        overflowCount++;
+      } else {
+        outputRow[column.id] = value;
+      }
     }
     return outputRow;
   });
+  if (overflowCount) warnings.push(`${overflowCount} aggregate cell(s) exceeded the numeric range and were left blank.`);
   return { columns: outputColumns, rows };
 }
 

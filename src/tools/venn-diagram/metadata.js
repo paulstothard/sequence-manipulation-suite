@@ -11,7 +11,10 @@ export const vennDiagramMetadata = {
   outputType: "Venn diagram, comparison report, item list, or table",
   splitInput: {
     separator: "---",
+    itemLists: true,
     allowAdd: true,
+    minPanels: 2,
+    removeLastLabel: "Remove last list",
     addLabel: "Add list",
     maxPanels: VENN_DIAGRAM_MAX_LISTS,
     panels: [
@@ -23,7 +26,7 @@ export const vennDiagramMetadata = {
   workflow: {
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
+      { id: "primary", kind: "text", label: "Selected figure, table, report or item list" },
       { id: "report", kind: "text", mediaType: "text/plain" },
       { id: "venn", kind: "text", mediaType: "image/svg+xml", label: "Venn diagram" },
       { id: "sharedItems", kind: "text", mediaType: "text/plain", label: "Shared items" },

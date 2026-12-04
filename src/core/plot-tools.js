@@ -1,5 +1,6 @@
+import { binaryScale, isNumericStatisticsColumn, sumAndMean } from "./statistics-utils.js";
 import { plotCategoryStyle, plotCategoryMarker, plotCategoryPatternDefs } from "./plot-category-style.js";
-import { normalizePlotColorScale, plotColorDomain, plotValueColor } from "./plot-color-scale.js";
+import { formatPlotNumber, normalizePlotColorScale, plotColorDomain, plotLegendColor, plotValueColor } from "./plot-color-scale.js";
 import { isolateSvgStyles } from "./svg-style-scope.js";
 import "../vendor/d3/d3.min.js";
 import {
@@ -16,16 +17,18 @@ import {
   annotatePointCrowding,
   pointCrowdingFact,
   pointSamplingFact,
+  sampleScatterExtrema,
   sampleStratifiedPoints
 } from "./point-plot-inspection.js";
 import {
+  limitedPlotLabel,
   makePlotAxisLabel,
   makePublicationPlotStyle,
   publicationPlotCss,
   publicationSvgAttributes,
   SMS3_PLOT_THEME
 } from "./publication-plot-style.js";
-import { findColumn, parseDelimitedTable } from "./table.js";
+import { findColumn, findColumnByLabel, parseDelimitedTable, reproducibleColumnName } from "./table.js";
 
 export const scatterPlotColumns = [
   { id: "label", label: "Label", type: "string" },
@@ -167,12 +170,10 @@ function extent(values) {
   const d3Extent = getD3()?.extent?.(finite);
   let min = Number.isFinite(d3Extent?.[0]) ? d3Extent[0] : Math.min(...finite);
   let max = Number.isFinite(d3Extent?.[1]) ? d3Extent[1] : Math.max(...finite);
-  if (min === max) {
-    min -= 0.5;
-    max += 0.5;
-  }
-  const pad = (max - min) * 0.05;
-  return [min - pad, max + pad];
+  const pad = min === max
+    ? Math.max(0.55, Math.abs(min) * 0.05)
+    : max * 0.05 - min * 0.05;
+  return [Math.max(-Number.MAX_VALUE, min - pad), Math.min(Number.MAX_VALUE, max + pad)];
 }
 
 function hasAxisLimitValue(value) {
@@ -235,6 +236,9 @@ export function axisRenderOptions(options = {}, warnings) {
 }
 
 function scale(value, domainMin, domainMax, rangeMin, rangeMax) {
+  if (!Number.isFinite(domainMax - domainMin) && Number.isFinite(domainMin) && Number.isFinite(domainMax)) {
+    return scale(value / 2, domainMin / 2, domainMax / 2, rangeMin, rangeMax);
+  }
   const d3 = getD3();
   if (d3?.scaleLinear) {
     return d3.scaleLinear().domain([domainMin, domainMax]).range([rangeMin, rangeMax])(value);
@@ -254,6 +258,9 @@ function niceNumber(value) {
 }
 
 function makeAxisTicks(min, max, count = 5) {
+  if (!Number.isFinite(max - min) && Number.isFinite(min) && Number.isFinite(max)) {
+    return makeAxisTicks(min / 2, max / 2, count).map(tick => tick * 2);
+  }
   const d3 = getD3();
   if (d3?.ticks) {
     const ticks = d3.ticks(min, max, count);
@@ -328,7 +335,10 @@ function quantile(sortedValues, probability) {
   const lower = Math.floor(index);
   const upper = Math.ceil(index);
   if (lower === upper) return sortedValues[lower];
-  return sortedValues[lower] + (sortedValues[upper] - sortedValues[lower]) * (index - lower);
+  const weight = index - lower;
+  const step = sortedValues[upper] - sortedValues[lower];
+  return Number.isFinite(step) ? sortedValues[lower] + step * weight
+    : sortedValues[lower] * (1 - weight) + sortedValues[upper] * weight;
 }
 
 function sampleStandardDeviation(values) {
@@ -338,29 +348,28 @@ function sampleStandardDeviation(values) {
   return Math.sqrt(variance);
 }
 
-function defaultBandwidth(values, valueRange) {
-  // Robust Silverman-style rule of thumb for Gaussian KDE bandwidth:
-  // 0.9 * min(sample SD, IQR / 1.34) * n^(-1/5). See Silverman BW, 1986.
-  if (values.length < 2) return Math.max(valueRange / 12, 1);
-  const sorted = values.slice().sort((a, b) => a - b);
+function defaultBandwidth(sorted, domainMin, domainMax) {
+  const unit = binaryScale(sorted);
+  const values = sorted.map(value => value / unit);
   const sd = sampleStandardDeviation(values);
-  const iqr = quantile(sorted, 0.75) - quantile(sorted, 0.25);
-  const robustScale = iqr > 0 ? Math.min(sd || iqr / 1.34, iqr / 1.34) : sd;
-  const scaleValue = robustScale > 0 ? robustScale : Math.max(valueRange / 8, 1);
-  return Math.max(1e-9, 0.9 * scaleValue * values.length ** (-1 / 5));
+  const iqr = quantile(values, 0.75) - quantile(values, 0.25);
+  const robustScale = iqr > 0 ? Math.min(sd, iqr / 1.34) : sd;
+  if (robustScale > 0) return (0.9 * robustScale * values.length ** (-1 / 5)) * unit;
+  const divisor = values.length === 1 ? 12 : 8;
+  return (domainMax / divisor - domainMin / divisor) || 1;
 }
 
 function gaussianKernelDensity(values, grid, bandwidth) {
-  const normalizer = values.length * bandwidth * Math.sqrt(2 * Math.PI);
-  if (values.length === 0 || normalizer <= 0) {
-    return grid.map((value) => ({ value, density: 0 }));
-  }
-  return grid.map((value) => {
+  if (!(bandwidth > 0) || !Number.isFinite(bandwidth)) throw new Error("Violin bandwidth cannot be represented. Rescale the measurements.");
+  return grid.map(value => {
     const total = values.reduce((sum, observed) => {
-      const z = (value - observed) / bandwidth;
+      const delta = value - observed;
+      const z = Number.isFinite(delta) ? delta / bandwidth : value / bandwidth - observed / bandwidth;
       return sum + Math.exp(-0.5 * z * z);
     }, 0);
-    return { value, density: total / normalizer };
+    const density = (total / values.length / Math.sqrt(2 * Math.PI)) / bandwidth;
+    if (!Number.isFinite(density)) throw new Error("Violin density exceeds the numerical range. Increase the bandwidth or rescale the measurements.");
+    return { value, density };
   });
 }
 
@@ -386,9 +395,9 @@ function limitedRowsForSvg(rows, limit, warnings, label) {
   return rows.slice(0, limit);
 }
 
-export function stratifiedRowsForSvg(rows, limit, warnings, label, getGroup = (row) => row.group ?? "Data") {
+export function stratifiedRowsForSvg(rows, limit, warnings, label, getGroup = (row) => row.group ?? "Data", preserveEndpoints = false) {
   if (rows.length <= limit) return rows;
-  const sampled = sampleStratifiedPoints(rows, limit, { getGroup });
+  const sampled = sampleStratifiedPoints(rows, limit, { getGroup, preserveEndpoints });
   warnings.push(`${label} SVG draws a deterministic group-stratified sample of ${sampled.length.toLocaleString()} point(s); the table output contains all ${rows.length.toLocaleString()} parsed row(s).`);
   return sampled;
 }
@@ -412,13 +421,12 @@ function limitedManhattanRowsForSvg(rows, limit, warnings) {
   }
   warnings.push(`Manhattan plot SVG draws a deterministic chromosome-stratified sample of ${limit.toLocaleString()} point(s), plus top-marker labels when enabled; the point table contains all ${rows.length.toLocaleString()} parsed row(s).`);
   const sampled = sampleStratifiedPoints(rows, limit, { getGroup: (row) => row.chromosome });
-  const byPosition = new Map(sampled.map((row) => [row.plot_position, row]));
+  const selected = new Set(sampled);
   for (const row of rows) {
-    if (row.top_marker === "yes") {
-      byPosition.set(row.plot_position, row);
-    }
+    if (row.top_marker === "yes") selected.add(row);
   }
-  return [...byPosition.values()].sort((left, right) => left.plot_position - right.plot_position);
+  // Coincident points are still distinct supplied observations.
+  return rows.filter(row => selected.has(row));
 }
 
 function chromosomeSortKey(value) {
@@ -553,19 +561,22 @@ export function inverseNormalCdf(probability) {
 }
 
 export function makeScatterPlot(input, options = {}) {
+  const renderFigure = options.outputFormat !== "point-tsv";
   const table = parseDelimitedTable(input, {
     delimiter: options.delimiter ?? "auto",
     hasHeader: options.hasHeader !== false
   });
-  const numeric = firstNumericColumns(table.columns, 2);
-  const xColumn = findColumn(table.columns, options.xColumn) ?? numeric[0];
-  const yColumn = findColumn(table.columns, options.yColumn) ?? numeric.find((column) => column.id !== xColumn?.id);
-  const groupColumn = findColumn(table.columns, options.groupColumn);
-  const labelColumn = findColumn(table.columns, options.labelColumn) ?? table.columns[0];
+  const numeric = table.columns.filter(column => column.type === "number" || isNumericStatisticsColumn(table.rows, column.id));
+  const xColumn = findColumnByLabel(table.columns, options.xColumn) ?? numeric[0];
+  const yColumn = findColumnByLabel(table.columns, options.yColumn) ?? numeric.find((column) => column.id !== xColumn?.id);
+  const groupColumn = findColumnByLabel(table.columns, options.groupColumn);
+  const labelColumn = findColumnByLabel(table.columns, options.labelColumn) ?? table.columns[0];
+  const roles = Object.fromEntries(Object.entries({ xColumn, yColumn, groupColumn, labelColumn })
+    .map(([id, column]) => [id, reproducibleColumnName(table.columns, column)]));
   const warnings = [...table.warnings];
   if (!xColumn || !yColumn) {
     warnings.push("Two numeric columns are required for a scatter plot.");
-    return { table, rows: [], warnings, svg: renderEmptyPlot("Scatter plot", warnings) };
+    return { table, roles, rows: [], warnings, svg: renderFigure ? renderEmptyPlot("Scatter plot", warnings) : undefined };
   }
   let skipped = 0;
   const rows = table.rows.map((row, index) => ({
@@ -584,18 +595,17 @@ export function makeScatterPlot(input, options = {}) {
   if (rows.length === 0) {
     warnings.push("No rows had numeric values for both selected axes.");
   }
-  const svgRows = stratifiedRowsForSvg(
-    rows,
-    parsePositiveInteger(options.maxPointsDrawn, DEFAULT_SCATTER_POINT_LIMIT, 100, MAX_DENSE_SVG_POINTS),
-    warnings,
-    "Scatter plot",
-    (row) => row.group || "Data"
-  );
+  const limit = parsePositiveInteger(options.maxPointsDrawn, DEFAULT_SCATTER_POINT_LIMIT, 100, MAX_DENSE_SVG_POINTS);
+  const svgRows = renderFigure ? sampleScatterExtrema(rows, limit, ["x", "y"]) : [];
+  if (renderFigure && rows.length > limit) {
+    warnings.push(`Scatter plot SVG draws a deterministic group-stratified sample of ${limit.toLocaleString()} points including both axes' extrema. The point table contains all ${rows.length.toLocaleString()} parsed rows.`);
+  }
   return {
     table,
     rows,
+    roles,
     warnings,
-    svg: renderScatterSvg(svgRows, {
+    svg: renderFigure ? renderScatterSvg(svgRows, {
       title: options.title || "Scatter plot",
       xLabel: makePlotAxisLabel(xColumn.label, options.xAxisLabel, options.xAxisUnit),
       yLabel: makePlotAxisLabel(yColumn.label, options.yAxisLabel, options.yAxisUnit),
@@ -603,7 +613,7 @@ export function makeScatterPlot(input, options = {}) {
       totalPointCount: rows.length,
       sampleMethod: "group-stratified",
       ...axisRenderOptions(options, warnings)
-    })
+    }) : undefined
   };
 }
 
@@ -612,29 +622,29 @@ export function makeVolcanoPlot(input, options = {}) {
     delimiter: options.delimiter ?? "auto",
     hasHeader: options.hasHeader !== false
   });
-  const numeric = firstNumericColumns(table.columns, 2);
+  const numeric = table.columns.filter(c => c.type === "number" || isNumericStatisticsColumn(table.rows, c.id));
   const foldChangeColumn =
-    findColumn(table.columns, options.foldChangeColumn) ??
-    findColumn(table.columns, "log2_fold_change") ??
-    findColumn(table.columns, "log2fc") ??
+    findColumnByLabel(table.columns, options.foldChangeColumn) ??
+    findColumnByLabel(table.columns, "log2_fold_change") ??
+    findColumnByLabel(table.columns, "log2fc") ??
     numeric[0];
   const pValueColumn =
-    findColumn(table.columns, options.pValueColumn) ??
-    findColumn(table.columns, "adjusted_p_value") ??
-    findColumn(table.columns, "padj") ??
-    findColumn(table.columns, "p_value") ??
+    findColumnByLabel(table.columns, options.pValueColumn) ??
+    findColumnByLabel(table.columns, "adjusted_p_value") ??
+    findColumnByLabel(table.columns, "padj") ??
+    findColumnByLabel(table.columns, "p_value") ??
     numeric.find((column) => column.id !== foldChangeColumn?.id);
   const labelColumn =
-    findColumn(table.columns, options.labelColumn) ??
-    findColumn(table.columns, "gene_id") ??
-    findColumn(table.columns, "gene") ??
+    findColumnByLabel(table.columns, options.labelColumn) ??
+    findColumnByLabel(table.columns, "gene_id") ??
+    findColumnByLabel(table.columns, "gene") ??
     table.columns[0];
   const warnings = [...table.warnings];
   if (!foldChangeColumn || !pValueColumn) {
     warnings.push("A log2 fold-change column and a p-value column are required for a volcano plot.");
     return { table, rows: [], warnings, svg: renderEmptyPlot("Volcano plot", warnings) };
   }
-  const foldChangeCutoff = Math.max(0, Number(options.foldChangeCutoff) || 1);
+  const foldChangeCutoff = Math.max(0, asNumber(options.foldChangeCutoff) ?? 1);
   const pValueCutoff = Math.min(1, Math.max(Number(options.pValueCutoff) || 0.05, Number.MIN_VALUE));
   let skipped = 0;
   const rows = table.rows.map((row, index) => {
@@ -646,17 +656,17 @@ export function makeVolcanoPlot(input, options = {}) {
       return null;
     }
     const significant = pValue <= pValueCutoff && Math.abs(log2FoldChange) >= foldChangeCutoff;
-    const direction = log2FoldChange >= foldChangeCutoff ? "up" : log2FoldChange <= -foldChangeCutoff ? "down" : "not significant";
+    const direction = log2FoldChange > 0 ? "up" : log2FoldChange < 0 ? "down" : "not significant";
     return {
       label,
-      log2_fold_change: round(log2FoldChange),
-      p_value: round(pValue, 10),
-      neg_log10_p: round(-Math.log10(Math.max(pValue, Number.MIN_VALUE))),
+      log2_fold_change: log2FoldChange,
+      p_value: pValue,
+      neg_log10_p: -Math.log10(pValue),
       class: significant ? direction : "not significant"
     };
   }).filter(Boolean);
   if (skipped > 0) {
-    warnings.push(`Skipped ${skipped} row(s) without valid numeric log2 fold change and p value between 0 and 1.`);
+    warnings.push(`Skipped ${skipped} row(s) without valid numeric log2 fold change and p value in (0, 1].`);
   }
   if (rows.length === 0) {
     warnings.push("No rows had valid values for the selected volcano plot columns.");
@@ -672,7 +682,9 @@ export function makeVolcanoPlot(input, options = {}) {
     table,
     rows,
     warnings,
+    roles: { foldChangeColumn: reproducibleColumnName(table.columns, foldChangeColumn), pValueColumn: reproducibleColumnName(table.columns, pValueColumn), labelColumn: reproducibleColumnName(table.columns, labelColumn) },
     svg: renderVolcanoSvg(svgRows, {
+      domainRows: rows,
       title: options.title || "Volcano plot",
       xLabel: makePlotAxisLabel(foldChangeColumn.label, options.xAxisLabel, options.xAxisUnit),
       yLabel: makePlotAxisLabel(`−log10(${pValueColumn.label})`, options.yAxisLabel, options.yAxisUnit),
@@ -685,35 +697,48 @@ export function makeVolcanoPlot(input, options = {}) {
   };
 }
 
+function parseManhattanPosition(value) {
+  const text = String(value ?? "").trim();
+  const number = Number(text);
+  if (!Number.isSafeInteger(number) || number < 0) return null;
+  const match = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+  if (!match || !(match[1] || match[2])) return null;
+  const fraction = match[2] ?? "";
+  const decimalPlaces = fraction.length - Number(match[3] ?? 0);
+  const digits = match[1] + fraction;
+  return decimalPlaces > 0 && /[1-9]/.test(digits.slice(-decimalPlaces)) ? null : number;
+}
+
 export function makeManhattanPlot(input, options = {}) {
   const table = parseDelimitedTable(input, {
     delimiter: options.delimiter ?? "auto",
     hasHeader: options.hasHeader !== false
   });
   const chromosomeColumn =
-    findColumn(table.columns, options.chromosomeColumn) ??
-    findColumn(table.columns, "CHR") ??
-    findColumn(table.columns, "chromosome") ??
-    findColumn(table.columns, "chrom");
+    findColumnByLabel(table.columns, options.chromosomeColumn) ??
+    findColumnByLabel(table.columns, "CHR") ??
+    findColumnByLabel(table.columns, "chromosome") ??
+    findColumnByLabel(table.columns, "chrom");
   const pValueColumn =
-    findColumn(table.columns, options.pValueColumn) ??
-    findColumn(table.columns, "P") ??
-    findColumn(table.columns, "p_value") ??
-    findColumn(table.columns, "pvalue");
+    findColumnByLabel(table.columns, options.pValueColumn) ??
+    findColumnByLabel(table.columns, "P") ??
+    findColumnByLabel(table.columns, "p_value") ??
+    findColumnByLabel(table.columns, "pvalue");
   const markerColumn =
-    findColumn(table.columns, options.markerColumn) ??
-    findColumn(table.columns, "SNP") ??
-    findColumn(table.columns, "marker") ??
-    findColumn(table.columns, "id") ??
+    findColumnByLabel(table.columns, options.markerColumn) ??
+    findColumnByLabel(table.columns, "SNP") ??
+    findColumnByLabel(table.columns, "marker") ??
+    findColumnByLabel(table.columns, "id") ??
     table.columns[0];
   const requestedPosition = String(options.positionColumn ?? "BP").trim();
   const positionColumn = requestedPosition
-    ? (findColumn(table.columns, requestedPosition) ?? findColumn(table.columns, "BP") ?? findColumn(table.columns, "position") ?? findColumn(table.columns, "pos"))
+    ? (findColumnByLabel(table.columns, requestedPosition) ?? (options.positionColumn === undefined ? (findColumnByLabel(table.columns, "position") ?? findColumnByLabel(table.columns, "pos")) : null))
     : null;
+  const selected = { chromosomeColumn, pValueColumn, markerColumn, positionColumn };
   const warnings = [...table.warnings];
   if (!chromosomeColumn || !pValueColumn || !markerColumn) {
     warnings.push("Chromosome, p-value, and marker columns are required for a Manhattan plot.");
-    return { table, rows: [], warnings, svg: renderEmptyPlot("Manhattan plot", warnings) };
+    return { table, selected, rows: [], warnings, svg: renderEmptyPlot("Manhattan plot", warnings) };
   }
   if (requestedPosition && !positionColumn) {
     warnings.push(`Position column "${requestedPosition}" was not found; sequential positions were assigned within each chromosome.`);
@@ -725,13 +750,13 @@ export function makeManhattanPlot(input, options = {}) {
   const rawRows = table.rows.map((row, index) => {
     const chromosome = String(row[chromosomeColumn.id] ?? "").trim();
     const pValue = asNumber(row[pValueColumn.id]);
-    const position = positionColumn ? asNumber(row[positionColumn.id]) : null;
+    const position = positionColumn ? parseManhattanPosition(row[positionColumn.id]) : null;
     const marker = String(row[markerColumn.id] ?? `Row ${index + 1}`).trim() || `Row ${index + 1}`;
     if (!chromosome || pValue === null || pValue <= 0 || pValue > 1) {
       skipped += 1;
       return null;
     }
-    if (positionColumn && (position === null || position < 0 || !Number.isInteger(position))) {
+    if (positionColumn && position === null) {
       skipped += 1;
       return null;
     }
@@ -745,7 +770,7 @@ export function makeManhattanPlot(input, options = {}) {
   }).filter(Boolean).filter((row) => !chromosomeFilterSet || chromosomeFilterSet.has(row.chromosome));
 
   if (skipped > 0) {
-    warnings.push(`Skipped ${skipped} row(s) without a chromosome, a p value in (0, 1], or a valid integer position when a position column was used.`);
+    warnings.push(`Skipped ${skipped} row(s) without a chromosome, a p value in (0, 1], or a valid integer position from 0 to 9007199254740991 when a position column was used.`);
   }
   if (chromosomeFilterSet && rawRows.length === 0) {
     warnings.push("No rows remained after applying the chromosome filter.");
@@ -783,6 +808,9 @@ export function makeManhattanPlot(input, options = {}) {
     if (!length) continue;
     chromosomeOffsets.set(chromosome, cumulativePosition);
     cumulativePosition += length;
+    if (!Number.isSafeInteger(cumulativePosition)) {
+      throw new Error("Combined positions exceed the exact integer range. Filter the categories or use sequential positions.");
+    }
   }
 
   const chromosomeStats = new Map();
@@ -805,13 +833,13 @@ export function makeManhattanPlot(input, options = {}) {
       marker: row.marker,
       chromosome: row.chromosome,
       position: row.position,
-      p_value: round(row.pValue, 12),
-      neg_log10_p: round(negLog),
+      p_value: row.pValue,
+      neg_log10_p: row.pValue === 1 ? 0 : negLog,
       plot_position: round(plotPosition),
       chromosome_center: 0,
       top_marker: "no"
     };
-    if (!stats.maxRow || tableRow.neg_log10_p > stats.maxRow.neg_log10_p) {
+    if (!stats.maxRow || tableRow.p_value < stats.maxRow.p_value) {
       stats.maxRow = tableRow;
     }
     chromosomeStats.set(row.chromosome, stats);
@@ -835,10 +863,12 @@ export function makeManhattanPlot(input, options = {}) {
   const significanceLines = manhattanSignificanceLines(options, warnings);
   return {
     table,
+    selected,
     rows,
     warnings,
     svg: renderManhattanSvg(svgRows, {
-      title: options.title || "Manhattan Plot",
+      title: options.title || (chromosomeColumn.label === "CHR" && markerColumn.label === "SNP" && pValueColumn.label === "P"
+        ? "Genome-wide marker associations" : "Manhattan Plot"),
       xLabel: makePlotAxisLabel(options.xLabel || "Chromosome", options.xAxisLabel, options.xAxisUnit),
       yLabel: makePlotAxisLabel(options.yLabel || "−log10(p-value)", options.yAxisLabel, options.yAxisUnit),
       width: parsePositiveInteger(options.plotWidth, 1100, 640, 2400),
@@ -932,32 +962,40 @@ export function makeLinePlot(input, options = {}) {
     delimiter: options.delimiter ?? "auto",
     hasHeader: options.hasHeader !== false
   });
-  const numeric = firstNumericColumns(table.columns, 2);
-  const xColumn = findColumn(table.columns, options.xColumn) ?? numeric[0];
-  const yColumn = findColumn(table.columns, options.yColumn) ?? numeric.find((column) => column.id !== xColumn?.id);
-  const seriesColumn =
-    findColumn(table.columns, options.seriesColumn) ??
-    findColumn(table.columns, "condition") ??
-    findColumn(table.columns, "treatment") ??
-    findColumn(table.columns, "group");
-  const labelColumn = findColumn(table.columns, options.labelColumn) ?? table.columns[0];
+  const named = name => findColumnByLabel(table.columns, name);
+  const numeric = table.columns.filter(column => column.type === "number" || isNumericStatisticsColumn(table.rows, column.id));
+  const chosenY = named(options.yColumn);
+  const xColumn = named(options.xColumn) ?? numeric.find(column => column !== chosenY);
+  const yColumn = chosenY ?? numeric.find(column => column !== xColumn);
+  const seriesColumn = options.seriesColumn === "" ? null :
+    named(options.seriesColumn) ?? named("condition") ?? named("treatment") ?? named("group");
+  const labelColumn = options.labelColumn === "" ? null : named(options.labelColumn) ?? table.columns[0];
+  const selected = { xColumn, yColumn, seriesColumn, labelColumn };
   const warnings = [...table.warnings];
   if (!xColumn || !yColumn) {
     warnings.push("Two numeric columns are required for a line plot.");
-    return { table, rows: [], warnings, svg: renderEmptyPlot("Line plot", warnings) };
+    return { table, selected, rows: [], warnings, svg: renderEmptyPlot("Line plot", warnings) };
   }
-  let skipped = 0;
-  const rows = table.rows.map((row, index) => ({
+  const ordered = table.rows.map((row, index) => ({
     label: String(row[labelColumn?.id] ?? `Row ${index + 1}`),
     x: asNumber(row[xColumn.id]),
     y: asNumber(row[yColumn.id]),
     series: seriesColumn ? String(row[seriesColumn.id] ?? "") : "Data"
-  })).filter((row) => {
-    const keep = row.x !== null && row.y !== null;
-    if (!keep) skipped += 1;
-    return keep;
-  })
-    .sort((a, b) => String(a.series).localeCompare(String(b.series)) || a.x - b.x);
+  })).filter(row => row.x !== null)
+    .sort((a, b) => a.series.localeCompare(b.series) || a.x - b.x);
+  const rows = [];
+  const segments = new Map();
+  const segmentFor = new Map();
+  for (const point of ordered) {
+    const segment = segments.get(point.series) ?? 0;
+    if (point.y === null) {
+      segments.set(point.series, segment + 1);
+    } else {
+      rows.push(point);
+      segmentFor.set(point, segment);
+    }
+  }
+  const skipped = table.rows.length - rows.length;
   if (skipped > 0) {
     warnings.push(`Skipped ${skipped} row(s) without numeric values for both selected line-plot axes.`);
   }
@@ -969,17 +1007,20 @@ export function makeLinePlot(input, options = {}) {
     parsePositiveInteger(options.maxPointsDrawn, DEFAULT_LINE_POINT_LIMIT, 100, MAX_DENSE_SVG_POINTS),
     warnings,
     "Line plot",
-    (row) => row.series || "Data"
+    row => JSON.stringify([row.series, segmentFor.get(row)]), true
   );
   return {
     table,
+    selected,
     rows,
     warnings,
-    svg: renderLineSvg(svgRows, {
-      title: options.title || "Line plot",
+    svg: renderLineSvg(svgRows.map(point => ({ ...point, segment: segmentFor.get(point) })), {
+      title: options.title || (xColumn.label === "time_hr" && yColumn.label === "mean_tpm" ? "Expression time course" : "Line plot"),
       xLabel: makePlotAxisLabel(xColumn.label, options.xAxisLabel, options.xAxisUnit),
       yLabel: makePlotAxisLabel(yColumn.label, options.yAxisLabel, options.yAxisUnit),
-      showLegend: seriesColumn !== null,
+      showLegend: Boolean(seriesColumn),
+      xDomain: extent(rows.map(row => row.x)),
+      yDomain: extent(rows.map(row => row.y)),
       totalPointCount: rows.length,
       sampleMethod: "series-stratified",
       ...axisRenderOptions(options, warnings)
@@ -994,13 +1035,13 @@ export function makeBarPlot(input, options = {}) {
   });
   const stringColumns = firstStringColumns(table.columns, 2);
   const numeric = firstNumericColumns(table.columns, 1);
-  const categoryColumn = findColumn(table.columns, options.categoryColumn) ?? findColumn(table.columns, "gene_id") ?? stringColumns[0] ?? table.columns[0];
-  const valueColumn = findColumn(table.columns, options.valueColumn) ?? numeric[0];
-  const groupColumn =
-    findColumn(table.columns, options.groupColumn) ??
-    findColumn(table.columns, "condition") ??
-    findColumn(table.columns, "treatment") ??
-    findColumn(table.columns, "group") ??
+  const categoryColumn = findColumnByLabel(table.columns, options.categoryColumn) ?? findColumnByLabel(table.columns, "gene_id") ?? stringColumns[0] ?? table.columns[0];
+  const valueColumn = findColumnByLabel(table.columns, options.valueColumn) ?? numeric[0];
+  const groupColumn = options.groupColumn === "" ? null :
+    findColumnByLabel(table.columns, options.groupColumn) ??
+    findColumnByLabel(table.columns, "condition") ??
+    findColumnByLabel(table.columns, "treatment") ??
+    findColumnByLabel(table.columns, "group") ??
     (stringColumns[1]?.id !== categoryColumn?.id ? stringColumns[1] : null);
   const warnings = [...table.warnings];
   if (!categoryColumn || !valueColumn) {
@@ -1029,12 +1070,14 @@ export function makeBarPlot(input, options = {}) {
     warnings,
     "Bar plot"
   );
+  const defaultTitle = categoryColumn.label === "gene_id" && valueColumn.label === "mean_tpm" && groupColumn?.label === "condition"
+    ? "Expression by gene and condition" : "Bar plot";
   return {
     table,
     rows,
     warnings,
     svg: renderBarSvg(svgRows, {
-      title: options.title || "Bar plot",
+      title: options.title || defaultTitle,
       xLabel: makePlotAxisLabel(categoryColumn.label, options.xAxisLabel, options.xAxisUnit),
       yLabel: makePlotAxisLabel(valueColumn.label, options.yAxisLabel, options.yAxisUnit),
       showLegend: groupColumn !== null,
@@ -1050,28 +1093,33 @@ export function makeBoxPlot(input, options = {}) {
   });
   const numeric = firstNumericColumns(table.columns, 1);
   const stringColumns = firstStringColumns(table.columns, 1);
-  const valueColumn = findColumn(table.columns, options.valueColumn) ?? numeric[0];
-  const groupColumn =
-    findColumn(table.columns, options.groupColumn) ??
-    findColumn(table.columns, "treatment") ??
-    findColumn(table.columns, "condition") ??
-    findColumn(table.columns, "group") ??
-    stringColumns[0];
+  const valueColumn = findColumnByLabel(table.columns, options.valueColumn) ?? numeric[0];
+  const groupColumn = options.groupColumn === "" ? null :
+    findColumnByLabel(table.columns, options.groupColumn) ??
+    findColumnByLabel(table.columns, "treatment") ??
+    findColumnByLabel(table.columns, "condition") ??
+    findColumnByLabel(table.columns, "group") ??
+    stringColumns.find(column => column !== valueColumn);
   const warnings = [...table.warnings];
   if (!valueColumn) {
     warnings.push("A numeric value column is required for a box plot.");
     return { table, rows: [], outliers: [], warnings, svg: renderEmptyPlot("Box plot", warnings) };
   }
   const grouped = new Map();
+  const labels = new Set(groupColumn ? table.rows.map(row => String(row[groupColumn.id] ?? "").trim()) : []);
+  let blankLabel = "(blank)";
+  while (labels.has(blankLabel)) blankLabel = "(" + blankLabel + ")";
+
   let skipped = 0;
   for (const row of table.rows) {
-    const group = groupColumn ? String(row[groupColumn.id] ?? "").trim() || "(blank)" : "All rows";
+    const group = groupColumn ? String(row[groupColumn.id] ?? "").trim() || blankLabel : "All rows";
     const value = asNumber(row[valueColumn.id]);
     if (value === null) {
       skipped += 1;
       continue;
     }
-    grouped.set(group, [...(grouped.get(group) ?? []), value]);
+    if (!grouped.has(group)) grouped.set(group, []);
+    grouped.get(group).push(value);
   }
   const rows = [];
   const outliers = [];
@@ -1086,18 +1134,18 @@ export function makeBoxPlot(input, options = {}) {
     const upperFence = q3 + 1.5 * iqr;
     const inlierValues = sorted.filter((value) => value >= lowerFence && value <= upperFence);
     const groupOutliers = sorted.filter((value) => value < lowerFence || value > upperFence);
-    outliers.push(...groupOutliers.map((value) => ({ group, value: round(value) })));
-    points.push(...values.map((value, index) => ({ group, value: round(value), index: index + 1 })));
+    for (const value of groupOutliers) outliers.push({ group, value });
+    values.forEach((value, i) => points.push({ group, value, index: i + 1 }));
     rows.push({
       group,
       count: sorted.length,
-      min: round(sorted[0]),
-      q1: round(q1),
-      median: round(median),
-      q3: round(q3),
-      max: round(sorted[sorted.length - 1]),
-      whisker_low: round(inlierValues[0] ?? sorted[0]),
-      whisker_high: round(inlierValues[inlierValues.length - 1] ?? sorted[sorted.length - 1]),
+      min: sorted[0],
+      q1: q1,
+      median: median,
+      q3: q3,
+      max: sorted[sorted.length - 1],
+      whisker_low: inlierValues[0] ?? sorted[0],
+      whisker_high: inlierValues[inlierValues.length - 1] ?? sorted[sorted.length - 1],
       outlier_count: groupOutliers.length
     });
   }
@@ -1112,6 +1160,8 @@ export function makeBoxPlot(input, options = {}) {
   if (points.length > plottedPoints.length) {
     warnings.push(`Box plot SVG draws a deterministic group-stratified sample of ${plottedPoints.length.toLocaleString()} individual measurement dot(s); quartiles and the table use all ${points.length.toLocaleString()} numeric value(s).`);
   }
+  const defaultTitle = valueColumn.label === "rin" && groupColumn?.label === "treatment"
+    ? "RNA integrity by treatment" : "Box plot";
   return {
     table,
     rows,
@@ -1119,7 +1169,7 @@ export function makeBoxPlot(input, options = {}) {
     points,
     warnings,
     svg: renderBoxSvg(rows, outliers, {
-      title: options.title || "Box plot",
+      title: options.title || defaultTitle,
       xLabel: makePlotAxisLabel(groupColumn?.label ?? "Group", options.xAxisLabel, options.xAxisUnit),
       yLabel: makePlotAxisLabel(valueColumn.label, options.yAxisLabel, options.yAxisUnit),
       points: plottedPoints,
@@ -1134,15 +1184,15 @@ export function makeViolinPlot(input, options = {}) {
     delimiter: options.delimiter ?? "auto",
     hasHeader: options.hasHeader !== false
   });
-  const numeric = firstNumericColumns(table.columns, 1);
+  const numeric = table.columns.filter(c => c.type === "number" || isNumericStatisticsColumn(table.rows, c.id));
   const stringColumns = firstStringColumns(table.columns, 1);
-  const valueColumn = findColumn(table.columns, options.valueColumn) ?? numeric[0];
-  const groupColumn =
-    findColumn(table.columns, options.groupColumn) ??
-    findColumn(table.columns, "treatment") ??
-    findColumn(table.columns, "condition") ??
-    findColumn(table.columns, "group") ??
-    stringColumns[0];
+  const valueColumn = findColumnByLabel(table.columns, options.valueColumn) ?? numeric[0];
+  const groupColumn = options.groupColumn === "" ? null :
+    findColumnByLabel(table.columns, options.groupColumn) ??
+    findColumnByLabel(table.columns, "treatment") ??
+    findColumnByLabel(table.columns, "condition") ??
+    findColumnByLabel(table.columns, "group") ??
+    stringColumns.find(column => column !== valueColumn);
   const warnings = [...table.warnings];
   if (!valueColumn) {
     warnings.push("A numeric value column is required for a violin plot.");
@@ -1156,6 +1206,9 @@ export function makeViolinPlot(input, options = {}) {
     };
   }
   const grouped = new Map();
+  const labels = new Set(groupColumn ? table.rows.map(row => String(row[groupColumn.id] ?? "").trim()) : []);
+  let blankLabel = "(blank)";
+  while (labels.has(blankLabel)) blankLabel = "(" + blankLabel + ")";
   const points = [];
   const pointLabelColumn = table.columns.find((column) =>
     column.id !== valueColumn.id
@@ -1166,7 +1219,7 @@ export function makeViolinPlot(input, options = {}) {
   );
   let skipped = 0;
   for (const [rowIndex, row] of table.rows.entries()) {
-    const group = groupColumn ? String(row[groupColumn.id] ?? "").trim() || "(blank)" : "All rows";
+    const group = groupColumn ? String(row[groupColumn.id] ?? "").trim() || blankLabel : "All rows";
     const value = asNumber(row[valueColumn.id]);
     if (value === null) {
       skipped += 1;
@@ -1178,7 +1231,7 @@ export function makeViolinPlot(input, options = {}) {
     const pointLabel = pointLabelColumn ? String(row[pointLabelColumn.id] ?? "").trim() : "";
     points.push({
       group,
-      value: round(value),
+      value,
       index: values.length,
       sourceRow: rowIndex + 1,
       pointLabel,
@@ -1197,7 +1250,7 @@ export function makeViolinPlot(input, options = {}) {
   }
   const [domainMin, domainMax] = extent(allValues);
   const gridPoints = parsePositiveInteger(options.gridPoints, DEFAULT_VIOLIN_GRID_POINTS, 24, 200);
-  const grid = Array.from({ length: gridPoints }, (_, index) => domainMin + ((domainMax - domainMin) * index) / Math.max(1, gridPoints - 1));
+  const grid = Array.from({ length: gridPoints }, (_, index) => quantile([domainMin, domainMax], index / (gridPoints - 1)));
   const fixedBandwidth = Number(options.bandwidth);
   const hasFixedBandwidth = Number.isFinite(fixedBandwidth) && fixedBandwidth > 0;
   const summaries = [];
@@ -1205,20 +1258,20 @@ export function makeViolinPlot(input, options = {}) {
   for (const [group, values] of grouped.entries()) {
     const sorted = values.slice().sort((a, b) => a - b);
     if (sorted.length === 0) continue;
-    const bandwidth = hasFixedBandwidth ? fixedBandwidth : defaultBandwidth(sorted, domainMax - domainMin);
+    const bandwidth = hasFixedBandwidth ? fixedBandwidth : defaultBandwidth(sorted, domainMin, domainMax);
     const q1 = quantile(sorted, 0.25);
     const median = quantile(sorted, 0.5);
     const q3 = quantile(sorted, 0.75);
     summaries.push({
       group,
       count: sorted.length,
-      min: round(sorted[0]),
-      q1: round(q1),
-      median: round(median),
-      mean: round(sorted.reduce((sum, value) => sum + value, 0) / sorted.length),
-      q3: round(q3),
-      max: round(sorted[sorted.length - 1]),
-      bandwidth: round(bandwidth)
+      min: sorted[0],
+      q1: q1,
+      median: median,
+      mean: sumAndMean(sorted).mean,
+      q3: q3,
+      max: sorted[sorted.length - 1],
+      bandwidth: bandwidth
     });
     rawDensityRows.push(...gaussianKernelDensity(sorted, grid, bandwidth).map((row) => ({
       group,
@@ -1226,12 +1279,12 @@ export function makeViolinPlot(input, options = {}) {
       density: row.density
     })));
   }
-  const maxDensity = Math.max(0, ...rawDensityRows.map((row) => row.density));
+  const maxDensity = rawDensityRows.reduce((max, row) => Math.max(max, row.density), 0);
   const densityRows = rawDensityRows.map((row) => ({
     group: row.group,
-    value: round(row.value),
-    density: round(row.density, 9),
-    scaled_width: maxDensity > 0 ? round(row.density / maxDensity) : 0
+    value: row.value,
+    density: row.density,
+    scaled_width: maxDensity > 0 ? row.density / maxDensity : 0
   }));
   const dotLimit = parsePositiveInteger(options.maxDotsDrawn, DEFAULT_VIOLIN_DOT_LIMIT, 0, 10000);
   const plottedPoints = sampleStratifiedPoints(points, dotLimit);
@@ -1240,12 +1293,13 @@ export function makeViolinPlot(input, options = {}) {
   }
   return {
     table,
+    roles: { valueColumn: reproducibleColumnName(table.columns, valueColumn), groupColumn: reproducibleColumnName(table.columns, groupColumn) },
     summaries,
     densityRows,
     points,
     warnings,
     svg: renderViolinSvg(summaries, densityRows, {
-      title: options.title || "Violin plot",
+      title: options.title || (valueColumn.label === "expression" && groupColumn?.label === "condition" ? "Expression distribution by condition" : "Violin plot"),
       xLabel: makePlotAxisLabel(groupColumn?.label ?? "Group", options.xAxisLabel, options.xAxisUnit),
       yLabel: makePlotAxisLabel(valueColumn.label, options.yAxisLabel, options.yAxisUnit),
       points: plottedPoints,
@@ -1262,9 +1316,9 @@ export function makeHeatmapPlot(input, options = {}) {
   });
   const stringColumns = firstStringColumns(table.columns, 2);
   const numeric = firstNumericColumns(table.columns, 1);
-  const xColumn = findColumn(table.columns, options.xColumn) ?? findColumn(table.columns, "sample_id") ?? stringColumns[0] ?? table.columns[0];
-  const yColumn = findColumn(table.columns, options.yColumn) ?? findColumn(table.columns, "gene_id") ?? stringColumns.find((column) => column.id !== xColumn?.id) ?? table.columns.find((column) => column.id !== xColumn?.id);
-  const valueColumn = findColumn(table.columns, options.valueColumn) ?? findColumn(table.columns, "tpm") ?? numeric[0];
+  const xColumn = findColumnByLabel(table.columns, options.xColumn) ?? findColumnByLabel(table.columns, "sample_id") ?? stringColumns[0] ?? table.columns[0];
+  const yColumn = findColumnByLabel(table.columns, options.yColumn) ?? findColumnByLabel(table.columns, "gene_id") ?? stringColumns.find((column) => column.id !== xColumn?.id) ?? table.columns.find((column) => column.id !== xColumn?.id);
+  const valueColumn = findColumnByLabel(table.columns, options.valueColumn) ?? findColumnByLabel(table.columns, "tpm") ?? numeric[0];
   const warnings = [...table.warnings];
   if (!xColumn || !yColumn || !valueColumn) {
     warnings.push("X, Y, and numeric value columns are required for a heatmap.");
@@ -1283,17 +1337,16 @@ export function makeHeatmapPlot(input, options = {}) {
       skipped += 1;
       continue;
     }
-    const key = `${x}\u0000${y}`;
-    const current = merged.get(key) ?? { x, y, total: 0, count: 0 };
-    current.total += value;
-    current.count += 1;
+    const key = JSON.stringify([x, y]);
+    const current = merged.get(key) ?? { x, y, values: [] };
+    current.values.push(value);
     merged.set(key, current);
   }
   const rows = [...merged.values()].map((row) => ({
     x: row.x,
     y: row.y,
-    value: round(row.total / row.count),
-    count: row.count
+    value: sumAndMean(row.values).mean,
+    count: row.values.length
   }));
   if (rows.some((row) => row.count > 1)) {
     warnings.push("Duplicate X/Y cells were averaged for the heatmap.");
@@ -1323,12 +1376,12 @@ export function makeHeatmapPlot(input, options = {}) {
       svg: renderEmptyPlot(options.title || "Heatmap", warnings)
     };
   }
-  const rowByCell = new Map(rows.map((row) => [`${row.x}\u0000${row.y}`, row]));
+  const rowByCell = new Map(rows.map((row) => [JSON.stringify([row.x, row.y]), row]));
   const missingCells = [];
   if (options.showMissingCells !== false) {
     for (const y of yValues) {
       for (const x of xValues) {
-        if (!rowByCell.has(`${x}\u0000${y}`)) {
+        if (!rowByCell.has(JSON.stringify([x, y]))) {
           missingCells.push({ x, y, title: `${y} / ${x}: missing` });
         }
       }
@@ -1339,8 +1392,10 @@ export function makeHeatmapPlot(input, options = {}) {
   }
   const values = rows.map((row) => row.value).filter((value) => Number.isFinite(value));
   const valueDomain = values.length > 0 ? [Math.min(...values), Math.max(...values)] : [0, 1];
+  const defaultTitle = xColumn.label === "sample_id" && yColumn.label === "gene_id" && valueColumn.label === "tpm"
+    ? "Expression heatmap" : "Heatmap";
   const plotSpec = makeHeatmapPlotSpec({
-    title: options.title || "Heatmap",
+    title: options.title || defaultTitle,
     xLabel: makePlotAxisLabel(xColumn.label, options.xAxisLabel, options.xAxisUnit),
     yLabel: makePlotAxisLabel(yColumn.label, options.yAxisLabel, options.yAxisUnit),
     valueLabel: makePlotAxisLabel(valueColumn.label, options.valueAxisLabel, options.valueAxisUnit),
@@ -1353,9 +1408,11 @@ export function makeHeatmapPlot(input, options = {}) {
       x: row.x,
       y: row.y,
       value: row.value,
+      displayValue: formatPlotNumber(row.value),
       title: `${row.y} / ${row.x}: ${row.value}`
     })),
     missingCells,
+    showMissingCells: options.showMissingCells !== false,
     valueDomain
   });
   return {
@@ -1496,7 +1553,7 @@ function renderBaseSvg(...args) {
   return isolateSvgStyles(renderBaseSvgUnscoped(...args));
 }
 
-function renderBaseSvgUnscoped({ title, width = 900, height = 560, xLabel, yLabel, plot, subtitle = "", notes = [], inspectionHighlight = "", plotKind = "", publicationWidthMm, showTitle = true, showGridLines = false }) {
+function renderBaseSvgUnscoped({ title, width = 900, height = 560, axisLabelHeight = height, xLabel, yLabel, plot, subtitle = "", notes = [], inspectionHighlight = "", plotKind = "", publicationWidthMm, showTitle = true, showGridLines = false }) {
   const header = plotHeaderLayout(width, subtitle, { publicationWidthMm, showTitle });
   const { subtitleLines, style, titleY, subtitleFirstY, textLineHeight } = header;
   style.heightMm = Number((style.widthMm * height / width).toFixed(3));
@@ -1512,12 +1569,12 @@ function renderBaseSvgUnscoped({ title, width = 900, height = 560, xLabel, yLabe
     publicationPlotCss(style, { scope }),
     "</style>",
     `<rect width="${width}" height="${height}" fill="${SMS3_PLOT_THEME.surface}"/>`,
-    ...(style.showTitle ? [`<text class="title" x="34" y="${titleY}">${escapeXml(title)}</text>`] : []),
+    ...(style.showTitle ? [`<text class="title" x="34" y="${titleY}" aria-label="${escapeXml(title)}">${escapeXml(limitedPlotLabel(title, width - 68, style.titleFontSize))}</text>`] : []),
     ...subtitleLines.map((line, index) => `<text class="legend" x="34" y="${subtitleFirstY + index * textLineHeight}" data-plot-subtitle="true">${escapeXml(line)}</text>`),
     plot,
     ...noteLines.map((line, index) => `<text class="legend" x="34" y="${height - 48 + index * 14}">${escapeXml(line)}</text>`),
-    `<text class="label" x="${width / 2}" y="${height - Math.max(14, style.axisLabelFontSize * 0.8)}" text-anchor="middle">${escapeXml(xLabel)}</text>`,
-    `<text class="label" transform="translate(${Math.max(14, style.axisLabelFontSize * 0.8)} ${height / 2}) rotate(-90)" text-anchor="middle">${escapeXml(yLabel)}</text>`,
+    `<text class="label" x="${width / 2}" y="${axisLabelHeight - Math.max(14, style.axisLabelFontSize * 0.8)}" text-anchor="middle" aria-label="${escapeXml(xLabel)}">${escapeXml(limitedPlotLabel(xLabel, width - 86, style.axisLabelFontSize))}</text>`,
+    `<text class="label" transform="translate(${Math.max(16, style.axisLabelFontSize * 1.15)} ${axisLabelHeight / 2}) rotate(-90)" text-anchor="middle" aria-label="${escapeXml(yLabel)}">${escapeXml(limitedPlotLabel(yLabel, axisLabelHeight - 96, style.axisLabelFontSize))}</text>`,
     "</svg>"
   ].join("");
 }
@@ -1539,9 +1596,65 @@ function renderNumericYTick({ y, plotWidth, label, style }) {
 
 const ANGLED_X_TICK_GAP = 28;
 
+function categoryTickStride(labels, spacing, fontSize) {
+  const longest = labels.reduce((max, label) => Math.max(max, Math.min(16, String(label).length)), 1);
+  return Math.max(1, Math.ceil((longest * fontSize * 0.8 + 8) / spacing));
+}
+
 function renderAngledCategoryTick({ x, plotHeight, label, title, angle = -28 }) {
   const y = plotHeight + ANGLED_X_TICK_GAP;
   return `<text class="tick x-category-tick" data-axis-label="x" x="${x}" y="${y}" text-anchor="middle" transform="rotate(${angle} ${x} ${y})">${escapeXml(label)}<title>${escapeXml(title ?? label)}</title></text>`;
+}
+
+// Scatter-like plots share this presentational domain handling. Keep raw table
+// values unchanged and avoid an infinite subtraction for opposing finite ends.
+function scatterDomain(rows, key, options) {
+  let min = Infinity, max = -Infinity;
+  for (const row of rows) {
+    min = Math.min(min, row[key]);
+    max = Math.max(max, row[key]);
+  }
+  if (min === max) {
+    const delta = Math.abs(min) > 1 ? Math.abs(min) * 0.05 : 0.5;
+    min = Math.max(-Number.MAX_VALUE, min - delta);
+    max = Math.min(Number.MAX_VALUE, max + delta);
+  }
+  const span = max - min;
+  const pad = Number.isFinite(span) ? span * 0.05 : max * 0.05 - min * 0.05;
+  const auto = [Math.max(-Number.MAX_VALUE, min - pad), Math.min(Number.MAX_VALUE, max + pad)];
+  const chosen = applyAxisLimits(auto, options, key);
+  if (chosen.every(Number.isFinite) && chosen[0] < chosen[1]) return chosen;
+  options.warnings?.push(`${key.toUpperCase()} axis limit could not be extended within finite values; used automatic limits.`);
+  return auto;
+}
+
+function scatterScale(value, min, max, from, to) {
+  const span = max - min;
+  if (Number.isFinite(span)) return scale(value, min, max, from, to);
+  const unit = Math.max(Math.abs(min), Math.abs(max));
+  const fraction = (value / unit - min / unit) / (max / unit - min / unit);
+  return from + (to - from) * fraction;
+}
+
+function scatterTicks(min, max) {
+  const span = max - min;
+  const ticks = Number.isFinite(span) && span >= 1e-290
+    ? makeAxisTicks(min, max)
+    : Array.from({ length: 5 }, (_, i) => min * (1 - i / 4) + max * (i / 4));
+  return [...new Set(ticks.filter(tick => Number.isFinite(tick) && tick >= min && tick <= max))];
+}
+
+function wrappedLegendText(label, x, legendFont, lineHeight) {
+  const chars = Array.from(label.replace(/\s+/gu, " "));
+  const perLine = Math.max(4, Math.floor(104 / (legendFont * 0.9)));
+  const maxChars = perLine * 4;
+  const short = chars.length > maxChars;
+  const display = short ? [...chars.slice(0, maxChars - 1), "…"] : chars;
+  const lines = [];
+  for (let start = 0; start < display.length; start += perLine) lines.push(display.slice(start, start + perLine).join(""));
+  // Preserve literal text for short entries, including embedded tabs and newlines.
+  const text = lines.length <= 1 ? escapeXml(label) : lines.map((line, i) => `<tspan x="${x}" dy="${i ? lineHeight : 0}">${escapeXml(line)}</tspan>`).join("");
+  return { text, lines };
 }
 
 export function renderScatterSvg(rows, options = {}) {
@@ -1558,33 +1671,42 @@ export function renderScatterSvg(rows, options = {}) {
   const { height, margin } = layout;
   const plotWidth = width - margin.left - margin.right;
   const plotHeight = height - margin.top - margin.bottom;
-  const [xMin, xMax] = applyAxisLimits(extent(rows.map((row) => row.x)), options, "x");
-  const [yMin, yMax] = applyAxisLimits(extent(rows.map((row) => row.y)), options, "y");
-  const groups = [...new Set(rows.map((row) => row.group || "Data"))];
-  const xTicks = makeAxisTicks(xMin, xMax);
-  const yTicks = makeAxisTicks(yMin, yMax);
-  const pointRows = annotatePointCrowding(rows.map((row) => ({
+  const [xMin, xMax] = scatterDomain(rows, "x", options);
+  const [yMin, yMax] = scatterDomain(rows, "y", options);
+  const groups = [...new Set(rows.map((row) => row.group ?? "Data"))];
+  const groupIndexes = new Map(groups.map((group, index) => [group, index]));
+  let blankLabel = "(Blank group)";
+  for (let suffix = 2; groupIndexes.has(blankLabel); suffix++) blankLabel = `(Blank group ${suffix})`;
+  const groupLabel = group => group === "" ? blankLabel : group;
+  const xTicks = scatterTicks(xMin, xMax);
+  const yTicks = scatterTicks(yMin, yMax);
+  const visibleRows = rows.filter(row => row.x >= xMin && row.x <= xMax && row.y >= yMin && row.y <= yMax);
+  const pointRows = annotatePointCrowding(visibleRows.map((row) => ({
     ...row,
-    plotX: scale(row.x, xMin, xMax, 0, plotWidth),
-    plotY: scale(row.y, yMin, yMax, plotHeight, 0)
+    plotX: scatterScale(row.x, xMin, xMax, 0, plotWidth),
+    plotY: scatterScale(row.y, yMin, yMax, plotHeight, 0)
   })), { getX: (row) => row.plotX, getY: (row) => row.plotY });
+  if (rows.length > visibleRows.length) options.warnings?.push(`Display limits exclude ${rows.length - visibleRows.length} plotted point(s); numeric tables retain them.`);
   const sampleFact = pointSamplingFact({
-    displayed: pointRows.length,
+    displayed: rows.length,
     total: options.totalPointCount,
-    method: options.sampleMethod || "group-stratified"
+    method: options.sampleMethod || "group-stratified",
+    concise: true
   });
+  const clipId = `scatter-clip-${Math.round(plotWidth)}-${Math.round(plotHeight)}`;
   const parts = [
     `<g transform="translate(${margin.left} ${margin.top})">`,
     ...xTicks.map((tick) => {
-      const x = scale(tick, xMin, xMax, 0, plotWidth);
+      const x = scatterScale(tick, xMin, xMax, 0, plotWidth);
       return renderNumericXTick({ x, plotHeight, label: niceNumber(tick), style });
     }),
     ...yTicks.map((tick) => {
-      const y = scale(tick, yMin, yMax, plotHeight, 0);
+      const y = scatterScale(tick, yMin, yMax, plotHeight, 0);
       return renderNumericYTick({ y, plotWidth, label: niceNumber(tick), style });
     }),
     `<line class="axis" x1="0" x2="${plotWidth}" y1="${plotHeight}" y2="${plotHeight}"/>`,
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
+    `<defs><clipPath id="${clipId}"><rect width="${plotWidth}" height="${plotHeight}"/></clipPath></defs><g clip-path="url(#${clipId})" fill-opacity="0.78">`,
     ...pointRows.map((row) => {
       const x = row.plotX;
       const y = row.plotY;
@@ -1593,24 +1715,41 @@ export function renderScatterSvg(rows, options = {}) {
         `${options.xLabel || "x"}: ${row.x}`,
         `${options.yLabel || "y"}: ${row.y}`
       ];
-      if (row.group && row.group !== "Data") facts.push(`group: ${row.group}`);
+      if (options.showLegend) facts.push(`group: ${groupLabel(row.group ?? "Data")}`);
       const crowdingFact = pointCrowdingFact(row);
       if (crowdingFact) facts.push(crowdingFact);
       if (sampleFact) facts.push(sampleFact);
-      return plotCategoryMarker(groups.indexOf(row.group || "Data"), { x, y, attributes: 'data-sms3-nearest-point="true" fill-opacity="0.78"', title: facts.join("; ") });
+      return plotCategoryMarker(groupIndexes.get(row.group ?? "Data"), { x, y, attributes: 'data-sms3-nearest-point="true"', compactCircle: Boolean(sampleFact), title: facts.join("; ") });
     }),
-    "</g>"
+    "</g></g>"
   ];
+  let legendBottom = 0;
   if (options.showLegend) {
-    parts.push(...groups.slice(0, 16).map((group, index) => {
-      const y = 76 + index * 20;
-      return `${plotCategoryMarker(index, { x: width - 123, y: y - 5, radius: 5 })}<text class="legend" x="${width - 112}" y="${y}">${escapeXml(group)}</text>`;
-    }));
+    const shownGroups = groups.slice(0, 96);
+    const legendFont = style.bodyFontSize;
+    const lineHeight = Math.ceil(legendFont * 1.3);
+    let y = margin.top + lineHeight;
+    for (const [index, group] of shownGroups.entries()) {
+      const label = groupLabel(group);
+      const x = width - 112;
+      const { text, lines } = wrappedLegendText(label, x, legendFont, lineHeight);
+      parts.push(`<g data-scatter-legend="true"><title>${escapeXml(label)}</title>${plotCategoryMarker(index, { x: width - 123, y: y - 5, radius: 5 })}<text class="legend" x="${x}" y="${y}">${text}</text></g>`);
+      y += Math.max(20, lineHeight * Math.max(1, lines.length) + 4);
+    }
+    if (shownGroups.length < groups.length) {
+      const omitted = groups.length - shownGroups.length;
+      options.warnings?.push(`The figure key omits ${omitted} group(s); point details and the results table retain their exact identities.`);
+      parts.push(`<text x="${width - 145}" y="${y}" font-size="${legendFont}" fill="${SMS3_PLOT_THEME.text}">+${omitted} groups</text>`);
+      y += lineHeight;
+    }
+    if (groups.length > SMS3_PLOT_THEME.categorical.length * 6) options.warnings?.push("Some groups share marker styles; inspect point labels or use the results table to distinguish them.");
+    legendBottom = y + lineHeight;
   }
   return renderBaseSvg({
     title: options.title,
     width,
-    height,
+    height: Math.max(height, legendBottom),
+    axisLabelHeight: height,
     xLabel: options.xLabel,
     yLabel: options.yLabel,
     publicationWidthMm: options.publicationWidthMm,
@@ -1634,16 +1773,17 @@ export function renderVolcanoSvg(rows, options = {}) {
   const { height, margin } = layout;
   const plotWidth = width - margin.left - margin.right;
   const plotHeight = height - margin.top - margin.bottom;
-  const maxAbsX = Math.max(1, ...rows.map((row) => Math.abs(row.log2_fold_change)));
-  const foldChangeThreshold = Math.max(0, Number(options.foldChangeCutoff) || 1);
-  const xExtent = Math.max(maxAbsX * 1.08, foldChangeThreshold * 1.12);
+  const domainRows = options.domainRows ?? rows;
+  const maxAbsX = domainRows.reduce((max, row) => Math.max(max, Math.abs(row.log2_fold_change)), 1);
+  const foldChangeThreshold = Math.max(0, asNumber(options.foldChangeCutoff) ?? 1);
+  const xExtent = Math.max(Math.min(Number.MAX_VALUE, maxAbsX * 1.08), foldChangeThreshold * 1.12);
   const [xMin, xMax] = applyAxisLimits([-xExtent, xExtent], options, "x");
-  const [yMinRaw, yMax] = extent(rows.map((row) => row.neg_log10_p));
+  const [yMinRaw, yMax] = extent(domainRows.map((row) => row.neg_log10_p));
   const pValueThreshold = options.pValueCutoff ?? 0.05;
   const thresholdY = -Math.log10(pValueThreshold);
   const [yMin, yUpper] = applyAxisLimits([Math.min(0, yMinRaw), Math.max(yMax, thresholdY)], options, "y");
-  const xTicks = makeAxisTicks(xMin, xMax);
-  const yTicks = makeAxisTicks(yMin, yUpper);
+  const xTicks = scatterTicks(xMin, xMax);
+  const yTicks = scatterTicks(yMin, yUpper);
   const colorByClass = {
     up: SMS3_PLOT_THEME.direction.positive,
     down: SMS3_PLOT_THEME.direction.negative,
@@ -1652,34 +1792,39 @@ export function renderVolcanoSvg(rows, options = {}) {
   const pointRadius = 4.2;
   const pointOpacity = 0.78;
   const classLabels = ["up", "down", "not significant"];
-  const pointRows = annotatePointCrowding(rows.map((row) => ({
+  const withinX = x => x >= xMin && x <= xMax;
+  const withinY = y => y >= yMin && y <= yUpper;
+  const visibleRows = rows.filter(row => withinX(row.log2_fold_change) && withinY(row.neg_log10_p));
+  if (visibleRows.length < rows.length) options.warnings?.push("Display limits clip volcano points; the table retains all valid rows.");
+  const pointRows = annotatePointCrowding(visibleRows.map((row) => ({
     ...row,
-    plotX: scale(row.log2_fold_change, xMin, xMax, 0, plotWidth),
-    plotY: scale(row.neg_log10_p, yMin, yUpper, plotHeight, 0)
+    plotX: scatterScale(row.log2_fold_change, xMin, xMax, 0, plotWidth),
+    plotY: scatterScale(row.neg_log10_p, yMin, yUpper, plotHeight, 0)
   })), { getX: (row) => row.plotX, getY: (row) => row.plotY });
   const sampleFact = pointSamplingFact({
-    displayed: pointRows.length,
+    displayed: rows.length,
     total: options.totalPointCount,
     method: options.sampleMethod || "significance-class-stratified"
   });
   const parts = [
     `<g transform="translate(${margin.left} ${margin.top})">`,
     ...xTicks.map((tick) => {
-      const x = scale(tick, xMin, xMax, 0, plotWidth);
+      const x = scatterScale(tick, xMin, xMax, 0, plotWidth);
       return renderNumericXTick({ x, plotHeight, label: niceNumber(tick), style });
     }),
     ...yTicks.map((tick) => {
-      const y = scale(tick, yMin, yUpper, plotHeight, 0);
+      const y = scatterScale(tick, yMin, yUpper, plotHeight, 0);
       return renderNumericYTick({ y, plotWidth, label: niceNumber(tick), style });
     }),
     `<line class="axis" x1="0" x2="${plotWidth}" y1="${plotHeight}" y2="${plotHeight}"/>`,
-    `<line x1="${scale(0, xMin, xMax, 0, plotWidth)}" x2="${scale(0, xMin, xMax, 0, plotWidth)}" y1="0" y2="${plotHeight}" stroke="${SMS3_PLOT_THEME.reference}" stroke-width="${style.axisStrokeWidth}" stroke-opacity="0.7"/>`,
+    withinX(0) ? `<line x1="${scatterScale(0, xMin, xMax, 0, plotWidth)}" x2="${scatterScale(0, xMin, xMax, 0, plotWidth)}" y1="0" y2="${plotHeight}" stroke="${SMS3_PLOT_THEME.reference}" stroke-width="${style.axisStrokeWidth}" stroke-opacity="0.7"/>` : "",
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
-    ...[-foldChangeThreshold, foldChangeThreshold].map((cutoff) => {
-      const x = scale(cutoff, xMin, xMax, 0, plotWidth);
-      return `<g><line x1="${x}" x2="${x}" y1="0" y2="${plotHeight}" stroke="${SMS3_PLOT_THEME.significance}" stroke-width="${style.axisStrokeWidth}" stroke-dasharray="5 5"><title>${escapeXml(`log2 fold-change threshold ${niceNumber(cutoff)}`)}</title></line><text x="${x + (cutoff < 0 ? -6 : 6)}" y="-10" text-anchor="${cutoff < 0 ? "end" : "start"}" font-size="${style.bodyFontSize}" fill="${SMS3_PLOT_THEME.text}">log₂FC ${cutoff < 0 ? "≤" : "≥"} ${escapeXml(niceNumber(cutoff))}</text></g>`;
+    ...[...new Set([-foldChangeThreshold, foldChangeThreshold])].filter(withinX).map((cutoff) => {
+      const x = scatterScale(cutoff, xMin, xMax, 0, plotWidth);
+      return `<g><line x1="${x}" x2="${x}" y1="0" y2="${plotHeight}" stroke="${SMS3_PLOT_THEME.significance}" stroke-width="${style.axisStrokeWidth}" stroke-dasharray="5 5"><title>${escapeXml(`log2 fold-change threshold ${niceNumber(cutoff)}`)}</title></line><text x="${x + (cutoff < 0 ? -6 : 6)}" y="-10" text-anchor="${cutoff < 0 ? "end" : "start"}" font-size="${style.bodyFontSize}" fill="${SMS3_PLOT_THEME.text}">log₂FC ${cutoff === 0 ? "=" : cutoff < 0 ? "≤" : "≥"} ${escapeXml(niceNumber(cutoff))}</text></g>`;
     }),
-    `<g><line x1="0" x2="${plotWidth}" y1="${scale(thresholdY, yMin, yUpper, plotHeight, 0)}" y2="${scale(thresholdY, yMin, yUpper, plotHeight, 0)}" stroke="${SMS3_PLOT_THEME.significance}" stroke-width="${style.axisStrokeWidth}" stroke-dasharray="5 5"><title>${escapeXml(`p-value threshold ${niceNumber(pValueThreshold)}`)}</title></line><text x="${plotWidth - 4}" y="${scale(thresholdY, yMin, yUpper, plotHeight, 0) - 7}" text-anchor="end" font-size="${style.bodyFontSize}" fill="${SMS3_PLOT_THEME.text}">p ≤ ${escapeXml(niceNumber(pValueThreshold))}</text></g>`,
+    withinY(thresholdY) ? `<g><line x1="0" x2="${plotWidth}" y1="${scatterScale(thresholdY, yMin, yUpper, plotHeight, 0)}" y2="${scatterScale(thresholdY, yMin, yUpper, plotHeight, 0)}" stroke="${SMS3_PLOT_THEME.significance}" stroke-width="${style.axisStrokeWidth}" stroke-dasharray="5 5"><title>${escapeXml(`p-value threshold ${niceNumber(pValueThreshold)}`)}</title></line><text x="${plotWidth - 4}" y="${scatterScale(thresholdY, yMin, yUpper, plotHeight, 0) - 7}" text-anchor="end" font-size="${style.bodyFontSize}" fill="${SMS3_PLOT_THEME.text}">p ≤ ${escapeXml(niceNumber(pValueThreshold))}</text></g>` : "",
+    `<defs><clipPath id="volcano-data-clip"><rect width="${plotWidth}" height="${plotHeight}"/></clipPath></defs><g clip-path="url(#volcano-data-clip)">`,
     ...pointRows.map((row) => {
       const x = row.plotX;
       const y = row.plotY;
@@ -1690,7 +1835,7 @@ export function renderVolcanoSvg(rows, options = {}) {
       if (sampleFact) details.push(sampleFact);
       return `<circle data-volcano-point="true" data-sms3-nearest-point="true" cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="${pointRadius}" fill="${color}" fill-opacity="${pointOpacity}"><title>${escapeXml(details.join("; "))}</title></circle>`;
     }),
-    "</g>",
+    "</g></g>",
     ...classLabels.map((label, index) => {
       const y = margin.top + 8 + index * 22;
       return `<circle cx="${width - 136}" cy="${y}" r="${pointRadius}" fill="${colorByClass[label]}" fill-opacity="${pointOpacity}"/><text class="legend" x="${width - 124}" y="${y + 4}">${escapeXml(label)}</text>`;
@@ -1724,7 +1869,8 @@ export function renderManhattanSvg(rows, options = {}) {
     publicationWidthMm: options.publicationWidthMm,
     showTitle: options.showTitle
   });
-  const { height, margin } = layout;
+  let { height } = layout;
+  const { margin } = layout;
   const plotWidth = width - margin.left - margin.right;
   const plotHeight = height - margin.top - margin.bottom;
   const maxPlotPosition = Math.max(
@@ -1735,37 +1881,43 @@ export function renderManhattanSvg(rows, options = {}) {
   const maxObserved = Math.max(1, ...rows.map((row) => row.neg_log10_p));
   const maxThreshold = Math.max(0, ...(options.significanceLines ?? []).map((line) => line.threshold));
   const [yMin, yMax] = applyAxisLimits([0, Math.max(maxObserved, maxThreshold) + 0.6], options, "y");
-  const yTicks = makeAxisTicks(yMin, yMax, 6).filter((tick) => tick >= yMin && tick <= yMax);
+  const yTicks = Number.isFinite(yMax - yMin) && yMax - yMin >= 1e-290
+    ? makeAxisTicks(yMin, yMax, 6).filter(tick => Number.isFinite(tick) && tick >= yMin && tick <= yMax)
+    : scatterTicks(yMin, yMax);
   const colorByChromosome = new Map(chromosomeOrder.map((chromosome, index) => [
     chromosome,
     options.colors[index % options.colors.length]
   ]));
   const xForPlotPosition = (position) => scale(position, 0, maxPlotPosition, 0, plotWidth);
-  const yForValue = (value) => scale(value, yMin, yMax, plotHeight, 0);
+  const yForValue = (value) => scatterScale(value, yMin, yMax, plotHeight, 0);
   const pointRadius = options.pointRadius ?? 4;
-  const chromosomeLabelGeometry = chromosomeOrder.map((chromosome) => {
+  const labelLanes = [];
+  const labelLineHeight = Math.ceil(style.bodyFontSize * 1.3);
+  const chromosomeLabelGeometry = chromosomeOrder.flatMap(chromosome => {
     const stats = chromosomeStats.get(chromosome);
-    if (!stats) return null;
+    if (!stats) return [];
     const label = String(chromosome);
-    return {
-      label,
-      center: xForPlotPosition(stats.centerPlot ?? (stats.first + stats.last + 2) / 2),
-      width: plotTextWidthEstimate(label, 11)
-    };
-  }).filter(Boolean);
-  const labelsOverlap = chromosomeLabelGeometry.some((item, index) => {
-    const next = chromosomeLabelGeometry[index + 1];
-    if (!next) return false;
-    return next.center - item.center < (item.width + next.width) / 2 + 8;
+    const chars = Array.from(label);
+    const text = chars.length > 20 ? chars.slice(0, 19).join("") + "…" : label;
+    const textWidth = Math.max(10, Array.from(text).length * style.bodyFontSize * 0.85);
+    const center = xForPlotPosition(stats.centerPlot ?? (stats.first + stats.last + 2) / 2);
+    const labelX = clamp(center, textWidth / 2 + 3, plotWidth - textWidth / 2 - 3);
+    let lane = labelLanes.findIndex(end => end + 7 <= labelX - textWidth / 2);
+    if (lane < 0 && labelLanes.length < 4) lane = labelLanes.length;
+    if (lane >= 0) labelLanes[lane] = labelX + textWidth / 2;
+    return [{ label, text, center, labelX, lane }];
   });
-  const xTickAngle = chromosomeOrder.length > 18 || labelsOverlap ? -36 : 0;
-  const pointRows = annotatePointCrowding(rows.map((row) => ({
+  height += Math.max(0, labelLanes.length - 1) * labelLineHeight;
+  const visibleRows = rows.filter(row => row.neg_log10_p >= yMin && row.neg_log10_p <= yMax);
+  if (visibleRows.length < rows.length) options.warnings?.push(`Display limits exclude ${rows.length - visibleRows.length} plotted point(s); the results table retains them.`);
+  if (chromosomeLabelGeometry.some(item => item.lane < 0)) options.warnings?.push("Some horizontal-axis labels are shown on their tick details only because the axis is dense.");
+  const pointRows = annotatePointCrowding(visibleRows.map((row) => ({
     ...row,
     plotX: xForPlotPosition(row.plot_position),
     plotY: yForValue(row.neg_log10_p)
   })), { getX: (row) => row.plotX, getY: (row) => row.plotY });
   const sampleFact = pointSamplingFact({
-    displayed: pointRows.length,
+    displayed: rows.length,
     total: options.totalPointCount,
     method: options.sampleMethod || "chromosome-stratified"
   });
@@ -1775,22 +1927,18 @@ export function renderManhattanSvg(rows, options = {}) {
       const y = yForValue(tick);
       return renderNumericYTick({ y, plotWidth, label: niceNumber(tick), style });
     }),
-    ...chromosomeOrder.flatMap((chromosome) => {
-      const stats = chromosomeStats.get(chromosome);
-      if (!stats) return [];
-      const center = xForPlotPosition(stats.centerPlot ?? (stats.first + stats.last + 2) / 2);
-      const labelY = plotHeight + 24;
-      const label = String(chromosome);
-      return [
-        `<line class="axis-tick" x1="${center.toFixed(2)}" x2="${center.toFixed(2)}" y1="${plotHeight}" y2="${plotHeight + style.tickLength}"/><text class="tick" x="${center.toFixed(2)}" y="${labelY}" text-anchor="${xTickAngle === 0 ? "middle" : "end"}" transform="rotate(${xTickAngle} ${center.toFixed(2)} ${labelY})">${escapeXml(label)}<title>${escapeXml(label)}</title></text>`
-      ];
-    }),
-    ...(options.significanceLines ?? []).map((line) => {
-      const y = yForValue(line.threshold);
-      return `<line x1="0" x2="${plotWidth}" y1="${y.toFixed(2)}" y2="${y.toFixed(2)}" stroke="${escapeXml(line.color)}" stroke-width="${style.axisStrokeWidth}" stroke-dasharray="6 5"><title>${escapeXml(`Threshold ${line.threshold}`)}</title></line>`;
+    ...chromosomeLabelGeometry.map(({label, text, center, labelX, lane}) => {
+      const labelY = plotHeight + Math.max(24, labelLineHeight) + Math.max(0, lane) * labelLineHeight;
+      const tick = `<line class="axis-tick" x1="${center.toFixed(2)}" x2="${center.toFixed(2)}" y1="${plotHeight}" y2="${plotHeight + style.tickLength}"><title>${escapeXml(label)}</title></line>`;
+      return lane < 0 ? tick : `${tick}<text class="tick" x="${labelX.toFixed(2)}" y="${labelY}" text-anchor="middle">${escapeXml(text)}<title>${escapeXml(label)}</title></text>`;
     }),
     `<line class="axis" x1="0" x2="${plotWidth}" y1="${plotHeight}" y2="${plotHeight}"/>`,
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
+    `<defs><clipPath id="manhattan-clip-${Math.round(plotWidth)}-${Math.round(plotHeight)}"><rect width="${plotWidth}" height="${plotHeight}"/></clipPath></defs><g clip-path="url(#manhattan-clip-${Math.round(plotWidth)}-${Math.round(plotHeight)})">`,
+    ...(options.significanceLines ?? []).filter(line => line.threshold >= yMin && line.threshold <= yMax).map(line => {
+      const y = yForValue(line.threshold);
+      return `<line x1="0" x2="${plotWidth}" y1="${y.toFixed(2)}" y2="${y.toFixed(2)}" stroke="${escapeXml(line.color)}" stroke-width="${style.axisStrokeWidth}" stroke-dasharray="6 5"><title>${escapeXml(`Threshold ${line.threshold}`)}</title></line>`;
+    }),
     ...pointRows.map((row) => {
       const x = row.plotX;
       const y = row.plotY;
@@ -1801,9 +1949,10 @@ export function renderManhattanSvg(rows, options = {}) {
       const crowdingFact = pointCrowdingFact(row);
       if (crowdingFact) details.push(crowdingFact);
       if (sampleFact) details.push(sampleFact);
-      return `<circle data-sms3-nearest-point="true" cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="${pointRadius}" fill="${color}" fill-opacity="0.78" stroke="${stroke}" stroke-width="${strokeWidth}"><title>${escapeXml(details.join("; "))}</title></circle>`;
+      return `<circle data-sms3-nearest-point="true" cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="${pointRadius}" fill="${color}" fill-opacity="0.9" stroke="${stroke}" stroke-width="${strokeWidth}"><title>${escapeXml(details.join("; "))}</title></circle>`;
     }),
-    ...rows.filter((row) => row.top_marker === "yes").map((row) => {
+    "</g>",
+    ...visibleRows.filter((row) => row.top_marker === "yes").map((row) => {
       const x = xForPlotPosition(row.plot_position);
       const y = Math.max(14, yForValue(row.neg_log10_p) - pointRadius - 6);
       const label = String(row.marker).length > 24 ? `${String(row.marker).slice(0, 23)}...` : String(row.marker);
@@ -1917,12 +2066,13 @@ export function renderHistogramSvg(rows, options = {}) {
   const [yMin, yMax] = applyAxisLimits([0, Math.max(...rows.map((row) => row.count), 1)], options, "y");
   const xTicks = makeAxisTicks(xMin, xMax);
   const yTicks = yMin === 0 ? makeCountAxisTicks(yMax) : makeAxisTicks(yMin, yMax);
+  const distinguishTicks = new Set(xTicks.map(niceNumber)).size < xTicks.length;
   const barGap = rows.length > 30 ? 1 : 2;
   const parts = [
     `<g transform="translate(${margin.left} ${margin.top})">`,
     ...xTicks.map((tick) => {
       const x = scale(tick, xMin, xMax, 0, plotWidth);
-      return renderNumericXTick({ x, plotHeight, label: niceNumber(tick), style });
+      return renderNumericXTick({ x, plotHeight, label: distinguishTicks ? String(tick) : niceNumber(tick), style });
     }),
     ...yTicks.map((tick) => {
       const y = scale(tick, yMin, yMax, plotHeight, 0);
@@ -1931,12 +2081,14 @@ export function renderHistogramSvg(rows, options = {}) {
     `<line class="axis" x1="0" x2="${plotWidth}" y1="${plotHeight}" y2="${plotHeight}"/>`,
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
     ...rows.map((row) => {
-      const x1 = scale(row.bin_start, xMin, xMax, 0, plotWidth);
-      const x2 = scale(row.bin_end, xMin, xMax, 0, plotWidth);
-      const y = scale(row.count, yMin, yMax, plotHeight, 0);
-      const zeroY = scale(0, yMin, yMax, plotHeight, 0);
-      const barWidth = Math.max(1, x2 - x1 - barGap);
-      return `<rect class="histogram-bin" data-sms3-inspection-highlight="shade" x="${(x1 + barGap / 2).toFixed(2)}" y="${Math.min(y, zeroY).toFixed(2)}" width="${barWidth.toFixed(2)}" height="${Math.abs(zeroY - y).toFixed(2)}" fill="${SMS3_PLOT_THEME.selection}" fill-opacity="0.78"><title>${escapeXml(`${niceNumber(row.bin_start)} to ${niceNumber(row.bin_end)}: ${row.count}`)}</title></rect>`;
+      if (row.bin_end <= xMin || row.bin_start >= xMax || row.count < yMin || yMax < 0) return "";
+      const x1 = scale(Math.max(row.bin_start, xMin), xMin, xMax, 0, plotWidth);
+      const x2 = scale(Math.min(row.bin_end, xMax), xMin, xMax, 0, plotWidth);
+      const y = scale(clamp(row.count, yMin, yMax), yMin, yMax, plotHeight, 0);
+      const zeroY = scale(clamp(0, yMin, yMax), yMin, yMax, plotHeight, 0);
+      const gap = Math.min(barGap, (x2 - x1) / 2);
+      const barWidth = x2 - x1 - gap;
+      return `<rect class="histogram-bin" data-sms3-inspection-highlight="shade" x="${(x1 + gap / 2).toFixed(2)}" y="${Math.min(y, zeroY).toFixed(2)}" width="${barWidth.toFixed(2)}" height="${Math.abs(zeroY - y).toFixed(2)}" fill="${SMS3_PLOT_THEME.selection}" fill-opacity="0.78"><title>${escapeXml(`${row.bin_start} to ${row.bin_end}: ${row.count}`)}</title></rect>`;
     }),
     "</g>"
   ];
@@ -1967,9 +2119,8 @@ export function renderLineSvg(rows, options = {}) {
   const { height, margin } = layout;
   const plotWidth = width - margin.left - margin.right;
   const plotHeight = height - margin.top - margin.bottom;
-  const [xMin, xMax] = applyAxisLimits(extent(rows.map((row) => row.x)), options, "x");
-  const [yMin, yMax] = applyAxisLimits(extent(rows.map((row) => row.y)), options, "y");
-  const groups = [...new Set(rows.map((row) => row.series || "Data"))];
+  const [xMin, xMax] = applyAxisLimits(options.xDomain ?? extent(rows.map((row) => row.x)), options, "x");
+  const [yMin, yMax] = applyAxisLimits(options.yDomain ?? extent(rows.map((row) => row.y)), options, "y");
   const xTicks = makeAxisTicks(xMin, xMax);
   const yTicks = makeAxisTicks(yMin, yMax);
   const pointRows = annotatePointCrowding(rows.map((row) => ({
@@ -1977,12 +2128,15 @@ export function renderLineSvg(rows, options = {}) {
     plotX: scale(row.x, xMin, xMax, 0, plotWidth),
     plotY: scale(row.y, yMin, yMax, plotHeight, 0)
   })), { getX: (row) => row.plotX, getY: (row) => row.plotY });
-  const groupedRows = groups.map((group) => pointRows.filter((row) => row.series === group).sort((a, b) => a.x - b.x));
+  const bySeries = getD3().group(pointRows, row => row.series ?? "Data");
+  const groups = [...bySeries.keys()];
+  const groupedRows = [...bySeries.values()].map(points => points.sort((a, b) => a.x - b.x));
   const sampleFact = pointSamplingFact({
     displayed: pointRows.length,
     total: options.totalPointCount,
     method: options.sampleMethod || "series-stratified"
   });
+  const clipId = `line-clip-${Math.round(plotWidth)}-${Math.round(plotHeight)}`;
   const parts = [
     `<g transform="translate(${margin.left} ${margin.top})">`,
     ...xTicks.map((tick) => {
@@ -1995,19 +2149,14 @@ export function renderLineSvg(rows, options = {}) {
     }),
     `<line class="axis" x1="0" x2="${plotWidth}" y1="${plotHeight}" y2="${plotHeight}"/>`,
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
+    `<defs><clipPath id="${clipId}"><rect width="${plotWidth}" height="${plotHeight}"/></clipPath></defs><g clip-path="url(#${clipId})">`,
     ...groupedRows.map((seriesRows, index) => {
       const { color, dash } = plotCategoryStyle(index);
-      const line = getD3()?.line?.()
-        .x((row) => scale(row.x, xMin, xMax, 0, plotWidth))
-        .y((row) => scale(row.y, yMin, yMax, plotHeight, 0));
-      const path = line
-        ? line(seriesRows)
-        : seriesRows.map((row, pointIndex) => {
-            const x = scale(row.x, xMin, xMax, 0, plotWidth).toFixed(2);
-            const y = scale(row.y, yMin, yMax, plotHeight, 0).toFixed(2);
-            return `${pointIndex === 0 ? "M" : "L"}${x},${y}`;
-          }).join(" ");
-      const points = seriesRows.map((row) => {
+      const path = seriesRows.map((row, i) => {
+        const move = i === 0 || row.segment !== seriesRows[i - 1].segment;
+        return `${move ? "M" : "L"}${row.plotX.toFixed(3)},${row.plotY.toFixed(3)}`;
+      }).join(" ");
+      const points = seriesRows.filter(row => row.x >= xMin && row.x <= xMax && row.y >= yMin && row.y <= yMax).map((row) => {
         const details = [`${row.label}: ${row.x}, ${row.y}`];
         const crowdingFact = pointCrowdingFact(row);
         if (crowdingFact) details.push(crowdingFact);
@@ -2016,18 +2165,33 @@ export function renderLineSvg(rows, options = {}) {
       }).join("");
       return `<path d="${path}" fill="none" stroke="${color}" stroke-width="${style.dataStrokeWidth}"${dash ? ` stroke-dasharray="${dash}"` : ""} stroke-linejoin="round" stroke-linecap="round"/>${points}`;
     }),
-    "</g>"
+    "</g></g>"
   ];
+  let legendBottom = 0;
   if (options.showLegend) {
-    parts.push(...groups.slice(0, 16).map((group, index) => {
-      const y = 76 + index * 20;
-      return `<line x1="${width - 130}" x2="${width - 116}" y1="${y - 4}" y2="${y - 4}" stroke="${plotCategoryStyle(index).color}" stroke-width="3"${plotCategoryStyle(index).dash ? ` stroke-dasharray="${plotCategoryStyle(index).dash}"` : ""}/><text class="legend" x="${width - 108}" y="${y}">${escapeXml(group)}</text>`;
-    }));
+    const shown = groups.slice(0, 96);
+    const lineHeight = Math.ceil(style.bodyFontSize * 1.3);
+    let y = margin.top + lineHeight;
+    for (const [index, group] of shown.entries()) {
+      const label = group || "(blank)";
+      const x = width - 112;
+      const { text, lines } = wrappedLegendText(label, x, style.bodyFontSize, lineHeight);
+      const { color, dash } = plotCategoryStyle(index);
+      parts.push(`<g data-line-legend="true"><title>${escapeXml(label)}</title><line x1="${x - 23}" x2="${x - 8}" y1="${y - 4}" y2="${y - 4}" stroke="${color}" stroke-width="3"${dash ? ` stroke-dasharray="${dash}"` : ""}/><text class="legend" x="${x}" y="${y}">${text}</text></g>`);
+      y += Math.max(20, lineHeight * Math.max(1, lines.length) + 4);
+    }
+    if (shown.length < groups.length) {
+      const omitted = groups.length - shown.length;
+      options.warnings?.push(`The line figure key omits ${omitted} series. The point table retains their identities.`);
+      parts.push(`<text class="legend" x="${width - 145}" y="${y}">+${omitted} series</text>`);
+    }
+    legendBottom = y + lineHeight;
   }
   return renderBaseSvg({
     title: options.title,
     width,
-    height,
+    height: Math.max(height, legendBottom),
+    axisLabelHeight: height,
     xLabel: options.xLabel,
     yLabel: options.yLabel,
     publicationWidthMm: options.publicationWidthMm,
@@ -2053,49 +2217,75 @@ export function renderBarSvg(rows, options = {}) {
   const plotHeight = height - margin.top - margin.bottom;
   const categories = [...new Set(rows.map((row) => row.category))];
   const groups = [...new Set(rows.map((row) => row.group || "Data"))];
-  const [yMin, yMax] = applyAxisLimits([
-    Math.min(0, ...rows.map((row) => row.value)),
-    Math.max(0, ...rows.map((row) => row.value), 1)
-  ], options, "y");
-  const yTicks = makeAxisTicks(yMin, yMax);
-  const zeroY = scale(0, yMin, yMax, plotHeight, 0);
+  const minValue = Math.min(0, ...rows.map(row => row.value));
+  const maxValue = Math.max(0, ...rows.map(row => row.value));
+  const [yMin, yMax] = applyAxisLimits([minValue, minValue === maxValue ? 1 : maxValue], options, "y");
+  const yTicks = scatterTicks(yMin, yMax);
+  const toY = value => scatterScale(clamp(value, yMin, yMax), yMin, yMax, plotHeight, 0);
+  const zeroY = toY(0);
+  const clipped = rows.filter(row => row.value < yMin || row.value > yMax).length;
+  if (clipped) options.warnings?.push(`Display limits clip ${clipped} bar value(s); the result table retains their original values.`);
   const categoryWidth = plotWidth / Math.max(1, categories.length);
+  const tickStride = categoryTickStride(categories, categoryWidth, style.bodyFontSize);
   const groupWidth = categoryWidth * 0.78;
-  const barWidth = Math.max(2, groupWidth / Math.max(1, groups.length));
+  const seriesWidth = groupWidth / groups.length;
+  const keys = rows.map(row => JSON.stringify([row.category, row.group || "Data"]));
+  const multiplicity = new Map();
+  const used = new Map();
+  for (const key of keys) multiplicity.set(key, (multiplicity.get(key) ?? 0) + 1);
+  if (multiplicity.size < rows.length) options.warnings?.push("Repeated category and group combinations are drawn side by side in input order.");
   const parts = [
     plotCategoryPatternDefs(groups.length),
     `<g transform="translate(${margin.left} ${margin.top})">`,
     ...yTicks.map((tick) => {
-      const y = scale(tick, yMin, yMax, plotHeight, 0);
+      const y = toY(tick);
       return renderNumericYTick({ y, plotWidth, label: niceNumber(tick), style });
     }),
     `<line class="axis" x1="0" x2="${plotWidth}" y1="${zeroY}" y2="${zeroY}"/>`,
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
     ...categories.map((category, categoryIndex) => {
+      if (categoryIndex % tickStride) return "";
       const x = categoryIndex * categoryWidth + categoryWidth / 2;
       const label = category.length > 14 ? `${category.slice(0, 13)}...` : category;
       return renderAngledCategoryTick({ x, plotHeight, label, title: category });
     }),
-    ...rows.map((row) => {
+    ...rows.map((row, index) => {
       const categoryIndex = categories.indexOf(row.category);
       const groupIndex = groups.indexOf(row.group || "Data");
-      const x = categoryIndex * categoryWidth + (categoryWidth - groupWidth) / 2 + groupIndex * barWidth;
-      const y = scale(row.value, yMin, yMax, plotHeight, 0);
+      const key = keys[index];
+      const barWidth = seriesWidth / multiplicity.get(key);
+      const ordinal = used.get(key) ?? 0;
+      used.set(key, ordinal + 1);
+      const x = categoryIndex * categoryWidth + (categoryWidth - groupWidth) / 2 + groupIndex * seriesWidth + ordinal * barWidth;
+      const y = toY(row.value);
       const color = plotCategoryStyle(groupIndex).fill;
-      return `<rect class="category-value-bar" data-sms3-inspection-highlight="shade" x="${x.toFixed(2)}" y="${Math.min(y, zeroY).toFixed(2)}" width="${Math.max(1, barWidth - 2).toFixed(2)}" height="${Math.max(1, Math.abs(zeroY - y)).toFixed(2)}" fill="${color}" fill-opacity="0.82"><title>${escapeXml(`${row.category}${row.group ? ` / ${row.group}` : ""}: ${row.value}`)}</title></rect>`;
+      return `<rect class="category-value-bar" data-sms3-inspection-highlight="shade" x="${x.toFixed(2)}" y="${Math.min(y, zeroY).toFixed(2)}" width="${(barWidth - Math.min(2, barWidth * 0.1)).toFixed(4)}" height="${Math.abs(zeroY - y).toFixed(2)}" fill="${color}" fill-opacity="0.82"><title>${escapeXml(`${row.category}${row.group ? ` / ${row.group}` : ""}: ${row.value}`)}</title></rect>`;
     }),
     "</g>"
   ];
+  let legendBottom = 0;
   if (options.showLegend) {
-    parts.push(...groups.slice(0, 16).map((group, index) => {
-      const y = 76 + index * 20;
-      return `<rect x="${width - 128}" y="${y - 10}" width="10" height="10" fill="${plotCategoryStyle(index).fill}"/><text class="legend" x="${width - 112}" y="${y}">${escapeXml(group)}</text>`;
-    }));
+    const lineHeight = Math.ceil(style.bodyFontSize * 1.3);
+    const x = width - 112;
+    let y = margin.top + lineHeight;
+    const shown = groups.slice(0, 96);
+    for (const [index, group] of shown.entries()) {
+      const {text, lines} = wrappedLegendText(group, x, style.bodyFontSize, lineHeight);
+      parts.push(`<g data-bar-legend="true"><title>${escapeXml(group)}</title><rect x="${x - 16}" y="${y - 10}" width="10" height="10" fill="${plotCategoryStyle(index).fill}"/><text class="legend" x="${x}" y="${y}">${text}</text></g>`);
+      y += Math.max(20, lineHeight * Math.max(1, lines.length) + 4);
+    }
+    if (shown.length < groups.length) {
+      const omitted = groups.length - shown.length;
+      options.warnings?.push(`The bar legend omits ${omitted} groups. Inspect bar labels or the result table for full identities.`);
+      parts.push(`<text class="legend" x="${width - 145}" y="${y}">+${omitted} groups</text>`);
+    }
+    legendBottom = y + lineHeight;
   }
   return renderBaseSvg({
     title: options.title,
     width,
-    height,
+    height: Math.max(height, legendBottom),
+    axisLabelHeight: height,
     xLabel: options.xLabel,
     yLabel: options.yLabel,
     publicationWidthMm: options.publicationWidthMm,
@@ -2119,10 +2309,15 @@ export function renderBoxSvg(rows, outliers = [], options = {}) {
   const { height, margin } = layout;
   const plotWidth = width - margin.left - margin.right;
   const plotHeight = height - margin.top - margin.bottom;
-  const values = rows.flatMap((row) => [row.min, row.max, row.whisker_low, row.whisker_high]).filter((value) => Number.isFinite(value));
-  const [yMin, yMax] = applyAxisLimits(extent(values), options, "y");
-  const yTicks = makeAxisTicks(yMin, yMax);
+  const bounds = rows.flatMap(row => [{y:row.min}, {y:row.max}]);
+  const [yMin, yMax] = scatterDomain(bounds, "y", options);
+  const yTicks = scatterTicks(yMin, yMax);
   const groupWidth = plotWidth / Math.max(1, rows.length);
+  const clipId = `box-clip-${Math.round(plotWidth)}-${Math.round(plotHeight)}`;
+  const visible = value => value >= yMin && value <= yMax;
+  const toY = value => clamp(scatterScale(value, yMin, yMax, plotHeight, 0), -plotHeight, 2 * plotHeight);
+  if (rows.some(row => !visible(row.min) || !visible(row.max))) options.warnings?.push("Display limits clip box-plot measurements; summaries retain all observations.");
+  const tickStride = categoryTickStride(rows.map(row => row.group), groupWidth, style.bodyFontSize);
   const boxWidth = Math.min(56, groupWidth * 0.48);
   const points = options.points ?? [];
   const pointJitter = Math.min(24, boxWidth * 0.42, groupWidth * 0.18);
@@ -2136,11 +2331,11 @@ export function renderBoxSvg(rows, outliers = [], options = {}) {
   };
   const pointRows = annotatePointCrowding(points.flatMap((point) => {
     const index = rows.findIndex((row) => row.group === point.group);
-    if (index < 0) return [];
+    if (index < 0 || !visible(point.value)) return [];
     return [{
       ...point,
       plotX: index * groupWidth + groupWidth / 2 + jitterOffset(point),
-      plotY: scale(point.value, yMin, yMax, plotHeight, 0)
+      plotY: scatterScale(point.value, yMin, yMax, plotHeight, 0)
     }];
   }), {
     getX: (point) => point.plotX,
@@ -2156,26 +2351,31 @@ export function renderBoxSvg(rows, outliers = [], options = {}) {
   const parts = [
     `<g transform="translate(${margin.left} ${margin.top})">`,
     ...yTicks.map((tick) => {
-      const y = scale(tick, yMin, yMax, plotHeight, 0);
+      const y = scatterScale(tick, yMin, yMax, plotHeight, 0);
       return renderNumericYTick({ y, plotWidth, label: niceNumber(tick), style });
     }),
     `<line class="axis" x1="0" x2="${plotWidth}" y1="${plotHeight}" y2="${plotHeight}"/>`,
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
     ...rows.map((row, index) => {
+      if (index % tickStride) return "";
+      const x = (index + 0.5) * groupWidth;
+      const label = row.group.length > 14 ? row.group.slice(0, 13) + "..." : row.group;
+      return renderAngledCategoryTick({ x, plotHeight, label, title: row.group });
+    }),
+    `<defs><clipPath id="${clipId}"><rect width="${plotWidth}" height="${plotHeight}"/></clipPath></defs><g clip-path="url(#${clipId})">`,
+    ...rows.map((row, index) => {
       const x = index * groupWidth + groupWidth / 2;
-      const q1 = scale(row.q1, yMin, yMax, plotHeight, 0);
-      const q3 = scale(row.q3, yMin, yMax, plotHeight, 0);
-      const median = scale(row.median, yMin, yMax, plotHeight, 0);
-      const whiskerLow = scale(row.whisker_low, yMin, yMax, plotHeight, 0);
-      const whiskerHigh = scale(row.whisker_high, yMin, yMax, plotHeight, 0);
-      const label = row.group.length > 14 ? `${row.group.slice(0, 13)}...` : row.group;
+      const q1 = toY(row.q1);
+      const q3 = toY(row.q3);
+      const median = toY(row.median);
+      const whiskerLow = toY(row.whisker_low);
+      const whiskerHigh = toY(row.whisker_high);
       return [
         `<line x1="${x}" x2="${x}" y1="${whiskerHigh}" y2="${whiskerLow}" stroke="${SMS3_PLOT_THEME.axis}" stroke-width="${style.axisStrokeWidth}"/>`,
         `<line x1="${x - boxWidth / 3}" x2="${x + boxWidth / 3}" y1="${whiskerHigh}" y2="${whiskerHigh}" stroke="${SMS3_PLOT_THEME.axis}" stroke-width="${style.axisStrokeWidth}"/>`,
         `<line x1="${x - boxWidth / 3}" x2="${x + boxWidth / 3}" y1="${whiskerLow}" y2="${whiskerLow}" stroke="${SMS3_PLOT_THEME.axis}" stroke-width="${style.axisStrokeWidth}"/>`,
         `<rect class="box-summary" data-sms3-inspection-highlight="shade" x="${x - boxWidth / 2}" y="${Math.min(q1, q3)}" width="${boxWidth}" height="${Math.max(1, Math.abs(q3 - q1))}" fill="${SMS3_PLOT_THEME.selection}" fill-opacity="0.22" stroke="${SMS3_PLOT_THEME.selection}" stroke-width="${style.axisStrokeWidth}"><title>${escapeXml(`${row.group}: n=${row.count}, median=${row.median}`)}</title></rect>`,
-        `<line x1="${x - boxWidth / 2}" x2="${x + boxWidth / 2}" y1="${median}" y2="${median}" stroke="${SMS3_PLOT_THEME.selection}" stroke-width="${style.dataStrokeWidth}"/>`,
-        renderAngledCategoryTick({ x, plotHeight, label, title: row.group })
+        `<line x1="${x - boxWidth / 2}" x2="${x + boxWidth / 2}" y1="${median}" y2="${median}" stroke="${SMS3_PLOT_THEME.selection}" stroke-width="${style.dataStrokeWidth}"/>`
       ].join("");
     }),
     ...pointRows.map((point) => {
@@ -2187,12 +2387,12 @@ export function renderBoxSvg(rows, outliers = [], options = {}) {
     }),
     ...outliers.map((outlier) => {
       const index = rows.findIndex((row) => row.group === outlier.group);
-      if (index < 0) return "";
+      if (index < 0 || !visible(outlier.value)) return "";
       const x = index * groupWidth + groupWidth / 2;
-      const y = scale(outlier.value, yMin, yMax, plotHeight, 0);
+      const y = scatterScale(outlier.value, yMin, yMax, plotHeight, 0);
       return `<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="2.8" fill="${SMS3_PLOT_THEME.direction.positive}" fill-opacity="0.78"><title>${escapeXml(`${outlier.group} outlier: ${outlier.value}`)}</title></circle>`;
     }),
-    "</g>"
+    "</g></g>"
   ];
   return renderBaseSvg({
     title: options.title,
@@ -2233,7 +2433,11 @@ export function renderViolinSvg(summaryRows, densityRows = [], options = {}) {
     ...densityRows.map((row) => row.value)
   ].filter((value) => Number.isFinite(value));
   const [yMin, yMax] = applyAxisLimits(extent(values), options, "y");
-  const yTicks = makeAxisTicks(yMin, yMax);
+  const yTicks = scatterTicks(yMin, yMax);
+  const clipId = "violin-data-clip";
+  const visible = value => value >= yMin && value <= yMax;
+  const toY = value => clamp(scatterScale(value, yMin, yMax, plotHeight, 0), -plotHeight, 2 * plotHeight);
+  if (summaryRows.some(row => !visible(row.min) || !visible(row.max))) options.warnings?.push("Display limits clip violin measurements; summaries retain all observations.");
   const groupWidth = plotWidth / Math.max(1, summaryRows.length);
   const maxHalfWidth = Math.min(70, groupWidth * 0.36);
   const densityByGroup = new Map();
@@ -2251,12 +2455,12 @@ export function renderViolinSvg(summaryRows, densityRows = [], options = {}) {
   const summaryIndexByGroup = new Map(summaryRows.map((row, index) => [row.group, index]));
   const pointGeometry = annotatePointCrowding(points.flatMap((point) => {
     const index = summaryIndexByGroup.get(point.group);
-    if (!Number.isInteger(index)) return [];
+    if (!Number.isInteger(index) || !visible(point.value)) return [];
     const centerX = index * groupWidth + groupWidth / 2;
     return [{
       ...point,
       x: centerX + jitterOffset(point, Math.min(24, maxHalfWidth * 0.38)),
-      y: scale(point.value, yMin, yMax, plotHeight, 0)
+      y: toY(point.value)
     }];
   }), {
     getX: (point) => point.x,
@@ -2265,8 +2469,9 @@ export function renderViolinSvg(summaryRows, densityRows = [], options = {}) {
   });
   const parts = [
     `<g transform="translate(${margin.left} ${margin.top})">`,
+    `<defs><clipPath id="${clipId}"><rect width="${plotWidth}" height="${plotHeight}"/></clipPath></defs>`,
     ...yTicks.map((tick) => {
-      const y = scale(tick, yMin, yMax, plotHeight, 0);
+      const y = toY(tick);
       return renderNumericYTick({ y, plotWidth, label: niceNumber(tick), style });
     }),
     `<line class="axis" x1="0" x2="${plotWidth}" y1="${plotHeight}" y2="${plotHeight}"/>`,
@@ -2274,38 +2479,51 @@ export function renderViolinSvg(summaryRows, densityRows = [], options = {}) {
     ...summaryRows.map((row, index) => {
       const centerX = index * groupWidth + groupWidth / 2;
       const color = COLORS[index % COLORS.length];
-      const allDensity = (densityByGroup.get(row.group) ?? [])
+      const density = (densityByGroup.get(row.group) ?? [])
         .slice()
         .sort((left, right) => left.value - right.value);
-      const groupMaxWidth = Math.max(0, ...allDensity.map((densityRow) => densityRow.scaled_width));
-      const minimumVisibleWidth = Math.max(0.012, groupMaxWidth * 0.012);
-      const density = allDensity.filter((densityRow) => densityRow.scaled_width >= minimumVisibleWidth);
-      const leftSide = density.map((densityRow) => {
-        const y = scale(densityRow.value, yMin, yMax, plotHeight, 0);
-        const halfWidth = Math.max(0, densityRow.scaled_width) * maxHalfWidth;
-        return `${centerX - halfWidth},${y}`;
-      });
-      const rightSide = density.slice().reverse().map((densityRow) => {
-        const y = scale(densityRow.value, yMin, yMax, plotHeight, 0);
-        const halfWidth = Math.max(0, densityRow.scaled_width) * maxHalfWidth;
-        return `${centerX + halfWidth},${y}`;
-      });
-      const path = leftSide.length > 0
-        ? `M${leftSide.join(" L")} L${rightSide.join(" L")} Z`
-        : "";
-      const q1 = scale(row.q1, yMin, yMax, plotHeight, 0);
-      const q3 = scale(row.q3, yMin, yMax, plotHeight, 0);
-      const median = scale(row.median, yMin, yMax, plotHeight, 0);
-      const mean = scale(row.mean, yMin, yMax, plotHeight, 0);
+      // Omit sub-pixel tails without connecting separate modes across an empty interval.
+      const peakWidth = Math.max(0, ...density.map(point => point.scaled_width * maxHalfWidth));
+      const threshold = Math.min(0.6, peakWidth * 0.012);
+      const paths = [];
+      let left = [], right = [];
+      const finishLobe = () => {
+        if (left.length) paths.push(`M${left.join(" L")} L${right.reverse().join(" L")} Z`);
+        left = [];
+        right = [];
+      };
+      for (const [i, point] of density.entries()) {
+        const halfWidth = point.scaled_width * maxHalfWidth;
+        const y = toY(point.value);
+        if (halfWidth <= threshold) {
+          if (left.length) {
+            left.push(`${centerX},${y}`);
+            finishLobe();
+          }
+          continue;
+        }
+        if (!left.length && i > 0) left.push(`${centerX},${toY(density[i - 1].value)}`);
+        left.push(`${centerX - halfWidth},${y}`);
+        right.push(`${centerX + halfWidth},${y}`);
+      }
+      finishLobe();
+      const path = paths.join(" ");
+      const q1 = toY(row.q1);
+      const q3 = toY(row.q3);
+      const median = toY(row.median);
+      const mean = toY(row.mean);
       const label = row.group.length > 14 ? `${row.group.slice(0, 13)}...` : row.group;
       return [
+        `<g clip-path="url(#${clipId})">`,
         path ? `<path class="violin-density" d="${path}" fill="${color}" fill-opacity="0.22" stroke="${color}" stroke-width="1.6" stroke-linejoin="round"><title>${escapeXml(`${row.group}: n=${row.count}, median=${row.median}, bandwidth=${row.bandwidth}`)}</title></path>` : "",
         `<line x1="${centerX}" x2="${centerX}" y1="${q3}" y2="${q1}" stroke="${color}" stroke-width="7" stroke-linecap="round" stroke-opacity="0.72"/>`,
         `<line x1="${centerX - maxHalfWidth * 0.42}" x2="${centerX + maxHalfWidth * 0.42}" y1="${median}" y2="${median}" stroke="${SMS3_PLOT_THEME.outline}" stroke-width="${style.dataStrokeWidth}" stroke-linecap="round"/>`,
         `<path d="M${centerX},${mean - 5} L${centerX + 5},${mean} L${centerX},${mean + 5} L${centerX - 5},${mean} Z" fill="${SMS3_PLOT_THEME.surface}" stroke="${color}" stroke-width="${style.axisStrokeWidth}"><title>${escapeXml(`${row.group} mean: ${row.mean}`)}</title></path>`,
+        "</g>",
         renderAngledCategoryTick({ x: centerX, plotHeight, label, title: row.group })
       ].join("");
     }),
+    `<g clip-path="url(#${clipId})">`,
     ...pointGeometry.map((point) => {
       const nearby = point.inspectionCrowding;
       const details = [`${point.group} measurement ${point.index}: ${point.value}`];
@@ -2317,12 +2535,12 @@ export function renderViolinSvg(summaryRows, densityRows = [], options = {}) {
           : `values ${niceNumber(nearby.min)}–${niceNumber(nearby.max)}`;
         details.push(`nearest of ${nearby.count.toLocaleString()} displayed dots in this dense area; nearby ${nearbyValues}`);
       }
-      if (totalPointCount > pointGeometry.length) {
-        details.push(`displayed dots are a group-stratified sample of ${pointGeometry.length.toLocaleString()} of ${totalPointCount.toLocaleString()} measurements`);
+      if (totalPointCount > points.length) {
+        details.push(`displayed dots are a group-stratified sample of ${points.length.toLocaleString()} of ${totalPointCount.toLocaleString()} measurements`);
       }
       return `<circle data-sms3-nearest-point="true" cx="${point.x.toFixed(2)}" cy="${point.y.toFixed(2)}" r="2.4" fill="${SMS3_PLOT_THEME.outline}" fill-opacity="0.42" stroke="${SMS3_PLOT_THEME.surface}" stroke-opacity="0.75" stroke-width="0.8"><title>${escapeXml(details.join("; "))}</title></circle>`;
     }),
-    "</g>"
+    "</g></g>"
   ];
   return renderBaseSvg({
     title: options.title,
@@ -2389,7 +2607,9 @@ export function renderHeatmapSvg(rows, options = {}) {
       const x = xIndex * cellWidth;
       const y = yIndex * cellHeight;
       const color = row ? plotValueColor(row.value, [min, max], colorScale) : SMS3_PLOT_THEME.missing;
-      const title = row ? `${row.x} / ${row.y}: ${niceNumber(row.value)}` : `${xValue} / ${yValue}: missing`;
+      const valueText = Number.isFinite(row?.value) ? niceNumber(row.value) : "n/a";
+      const countText = row && options.countLabel ? `, ${options.countLabel}=${row.count}` : "";
+      const title = row ? `${row.x} / ${row.y}: ${valueText}${countText}` : `${xValue} / ${yValue}: missing`;
       return `<rect data-sms3-inspection-highlight="shade" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${Math.max(1, cellWidth).toFixed(2)}" height="${Math.max(1, cellHeight).toFixed(2)}" fill="${color}" stroke="${SMS3_PLOT_THEME.surface}" stroke-width="1"><title>${escapeXml(title)}</title></rect>`;
     })),
     ...xValues.map((value, index) => {
@@ -2411,7 +2631,7 @@ export function renderHeatmapSvg(rows, options = {}) {
       y: 0,
       width: legendBarWidth,
       height: legendHeight,
-      colorAt: (fraction) => plotValueColor(max - fraction * (max - min), [min, max], colorScale)
+      colorAt: (fraction) => plotLegendColor(fraction, [min, max], colorScale)
     }),
     `<text class="legend" data-heatmap-legend-title="true" x="0" y="-18" text-anchor="start">${escapeXml(legendTitle)}</text>`,
     `<text class="tick" data-heatmap-legend-label="max" x="${legendBarWidth + legendLabelGap}" y="0" dominant-baseline="middle">${escapeXml(niceNumber(max))}</text>`,

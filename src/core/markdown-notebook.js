@@ -1,14 +1,16 @@
+import { localDateKey } from "./local-date.js";
+
 const DEFAULT_NOTEBOOK_TITLE = "Untitled notes";
 const DEFAULT_NOTEBOOK_FILE_STEM = "untitled-notes";
 
 function isoDate(value) {
   const text = String(value ?? "").trim();
   if (text) return text;
-  return new Date().toISOString().slice(0, 10);
+  return localDateKey(new Date());
 }
 
 function normalizeMarkdownTableCell(value) {
-  return String(value ?? "").replace(/\s+/g, " ").trim();
+  return String(value ?? "").trim();
 }
 
 function isMarkdownTableDividerCell(value) {
@@ -18,27 +20,35 @@ function isMarkdownTableDividerCell(value) {
 function splitMarkdownTableRow(line) {
   const trimmed = String(line ?? "").trim();
   if (!trimmed.includes("|")) return [];
-  const withoutEdges = trimmed.replace(/^\|/, "").replace(/\|$/, "");
-  return withoutEdges.split("|").map(normalizeMarkdownTableCell);
+  const cells = [""];
+  for (const part of trimmed.match(/\\[\s\S]|[^|\\]+|[|\\]/g) ?? []) {
+    if (part === "|") cells.push("");
+    else cells[cells.length - 1] += part;
+  }
+  if (cells[0] === "") cells.shift();
+  if (cells.at(-1) === "") cells.pop();
+  return cells.map(normalizeMarkdownTableCell);
 }
 
 function renderMarkdownTableRow(cells, widths, indent = "") {
   return `${indent}| ${cells.map((cell, index) => normalizeMarkdownTableCell(cell).padEnd(widths[index] ?? 3)).join(" | ")} |`;
 }
 
-export function formatMarkdownTableRows(headerCells, bodyRows = [], indent = "") {
+export function formatMarkdownTableRows(headerCells, bodyRows = [], indent = "", alignments = []) {
   const header = Array.isArray(headerCells) ? headerCells.map(normalizeMarkdownTableCell) : [];
   const rows = Array.isArray(bodyRows) ? bodyRows : [];
-  const columnCount = Math.max(1, header.length, ...rows.map((row) => Array.isArray(row) ? row.length : 0));
+  const columnCount = rows.reduce((max, row) => Math.max(max, row?.length ?? 0), Math.max(1, header.length));
   const normalizeRow = (row) => Array.from({ length: columnCount }, (_, index) => normalizeMarkdownTableCell(row?.[index]));
   const normalizedHeader = normalizeRow(header);
   const normalizedRows = rows.map(normalizeRow);
-  const widths = Array.from({ length: columnCount }, (_, index) => Math.max(
-    3,
-    normalizedHeader[index].length,
-    ...normalizedRows.map((row) => row[index].length)
-  ));
-  const divider = widths.map((width) => "-".repeat(width));
+  const widths = normalizedHeader.map(cell => Math.max(3, cell.length));
+  for (const row of normalizedRows) row.forEach((cell, i) => { widths[i] = Math.max(widths[i], cell.length); });
+  const divider = widths.map((width, index) => {
+    const marker = alignments[index] ?? "";
+    const left = marker.startsWith(":") ? ":" : "";
+    const right = marker.endsWith(":") ? ":" : "";
+    return left + "-".repeat(Math.max(3, width - left.length - right.length)) + right;
+  });
   return [
     renderMarkdownTableRow(normalizedHeader, widths, indent),
     renderMarkdownTableRow(divider, widths, indent),
@@ -58,8 +68,8 @@ export function formatMarkdownTableBlock(block) {
     return String(block ?? "");
   }
   const header = parsedRows[0];
-  const bodyRows = parsedRows.slice(1).filter((row) => !row.every(isMarkdownTableDividerCell));
-  return formatMarkdownTableRows(header, bodyRows, indent);
+  const hasDivider = parsedRows[1].every(isMarkdownTableDividerCell);
+  return formatMarkdownTableRows(header, parsedRows.slice(hasDivider ? 2 : 1), indent, hasDivider ? parsedRows[1] : []);
 }
 
 function slugify(value) {
@@ -70,25 +80,20 @@ function slugify(value) {
     .replace(/^-+|-+$/g, "") || DEFAULT_NOTEBOOK_FILE_STEM;
 }
 
-function frontMatter(options) {
-  if (options.includeFrontMatter !== true) return "";
-  return [
-    "---",
-    `title: "${String(options.title ?? DEFAULT_NOTEBOOK_TITLE).replaceAll('"', '\\"')}"`,
-    `date: "${isoDate(options.date)}"`,
-    "---",
-    ""
-  ].join("\n");
+export function notebookMarkdownForExport(source, options = {}) {
+  if (!options.includeFrontMatter || /^---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)(?:\r?\n|$)/.test(source)) return source;
+  const title = String(options.title ?? "").trim() || DEFAULT_NOTEBOOK_TITLE;
+  return ["---", `title: ${JSON.stringify(title)}`, `date: ${JSON.stringify(isoDate(options.date))}`, "---", source].join("\n");
 }
 
 export function buildMarkdownNotebook(input, options = {}) {
   const title = String(options.title ?? "").trim() || DEFAULT_NOTEBOOK_TITLE;
   const date = isoDate(options.date);
-  const source = String(input ?? "").trimEnd();
+  const source = String(input ?? "");
   const body = source
-    ? source + "\n"
+    ? source
     : `# ${title}\n\nDate: ${date}\n\n`;
-  const markdown = frontMatter({ ...options, title, date }) + body;
+  const markdown = notebookMarkdownForExport(body, { ...options, title, date });
   const filename = `${slugify(options.fileName || title || DEFAULT_NOTEBOOK_FILE_STEM)}.md`;
   const report = [
     "Markdown notebook",

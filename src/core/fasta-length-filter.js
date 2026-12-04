@@ -29,51 +29,94 @@ const SORT_MODES = new Set([
   "ambiguous-desc"
 ]);
 
+export const FASTA_LENGTH_FILTER_DEFAULTS = Object.freeze({
+  minLength: 10,
+  maxLength: 1000,
+  titleContains: "",
+  sequenceContains: "",
+  minGcPercent: "",
+  maxGcPercent: "",
+  maxAmbiguousCount: "",
+  selectionAction: "keep",
+  sortMode: "input",
+  trimTerminalPolyAt: false,
+  polyAtMinLength: 10,
+  joinSelectedRecords: false,
+  joinedTitle: "joined_selected_records",
+  lineWidth: 60,
+  outputFormat: "filtered-fasta"
+});
+
+const OUTPUT_STREAMS = Object.freeze({
+  "filtered-fasta": ["filteredFasta", "sequenceRecords"],
+  "removed-fasta": ["removedFasta"],
+  report: ["report"],
+  tsv: ["table"]
+});
+
+export function makeFastaLengthFilterOutputPlan(options = {}) {
+  const format = Object.hasOwn(OUTPUT_STREAMS, options.outputFormat) ? options.outputFormat : FASTA_LENGTH_FILTER_DEFAULTS.outputFormat;
+  const streams = new Set(OUTPUT_STREAMS[format]);
+  if (Array.isArray(options.requestedOutputStreams)) {
+    for (const id of options.requestedOutputStreams) {
+      if (Object.values(OUTPUT_STREAMS).some(choices => choices.includes(id))) streams.add(id);
+    }
+  }
+  return { format, streams };
+}
+
+function readControlNumber(value, label, { fallback, integer = false, min = 0, max = Number.MAX_SAFE_INTEGER }) {
+  const text = String(value ?? "").trim();
+  if (!text) return fallback;
+  const number = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)
+    ? Number(text)
+    : NaN;
+  if (!Number.isFinite(number) || (integer && !Number.isSafeInteger(number)) || number < min || number > max) {
+    const kind = integer ? "a whole number" : "a number";
+    throw new Error(max === Number.MAX_SAFE_INTEGER
+      ? `${label} must be ${kind} of at least ${min.toLocaleString()}.`
+      : `${label} must be ${kind} from ${min.toLocaleString()} to ${max.toLocaleString()}.`);
+  }
+  return number;
+}
+
 export function normalizeFastaLengthFilterOptions(options = {}) {
-  const minLength = Math.max(0, Number.parseInt(options.minLength, 10) || 0);
-  const rawMax = Number.parseInt(options.maxLength, 10);
-  const maxLength = Number.isFinite(rawMax) && rawMax > 0 ? rawMax : Number.POSITIVE_INFINITY;
-  const minGc = parseOptionalNumber(options.minGcPercent);
-  const maxGc = parseOptionalNumber(options.maxGcPercent);
-  const maxAmbiguous = parseOptionalInteger(options.maxAmbiguousCount);
-  const rawAction = options.selectionAction ?? options.keepMode ?? "keep";
-  const selectionAction = rawAction === "outside" || rawAction === "remove" ? "remove" : "keep";
-  const sortMode = SORT_MODES.has(options.sortMode) ? options.sortMode : "input";
+  const defaults = FASTA_LENGTH_FILTER_DEFAULTS;
+  const minLength = readControlNumber(options.minLength, "Minimum length", { fallback: defaults.minLength, integer: true });
+  const rawMax = options.maxLength === Infinity
+    ? 0
+    : readControlNumber(options.maxLength, "Maximum length", { fallback: defaults.maxLength, integer: true });
+  const minGcPercent = readControlNumber(options.minGcPercent, "Minimum GC %", { fallback: null, max: 100 });
+  const maxGcPercent = readControlNumber(options.maxGcPercent, "Maximum GC %", { fallback: null, max: 100 });
+  const maxAmbiguousCount = readControlNumber(options.maxAmbiguousCount, "Maximum ambiguous characters", { fallback: null, integer: true });
+  const rawAction = options.selectionAction ?? options.keepMode ?? defaults.selectionAction;
+  const selectionAction = rawAction === "outside" || rawAction === "remove" ? "remove" : defaults.selectionAction;
+  const sortMode = SORT_MODES.has(options.sortMode) ? options.sortMode : defaults.sortMode;
+  const trimTerminalPolyAt = options.trimTerminalPolyAt === true || options.trimPolyATails === true;
+  const joinSelectedRecords = options.joinSelectedRecords === true;
   return {
     minLength,
-    maxLength,
-    titleContains: String(options.titleContains ?? "").trim(),
-    sequenceContains: String(options.sequenceContains ?? "").replace(/\s+/g, "").toUpperCase(),
-    minGcPercent: minGc === null ? null : Math.max(0, Math.min(100, minGc)),
-    maxGcPercent: maxGc === null ? null : Math.max(0, Math.min(100, maxGc)),
-    maxAmbiguousCount: maxAmbiguous === null ? null : Math.max(0, maxAmbiguous),
+    maxLength: rawMax > 0 ? rawMax : Infinity,
+    titleContains: String(options.titleContains ?? defaults.titleContains).trim(),
+    sequenceContains: String(options.sequenceContains ?? defaults.sequenceContains).replace(/\s+/g, "").toUpperCase(),
+    minGcPercent,
+    maxGcPercent,
+    maxAmbiguousCount,
     selectionAction,
     keepMode: selectionAction === "remove" ? "outside" : "inside",
     sortMode,
-    trimTerminalPolyAt: options.trimTerminalPolyAt === true || options.trimPolyATails === true,
-    polyAtMinLength: Math.max(1, Math.min(1000, Number.parseInt(options.polyAtMinLength, 10) || 10)),
-    joinSelectedRecords: options.joinSelectedRecords === true,
-    joinedTitle: String(options.joinedTitle ?? "joined_selected_records").trim() || "joined_selected_records",
-    lineWidth: Math.max(10, Math.min(200, Number.parseInt(options.lineWidth, 10) || 60))
+    trimTerminalPolyAt,
+    polyAtMinLength: trimTerminalPolyAt
+      ? readControlNumber(options.polyAtMinLength, "Minimum A/T run", { fallback: defaults.polyAtMinLength, integer: true, min: 1, max: 1000 })
+      : defaults.polyAtMinLength,
+    joinSelectedRecords,
+    joinedTitle: String(options.joinedTitle ?? defaults.joinedTitle).trim() || defaults.joinedTitle,
+    lineWidth: readControlNumber(options.lineWidth, "FASTA line width", { fallback: defaults.lineWidth, integer: true, min: 10, max: 200 })
   };
 }
 
-function parseOptionalNumber(value) {
-  const text = String(value ?? "").trim();
-  if (!text) {
-    return null;
-  }
-  const parsed = Number.parseFloat(text);
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-function parseOptionalInteger(value) {
-  const text = String(value ?? "").trim();
-  if (!text) {
-    return null;
-  }
-  const parsed = Number.parseInt(text, 10);
-  return Number.isFinite(parsed) ? parsed : null;
+function gcPercentage(gc, comparable) {
+  return comparable > 0 ? (gc / comparable) * 100 : null;
 }
 
 function sequenceStats(sequence) {
@@ -82,7 +125,7 @@ function sequenceStats(sequence) {
   const atgc = (upper.match(/[ACGTU]/g) ?? []).length;
   const ambiguous = (upper.match(/[^ACGTU]/g) ?? []).length;
   return {
-    gcPercent: atgc > 0 ? Number(((gc / atgc) * 100).toFixed(2)) : null,
+    gcPercent: gcPercentage(gc, atgc),
     ambiguousCount: ambiguous
   };
 }
@@ -254,7 +297,7 @@ export function filterFastaByLength(input, options = {}) {
     "FASTA filter / select",
     "",
     `Records processed: ${records.length}`,
-    `Bases processed: ${basesProcessed}`,
+    `Sequence characters processed: ${basesProcessed}`,
     `Length range: ${normalized.minLength} to ${maxLabel}`,
     `Title contains: ${normalized.titleContains || "not used"}`,
     `Sequence contains: ${normalized.sequenceContains || "not used"}`,
@@ -342,7 +385,7 @@ function makeFilterReport(analysis, normalized) {
     "FASTA filter / select",
     "",
     `Records processed: ${analysis.records.length}`,
-    `Bases processed: ${analysis.basesProcessed}`,
+    `Sequence characters processed: ${analysis.basesProcessed}`,
     `Length range: ${normalized.minLength} to ${maxLabel}`,
     `Title contains: ${normalized.titleContains || "not used"}`,
     `Sequence contains: ${normalized.sequenceContains || "not used"}`,
@@ -375,37 +418,38 @@ function compareStreamingRecords(left, right, sortMode) {
   return left.index - right.index;
 }
 
-async function materializeSelectedRecords(source, records, normalized, outputFormat, options, context) {
-  const includeKept = outputFormat === "filtered-fasta";
-  const targets = records.filter((record) => includeKept ? record.keep : !record.keep);
+async function materializeSelectedRecords(source, records, normalized, streams, options, context) {
   const lineWidth = normalized.lineWidth;
   const maxOutputCharacters = normalizePositiveLimit(
     options.maxMaterializedOutputCharacters,
     FASTA_LENGTH_FILTER_LIMITS.maxMaterializedOutputCharacters
   );
-  const predictedLength = includeKept && normalized.joinSelectedRecords && targets.length > 0
-    ? formattedFastaLength(normalized.joinedTitle, targets.reduce((sum, record) => sum + record.outputLength, 0), lineWidth)
-    : targets.reduce((sum, record) => sum + formattedFastaLength(
-      record.title,
-      includeKept ? record.outputLength : record.length,
-      lineWidth
-    ), 0);
-  if (predictedLength > maxOutputCharacters) {
-    throw new Error(`Selected FASTA output would contain ${predictedLength.toLocaleString()} characters, above the current materialized-output limit of ${maxOutputCharacters.toLocaleString()}. Choose a summary/table output or narrow the selection.`);
+  const wantKept = streams.has("filteredFasta") || streams.has("sequenceRecords");
+  const wantRemoved = streams.has("removedFasta");
+  const targets = records.filter(record => record.keep ? wantKept : wantRemoved);
+  if (targets.length === 0) return { keptRecords: [], removedRecords: [], keptFasta: "", removedFasta: "" };
+  const kept = targets.filter(record => record.keep);
+  const removed = targets.filter(record => !record.keep);
+  const keptLength = normalized.joinSelectedRecords && kept.length
+    ? formattedFastaLength(normalized.joinedTitle, kept.reduce((sum, record) => sum + record.outputLength, 0), lineWidth)
+    : kept.reduce((sum, record) => sum + formattedFastaLength(record.title, record.outputLength, lineWidth), 0);
+  const removedLength = removed.reduce((sum, record) => sum + formattedFastaLength(record.title, record.length, lineWidth), 0);
+  for (const [label, length] of [["Selected", keptLength], ["Non-selected", removedLength]]) {
+    if (length > maxOutputCharacters) {
+      throw new Error(`${label} FASTA output would contain ${length.toLocaleString()} characters, above the current materialized-output limit of ${maxOutputCharacters.toLocaleString()}. Choose a summary/table output or narrow the selection.`);
+    }
   }
 
-  const byIndex = new Map(targets.map((record) => [record.index, { ...record, parts: [] }]));
+  const byIndex = new Map(targets.map(record => [record.index, []]));
   for await (const event of source.events({ recordIndexes: byIndex.keys(), trackStats: false })) {
     context.throwIfCancelled?.();
-    if (event.type === "sequence-chunk") byIndex.get(event.record)?.parts.push(event.text);
+    if (event.type === "sequence-chunk") byIndex.get(event.record)?.push(event.text);
   }
-  let materialized = targets.map((record) => {
-    const value = byIndex.get(record.index);
-    const originalSequence = value?.parts.join("") ?? "";
+  const materialize = (record) => {
+    const originalSequence = byIndex.get(record.index).join("");
+    byIndex.delete(record.index);
     const end = Math.max(record.trimmedFivePrime, originalSequence.length - record.trimmedThreePrime);
-    const sequence = includeKept
-      ? originalSequence.slice(record.trimmedFivePrime, end)
-      : originalSequence;
+    const sequence = record.keep ? originalSequence.slice(record.trimmedFivePrime, end) : originalSequence;
     const stats = sequenceStats(sequence);
     return {
       ...record,
@@ -414,17 +458,23 @@ async function materializeSelectedRecords(source, records, normalized, outputFor
       sortGcPercent: stats.gcPercent,
       sortAmbiguousCount: stats.ambiguousCount
     };
-  });
-  if (includeKept) materialized.sort((left, right) => compareStreamingRecords(left, right, normalized.sortMode));
-  if (includeKept && normalized.joinSelectedRecords && materialized.length > 0) {
-    materialized = [{
+  };
+
+  let keptRecords = kept.map(materialize);
+  const removedRecords = removed.map(materialize);
+  keptRecords.sort((left, right) => compareStreamingRecords(left, right, normalized.sortMode));
+  if (normalized.joinSelectedRecords && keptRecords.length) {
+    keptRecords = [{
       title: normalized.joinedTitle,
-      sequence: materialized.map((record) => record.sequence).join("")
+      sequence: keptRecords.map(record => record.sequence).join("")
     }];
   }
+  const format = group => group.map(record => formatFastaRecord(record.title, record.sequence, lineWidth)).join("");
   return {
-    records: materialized,
-    fasta: materialized.map((record) => formatFastaRecord(record.title, record.sequence, lineWidth)).join("")
+    keptRecords,
+    removedRecords,
+    keptFasta: streams.has("filteredFasta") ? format(keptRecords) : "",
+    removedFasta: streams.has("removedFasta") ? format(removedRecords) : ""
   };
 }
 
@@ -439,9 +489,7 @@ export async function filterFastaRecordSource(source, options = {}, context = {}
   if (normalized.sequenceContains.length > FASTA_LENGTH_FILTER_LIMITS.maxSequenceQueryCharacters) {
     throw new Error(`Sequence filter text contains ${normalized.sequenceContains.length.toLocaleString()} characters, above the current limit of ${FASTA_LENGTH_FILTER_LIMITS.maxSequenceQueryCharacters.toLocaleString()}.`);
   }
-  const outputFormat = ["filtered-fasta", "removed-fasta", "report", "tsv"].includes(options.outputFormat)
-    ? options.outputFormat
-    : "filtered-fasta";
+  const { streams } = makeFastaLengthFilterOutputPlan(options);
   const records = [];
   let current = null;
   let basesProcessed = 0;
@@ -473,7 +521,7 @@ export async function filterFastaRecordSource(source, options = {}, context = {}
     }
     if (event.type === "record-end" && current) {
       current.length = event.length;
-      current.gcPercent = current.atgc > 0 ? Number(((current.gc / current.atgc) * 100).toFixed(2)) : null;
+      current.gcPercent = gcPercentage(current.gc, current.atgc);
       current.ambiguousCount = current.ambiguous;
       current.trimmedFivePrime = normalized.trimTerminalPolyAt && current.leadingTu >= normalized.polyAtMinLength ? current.leadingTu : 0;
       current.trimmedThreePrime = normalized.trimTerminalPolyAt && current.trailingA >= normalized.polyAtMinLength ? current.trailingA : 0;
@@ -513,7 +561,7 @@ export async function filterFastaRecordSource(source, options = {}, context = {}
   const keptCount = records.filter((record) => record.keep).length;
   const removedCount = records.length - keptCount;
   const analysis = { records, basesProcessed, keptCount, removedCount };
-  const tableRows = outputFormat === "tsv"
+  const tableRows = streams.has("table")
     ? records.map((record) => ({
       title: record.title,
       length: record.length,
@@ -526,19 +574,17 @@ export async function filterFastaRecordSource(source, options = {}, context = {}
       reason: record.reasons.length > 0 ? record.reasons.join("; ") : "matched all selected criteria"
     }))
     : [];
-  const report = outputFormat === "report" ? makeFilterReport(analysis, normalized) : "";
-  const selected = ["filtered-fasta", "removed-fasta"].includes(outputFormat)
-    ? await materializeSelectedRecords(source, records, normalized, outputFormat, options, context)
-    : { records: [], fasta: "" };
+  const report = streams.has("report") ? makeFilterReport(analysis, normalized) : "";
+  const materialized = await materializeSelectedRecords(source, records, normalized, streams, options, context);
 
   return {
     records,
-    keptRecords: outputFormat === "filtered-fasta" ? selected.records : [],
-    removedRecords: outputFormat === "removed-fasta" ? selected.records : [],
+    keptRecords: materialized.keptRecords,
+    removedRecords: materialized.removedRecords,
     tableRows,
     report,
-    keptFasta: outputFormat === "filtered-fasta" ? selected.fasta : "",
-    removedFasta: outputFormat === "removed-fasta" ? selected.fasta : "",
+    keptFasta: materialized.keptFasta,
+    removedFasta: materialized.removedFasta,
     warnings,
     notes,
     basesProcessed,

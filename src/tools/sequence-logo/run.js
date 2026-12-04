@@ -7,11 +7,8 @@ import {
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
 export async function runSequenceLogo(input, options = {}, context = {}) {
-  const calculated = await calculateSequenceLogo(input, {
-    ...options,
-    bootstrapReplicates: options.uncertainty === "bootstrap" ? options.bootstrapReplicates : 0
-  }, context);
-  const tableOutput = options.outputFormat === "column-table";
+  const calculated = await calculateSequenceLogo(input, options, context);
+  const tableOutput = calculated.optionsUsed.outputFormat === "column-table";
   const tsv = tableOutput ? makeSequenceLogoTsv(calculated.logo) : "";
   const summary = [
     "Sequence logo",
@@ -26,9 +23,10 @@ export async function runSequenceLogo(input, options = {}, context = {}) {
       mimeType: tableOutput ? "text/tab-separated-values;charset=utf-8" : "text/plain;charset=utf-8"
     },
     warnings: calculated.warnings,
+    optionsUsed: calculated.optionsUsed,
     recordsProcessed: calculated.recordsProcessed,
     basesProcessed: calculated.symbolsProcessed,
-    processedUnitLabel: calculated.logo.sourceType === "alignment" ? "alignment cell" : "position",
+    processedUnitLabel: calculated.logo.sourceType === "alignment" ? "alignment cell" : "position-symbol cell",
     streams: {
       ...(!tableOutput ? {
         sequenceLogo: {

@@ -1,3 +1,4 @@
+import { BOX_PLOT_METHOD_NOTE } from "./definitions.js";
 import { boxPlotColumns } from "../../core/plot-tools.js";
 import { makeAxisLimitsGroup, makePublicationPlotGroup } from "../plot-axis-options.js";
 
@@ -12,7 +13,7 @@ export const boxPlotMetadata = {
   workflow: {
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
+      { id: "primary", kind: "text" },
       { id: "boxTable", kind: "table", schema: "box-summary", columns: boxPlotColumns },
       { id: "warnings", kind: "warnings" }
     ]
@@ -39,9 +40,9 @@ export const boxPlotMetadata = {
       type: "group",
       label: "Plot columns",
       options: [
-        { id: "valueColumn", type: "text", label: "Value column", defaultValue: "rin", suggestionsFrom: "table-numeric-columns" },
-        { id: "groupColumn", type: "text", label: "Group column", defaultValue: "treatment", suggestionsFrom: "table-columns" },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "RNA integrity by treatment" }
+        { id: "valueColumn", type: "text", label: "Value column", defaultValue: "rin", suggestionsFrom: "table-numeric-columns", help: BOX_PLOT_METHOD_NOTE },
+        { id: "groupColumn", optionalColumn: true, excludeSuggestedColumnsFrom: ["valueColumn"], type: "text", label: "Group column", help: "Clear to pool all measurements in one box.", defaultValue: "treatment", suggestionsFrom: "table-columns" },
+        { id: "title", type: "text", label: "Plot title", defaultValue: "", placeholder: "Automatic" }
       ]
     },
     makeAxisLimitsGroup({ x: false, y: true }),

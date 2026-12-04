@@ -1221,14 +1221,22 @@ export function renderProteinStructureViewer(container, payload = {}) {
   const findControl = makeStructureFindControl();
   findControl.group.style.setProperty("--protein-structure-selection-color", settings.selectedStructureColor);
   toolbar.append(heading, settingsGroup, layerGroup, findControl.group, actionGroup);
+  const initialControlStates = [...toolbar.querySelectorAll("button, input, select")]
+    .map(control => [control, control.disabled]);
+  for (const [control] of initialControlStates) control.disabled = true;
 
   const viewerHost = document.createElement("div");
   viewerHost.className = "protein-structure-canvas-host";
+  const showUnavailable = message => {
+    viewerHost.setAttribute("role", "alert");
+    viewerHost.textContent = message;
+  };
   const detailsPanel = document.createElement("div");
   detailsPanel.className = "protein-structure-details";
   renderSelectedDetails(detailsPanel, null, conservationDetails);
   const legend = document.createElement("div");
   legend.className = "protein-structure-conservation-legend";
+  legend.hidden = settings.colorScheme !== "conservation";
   if (conservation?.legend?.length) {
     for (const item of conservation.legend) {
       const chip = document.createElement("span");
@@ -1253,7 +1261,7 @@ export function renderProteinStructureViewer(container, payload = {}) {
   container.append(panel);
 
   if (!window.$3Dmol?.createViewer) {
-    viewerHost.textContent = "3Dmol.js is not available. The local viewer library did not load.";
+    showUnavailable("3Dmol.js is not available. The local viewer library did not load.");
     return;
   }
 
@@ -1547,7 +1555,7 @@ export function renderProteinStructureViewer(container, payload = {}) {
     status.textContent = "Ready";
   } catch (error) {
     cleanupZoomInput();
-    viewerHost.textContent = error?.message || "Could not render this structure.";
+    showUnavailable(error?.message || "Could not render this structure.");
     return;
   }
 
@@ -1566,12 +1574,11 @@ export function renderProteinStructureViewer(container, payload = {}) {
     }
     opacityGroup.hidden = visibleCount === 0;
   };
-  syncOpacityControls();
-
   const applyControls = () => {
     structureInspection.hide();
     settings.representation = repControl.select.value;
     settings.colorScheme = colorControl.select.value;
+    legend.hidden = settings.colorScheme !== "conservation";
     settings.background = bgControl.select.value;
     settings.showHetAtoms = hetControl.input.checked;
     settings.showWaters = waterControl.input.checked;
@@ -1675,4 +1682,6 @@ export function renderProteinStructureViewer(container, payload = {}) {
       // Best effort cleanup for WebGL resources owned by 3Dmol.
     }
   };
+  for (const [control, disabled] of initialControlStates) control.disabled = disabled;
+  syncOpacityControls();
 }

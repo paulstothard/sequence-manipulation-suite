@@ -1,10 +1,10 @@
 import { addTimestampToFilename } from "./canvas-export.js";
 
-export function downloadBlob(blob, filename) {
+export function downloadBlob(blob, filename, { exactFilename = false } = {}) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  link.download = addTimestampToFilename(filename);
+  link.download = exactFilename ? filename : addTimestampToFilename(filename);
   document.body.append(link);
   link.click();
   // Blob-backed downloads are asynchronous. Removing the anchor or revoking
@@ -16,7 +16,7 @@ export function downloadBlob(blob, filename) {
   }, 1000);
 }
 
-export function downloadText(text, filename, mimeType = "text/plain") {
+export function downloadText(text, filename, mimeType = "text/plain", options) {
   const blob = new Blob([text], { type: mimeType });
-  downloadBlob(blob, filename);
+  downloadBlob(blob, filename, options);
 }

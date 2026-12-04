@@ -21,10 +21,10 @@ export const plateLayoutMetadata = {
     ]
   },
   runInWorker: true, workerModule: "../tools/plate-layout-planner/run.js", workerExport: "runPlateLayout",
-  workflow: { inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }], outputs: [
+  workflow: { requestedOutputStreamsOption: "requestedOutputStreams", inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }], outputs: [
     { id: "primary", kind: "text", mediaType: "text/plain" },
     { id: "table", kind: "table", schema: "plate-assignments", columns: plateColumns },
-    { id: "document", kind: "text", mediaType: "application/json", label: "Plate layout" },
+    { id: "document", outputFormat: "plate-map", kind: "text", mediaType: "application/json", label: "Plate layout" },
     { id: "warnings", kind: "warnings" }
   ] },
   options: [

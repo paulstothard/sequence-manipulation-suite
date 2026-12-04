@@ -1,3 +1,4 @@
+import { updateSamFileSourceUi } from './sam-file-source-ui.js';
 import {
   createTabbedInputWorkflowTabs,
   updateTabbedInputWorkflowTabs
@@ -30,6 +31,7 @@ export function createIndexedInputPanelsController({
   loadInputFile,
   clearToolOutput,
   updateToolOptionSuggestions,
+  onFastaSourceModeChange,
   maybeLoadInputModeExampleIfSafe,
   flattenOptions,
   pluralize
@@ -200,6 +202,10 @@ function getSelectedVcfDataType() {
 }
 
 function isVcfRegionTask(dataType = getSelectedVcfDataType()) {
+  return ["genotypes", "region-variants", "region-split-info"].includes(dataType);
+}
+
+function vcfRegionTaskSupportsViewer(dataType) {
   return ["genotypes", "region-variants"].includes(dataType);
 }
 
@@ -248,29 +254,6 @@ function getSamBamInputModePanel() {
 
 function removeSamBamInputModePanel() {
   document.querySelector("#samBamInputModePanel")?.remove();
-}
-
-function makeSamBamInputFeedback(summary) {
-  if (!elements.sequenceInput.value.trim()) {
-    return "Paste SAM text below or use a SAM/SAM.GZ file.";
-  }
-  const names = summary.references.map((reference) => reference.name).filter(Boolean);
-  const parts = [];
-  if (names.length > 0) {
-    parts.push(`Detected ${pluralize(names.length, "reference")}: ${names.slice(0, 5).join(", ")}${names.length > 5 ? ", ..." : ""}.`);
-  } else {
-    parts.push(summary.hasSamHeader ? "No @SQ reference records were detected in the SAM header." : "No SAM header was detected.");
-  }
-  if (summary.sortOrder) {
-    parts.push(`Sort order: ${summary.sortOrder}.`);
-  }
-  if (summary.alignmentLines > 0) {
-    parts.push(`Preview scanned ${pluralize(summary.alignmentLines, "alignment line")}.`);
-  }
-  if (summary.truncated) {
-    parts.push("Preview is limited; Run scans the selected input.");
-  }
-  return parts.join(" ");
 }
 
 function makeSamBamStatusBadge(text, tone = "neutral") {
@@ -347,6 +330,14 @@ function updateSamBamFileBundleStatus() {
     samStatus.replaceChildren(
       ...(samFile ? [makeSamBamStatusBadge(`SAM file loaded: ${samFile.name}`, "ok")] : [])
     );
+  }
+  if (panel.dataset.mode === "sam-text") {
+    updateSamFileSourceUi({
+      fileInput: panel.querySelector("#samInputFile"), textarea: elements.sequenceInput,
+      feedback: panel.querySelector(".sam-bam-input-feedback"),
+      onSourceChange() { updateSamBamInputModeUi(); clearToolOutput(); },
+      onSuggestions(names) { panel.dataset.referenceSuggestions = names.join("\n"); updateToolOptionSuggestions(); }
+    });
   }
   const bundleStatus = panel.querySelector("#samBamBundleStatus");
   if (!bundleStatus) {
@@ -492,7 +483,7 @@ function renderSamBamSamInputPanel(panel) {
   status.className = "sam-bam-status-row";
   const feedback = document.createElement("p");
   feedback.className = "sam-bam-input-feedback";
-  feedback.textContent = makeSamBamInputFeedback(summary);
+
   panel.append(sourceTabs, title, text, direct, status, feedback);
   updateSamBamFileBundleStatus();
 }
@@ -586,10 +577,6 @@ function updateSamBamInputModeUi() {
   } else if (mode === "sam-text") {
     const summary = summarizeSamReferencesFromText(elements.sequenceInput.value);
     panel.dataset.referenceSuggestions = summary.references.map((reference) => reference.name).join("\n");
-    const feedback = panel.querySelector(".sam-bam-input-feedback");
-    if (feedback) {
-      feedback.textContent = makeSamBamInputFeedback(summary);
-    }
     updateSamBamFileBundleStatus();
   } else {
     updateSamBamFileBundleStatus();
@@ -703,6 +690,25 @@ function updateVcfFileBundleStatus() {
     directStatus.replaceChildren(
       ...(vcfFile ? [makeVcfStatusBadge(`VCF file loaded: ${vcfFile.name}`, "ok")] : [])
     );
+    if (isVcfExtractorTool() && panel.dataset.mode === "paste-upload") {
+      elements.sequenceInput.hidden = Boolean(vcfFile);
+      if (vcfFile) {
+        const useText = document.createElement("button");
+        useText.type = "button";
+        useText.textContent = "Use pasted VCF instead";
+        useText.addEventListener("click", () => {
+          panel.querySelector("#vcfInputFile").value = "";
+          updateVcfInputModeUi();
+          clearToolOutput();
+          elements.sequenceInput.focus();
+        });
+        directStatus.append(useText);
+        panel.dataset.contigSuggestions = "";
+        panel.dataset.sampleSuggestions = "";
+        const feedback = panel.querySelector(".vcf-input-feedback");
+        if (feedback) feedback.textContent = "The selected file is the active source.";
+      }
+    }
   }
   const bundleStatus = panel.querySelector("#vcfBundleStatus");
   if (!bundleStatus) {
@@ -917,7 +923,7 @@ function updateVcfInputModeUi() {
   }
   const dataType = isExtractor ? getSelectedVcfDataType() : "";
   const outputSelect = elements.toolOptions.querySelector('select[name="outputFormat"]');
-  if (isExtractor && !isVcfRegionTask(dataType) && outputSelect?.value === "interactive-viewer") {
+  if (isExtractor && !vcfRegionTaskSupportsViewer(dataType) && outputSelect?.value === "interactive-viewer") {
     outputSelect.value = "tsv";
   }
   const showRegion = mode === "indexed-vcf" || (isExtractor && isVcfRegionTask(dataType));
@@ -1150,6 +1156,7 @@ function setGenericFastaSourceMode(mode, panel = document.querySelector("#fastaS
   }
   updateGenericFastaBundleStatus(sourcePanel);
   updateGenericLoadedFastaStatus(sourcePanel);
+  onFastaSourceModeChange?.();
 }
 
 function assignGenericFastaBundleFiles(files) {

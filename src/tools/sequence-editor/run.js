@@ -3,6 +3,7 @@ import {
   prepareSequenceEditorData,
   sequenceEditorSummaryColumns
 } from "../../core/sequence-editor.js";
+import { escapeDelimitedValue } from "../../core/table.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
 function normalizeOptions(options = {}) {
@@ -39,7 +40,7 @@ function makeSummaryTsv(rows) {
   const headers = sequenceEditorSummaryColumns.map((column) => column.id);
   return [
     headers.join("\t"),
-    ...rows.map((row) => headers.map((header) => row[header] ?? "").join("\t"))
+    ...rows.map((row) => headers.map((header) => escapeDelimitedValue(row[header] ?? "", "\t")).join("\t"))
   ].join("\n");
 }
 

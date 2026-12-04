@@ -1,3 +1,4 @@
+import { HISTOGRAM_LIMITS } from './limits.js';
 import { HISTOGRAM_BIN_LIMIT, histogramColumns } from "../../core/plot-tools.js";
 import { makeAxisLimitsGroup, makePublicationPlotGroup } from "../plot-axis-options.js";
 
@@ -39,7 +40,7 @@ export const histogramMetadata = {
       type: "group",
       label: "Histogram",
       options: [
-        { id: "valueColumn", type: "text", label: "Value column", defaultValue: "read_length", suggestionsFrom: "table-numeric-columns" },
+        { id: "valueColumn", help: "Select one finite decimal numeric column. Leave blank to select the first numeric column. Empty and nonnumeric cells are skipped with a warning. Bar heights are counts.", type: "text", label: "Value column", defaultValue: "read_length", suggestionsFrom: "table-numeric-columns" },
         {
           id: "binMode",
           type: "select",
@@ -49,7 +50,7 @@ export const histogramMetadata = {
             { value: "auto", label: "Auto" },
             { value: "manual", label: "Manual" }
           ],
-          help: "Auto uses the Freedman-Diaconis rule when possible, with a Sturges fallback for very small or tied datasets."
+          help: "Auto uses the Freedman-Diaconis rule for positive interquartile range, with a Sturges fallback for tied data and one bin for constant data."
         },
         {
           id: "binCount",
@@ -60,9 +61,9 @@ export const histogramMetadata = {
           max: 80,
           step: 1,
           visibleWhen: { option: "binMode", value: "manual" },
-          help: "Bins span the observed numeric range; the final bin includes the maximum value."
+          help: "Equal-width bins span the observed numeric range. Each bin includes its lower edge and excludes its upper edge; the final bin includes the maximum. Constant data use a padded range."
         },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "Read length histogram" }
+        { id: "title", type: "text", label: "Plot title", defaultValue: "", placeholder: "Automatic" }
       ]
     },
     makeAxisLimitsGroup({ x: true, y: true }),
@@ -81,7 +82,11 @@ export const histogramMetadata = {
       id: "advancedLimits", type: "group", label: "Limits", collapsible: true, collapsed: true,
       options: [
         { type: "limit-value", label: "Histogram bins", value: HISTOGRAM_BIN_LIMIT, detail: "Applies to automatic and manual bin counts." },
-        { type: "note", text: "Automatic and manual bin counts are capped at this value." }
+        { type: "limit-value", label: "Source characters", value: HISTOGRAM_LIMITS.sourceCharacters },
+        { type: "limit-value", label: "Data rows", value: HISTOGRAM_LIMITS.rows },
+        { type: "limit-value", label: "Columns", value: HISTOGRAM_LIMITS.columns },
+        { type: "limit-value", label: "Table cells", value: HISTOGRAM_LIMITS.cells },
+        { type: "note", text: "These fixed ceilings apply to each run. Split larger tables into smaller files." }
       ]
     }
   ]

@@ -1,3 +1,4 @@
+import { SANKEY_LIMITS as sankeyLimits } from "../core/sankey-plot.js";
 import { VECTOR_SCAN_LIMITS as vectorLimits } from "../core/vector-contamination-options.js";
 import { SEQUENCE_STATS_OUTPUT_CHARACTERS } from "../core/sequence-stats-options.js";
 import { PLASMID_FEATURE_LIMITS as plasmidLimits } from "../core/plasmid-common-feature-options.js";
@@ -7,10 +8,14 @@ import { CODON_USAGE_LIMITS as usageLimits } from "../core/codon-usage-options.j
 import { CODON_ADAPTATION_INDEX_LIMITS as caiLimits } from "../core/codon-adaptation-options.js";
 import { BASE_COMPOSITION_LIMITS as compositionLimits } from "../core/base-composition-options.js";
 import { FASTA_RECORD_SOURCE_LIMITS as sourceLimits } from "../core/fasta-record-source.js";
+import { FASTA_LENGTH_FILTER_LIMITS as filterLimits } from "../core/fasta-length-filter.js";
 // Compact display rows for legacy limit notes. The source notes remain in tool
 // metadata for summaries; the registry test ensures every note is reviewed here.
 import { ASSEMBLY_LIMITS } from "../core/lightweight-assembly-options.js";
 import { MAX_PASTED_FASTA_CHARACTERS_FOR_RICH_OUTPUTS } from "../tools/fasta-input-policy.js";
+
+import { FASTQ_SUMMARY_HARD_LIMITS as fastqLimits } from "../core/fastq-summary.js";
+import { GENOMIC_INTERVAL_EXECUTION_LIMITS as intervalLimits } from "../core/genomic-interval-execution.js";
 
 const row = (id, label, value, detail = "") => ({ id, type: "limit-value", label, value, detail });
 const richOutputPastedInput = `Up to ${MAX_PASTED_FASTA_CHARACTERS_FOR_RICH_OUTPUTS.toLocaleString("en-US")} pasted characters`;
@@ -36,6 +41,29 @@ const gcPlot = [
 
 // Entries follow the order of note options within each tool's Limits group.
 export const TOOL_LIMIT_NOTE_PRESENTATIONS = {
+  "fastq-preprocess": [[
+    row("fastqTrimLine", "FASTQ line", `${fastqLimits.maxReadLength.toLocaleString("en-US")} characters`, "Unwrapped four-line FASTQ is required."),
+    row("fastqTrimTitle", "FASTQ title or separator", `${fastqLimits.maxTitleCharacters.toLocaleString("en-US")} characters`)
+  ]],
+  "fastq-summary": [[
+    row("fastqQcFile", "File and decoded source", `${fastqLimits.maxDecodedBytes.toLocaleString("en-US")} bytes each`),
+    row("fastqQcSource", "Each source", `${fastqLimits.maxSourceCharacters.toLocaleString("en-US")} characters`),
+    row("fastqQcRead", "Individual read", `${fastqLimits.maxReadLength.toLocaleString("en-US")} bases`),
+    row("fastqQcReads", "Processed reads", fastqLimits.maxReads.toLocaleString("en-US")),
+    row("fastqQcBases", "Processed bases", fastqLimits.maxBases.toLocaleString("en-US")),
+    row("fastqQcPlot", "Plot rows", fastqLimits.maxPlotRows.toLocaleString("en-US")),
+    row("fastqQcDuplicateLetters", "Tracked sequence letters", fastqLimits.maxTrackedSequenceCharacters.toLocaleString("en-US"), "Incomplete duplicate counts are lower bounds."),
+    row("fastqQcHistogram", "Quality histogram cells", fastqLimits.maxHistogramCells.toLocaleString("en-US"), "Extended per-base summaries stop above this bound."),
+    row("fastqQcOutput", "Selected output", `${fastqLimits.maxOutputCharacters.toLocaleString("en-US")} characters`)
+  ]],
+  "genomic-interval-operations": [[
+    row("intervalFixedInput", "Input characters", intervalLimits.inputCharacters.toLocaleString("en-US")),
+    row("intervalFixedRecords", "Intervals per set", intervalLimits.intervalsPerSet.toLocaleString("en-US")),
+    row("intervalFixedComparisons", "Same-record SMS3 comparisons", intervalLimits.sms3Comparisons.toLocaleString("en-US")),
+    row("intervalFixedPairs", "Raw bedtools intersect/subtract pairs", intervalLimits.nativeOverlapPairs.toLocaleString("en-US")),
+    row("intervalFixedRows", "Materialized rows", intervalLimits.materializedRows.toLocaleString("en-US")),
+    row("intervalFixedOutput", "Estimated output", `${intervalLimits.outputCharacters.toLocaleString("en-US")} characters`, "Includes native command output. Fixed execution ceilings remain when optional limits are disabled.")
+  ]],
   "lightweight-sequence-assembly": [[
     row("assemblyInputLimits", "Fixed input allocation", `${ASSEMBLY_LIMITS.inputCharacters.toLocaleString("en-US")} characters · ${ASSEMBLY_LIMITS.inputRecords.toLocaleString("en-US")} records`, "These ceilings remain enforced when the normal read/contig cap is disabled."),
     row("assemblyReadLimits", "Individual read", `${ASSEMBLY_LIMITS.readBases.toLocaleString("en-US")} bases · ${ASSEMBLY_LIMITS.readCharacters.toLocaleString("en-US")} source characters`),
@@ -113,6 +141,14 @@ export const TOOL_LIMIT_NOTE_PRESENTATIONS = {
   "table-correlation-matrix": [[]],
   "simple-linear-regression": [[]],
   "multiple-linear-regression": [[]],
+  "sankey-plot": [[
+    row("sankeyTable", "Input table", `${sankeyLimits.characters.toLocaleString("en-US")} characters`,
+      `Up to ${sankeyLimits.rows.toLocaleString("en-US")} data rows, ${sankeyLimits.columns} columns and ${sankeyLimits.cells.toLocaleString("en-US")} cells including the header. Invalid or nonpositive weights are skipped and repeated source-target pairs are summed.`),
+    row("sankeyLabels", "Text length", "240 characters per title",
+      `Up to 120 characters for units and ${sankeyLimits.labelCharacters} per node label.`),
+    row("sankeyGeometry", "Figure size", `${sankeyLimits.levels} flow stages`,
+      `Graphs must be acyclic. Maximum height is ${sankeyLimits.height.toLocaleString("en-US")} SVG units. Node size uses the larger incoming or outgoing total. Colors identify source nodes and may repeat. Flow widths share one weight scale.`)
+  ]],
   "histogram": [[]],
   "heatmap": [[]],
   "vcf-genotype-table": [[
@@ -163,13 +199,13 @@ export const TOOL_LIMIT_NOTE_PRESENTATIONS = {
     row("fastaReverseDuplicateCheck", "Reverse-complement duplicate check", "25 million bases")
   ]],
   "fasta-length-filter": [[
-    row("filterSourceFile", "Source file", "512 MiB"),
-    row("filterDecodedText", "Decoded text", "150 MiB"),
-    row("filterRecords", "Accepted FASTA", "10,000 records · 100 million sequence characters"),
-    row("filterHeader", "FASTA header", "10,000 characters each · 5 million total"),
-    row("filterSidecars", "FAI and GZI sidecars", "16 MiB each"),
-    row("filterSelectionText", "Sequence filter text", "10,000 characters"),
-    row("filterOutput", "Selected output", "26,214,400 characters")
+    row("filterSourceFile", "Source file", `${sourceLimits.maxSourceBytes / 1048576} MiB`, "A larger file is rejected before a scan."),
+    row("filterDecodedText", "Decoded text", `${sourceLimits.maxDecodedBytes / 1048576} MiB`, "Loaded scans stop if decoded text exceeds this ceiling."),
+    row("filterRecords", "Accepted FASTA", `${sourceLimits.maxRecords.toLocaleString("en-US")} records · ${sourceLimits.maxAcceptedBases.toLocaleString("en-US")} sequence characters`, "A scan stops at either ceiling."),
+    row("filterHeader", "FASTA headers", `${sourceLimits.maxHeaderCharacters.toLocaleString("en-US")} characters each · ${sourceLimits.maxTotalHeaderCharacters.toLocaleString("en-US")} total`, "A scan stops at either fixed header ceiling."),
+    row("filterSidecars", "FAI and GZI sidecars", `${sourceLimits.maxIndexBytes / 1048576} MiB each`, "Larger sidecars are rejected."),
+    row("filterSelectionText", "Sequence filter text", `${filterLimits.maxSequenceQueryCharacters.toLocaleString("en-US")} characters`, "Longer search text is rejected after whitespace removal."),
+    row("filterOutput", "Materialized output", `${filterLimits.maxMaterializedOutputCharacters.toLocaleString("en-US")} characters`, "Applies per generated output; a larger result is rejected.")
   ]],
   "protein-digest": [[
     row("peptideMap", "Peptide map", "12 proteins · 300 peptides · 10,000 input residues")

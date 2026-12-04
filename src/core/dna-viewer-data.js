@@ -34,6 +34,8 @@ export function makeDnaViewerData(records, options = {}) {
         showForwardTranslationsDefault: record.showForwardTranslationsDefault,
         showReverseTranslationsDefault: record.showReverseTranslationsDefault,
         ...(record.hideRulers === true ? { hideRulers: true } : {}),
+        ...(record.windowRelativeCoordinates === true ? { windowRelativeCoordinates: true } : {}),
+        ...(record.referenceSequenceUnavailable === true ? { referenceSequenceUnavailable: true } : {}),
         compactLayout: record.compactLayout !== false,
         sequencePosition: record.sequencePosition || "top",
         ...(legend.length ? { geneFeatureLegend: legend } : {}),

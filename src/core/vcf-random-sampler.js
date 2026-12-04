@@ -1,3 +1,4 @@
+import { classifyVcfVariant, genotypeEvidence } from "./vcf-genotype-table.js";
 import { streamTextLines } from "./compressed-text-reader.js";
 import { resolveRandom, randomInteger } from "./random-sequence.js";
 import { exportDelimitedTable } from "./table.js";
@@ -77,6 +78,7 @@ function createState(options = {}) {
     warnings: [],
     headerLines: [],
     columnHeader: "",
+    expectedFields: null,
     sampleNames: [],
     candidates: [],
     inputVariants: 0,
@@ -102,13 +104,13 @@ function checkCancelled(context, counter = 0, interval = 2048) {
   }
 }
 
-function parseVariantLine(line) {
+function parseVariantLine(line, expectedFields) {
   const fields = line.split("\t");
-  if (fields.length < 8) {
+  if (fields.length < 8 || (expectedFields !== null && fields.length !== expectedFields)) {
     return null;
   }
-  const pos = Number.parseInt(fields[1], 10);
-  if (!Number.isFinite(pos) || pos <= 0) {
+  const pos = /^\d+$/.test(fields[1]) ? Number(fields[1]) : NaN;
+  if (!Number.isSafeInteger(pos)) {
     return null;
   }
   return {
@@ -127,29 +129,7 @@ function parseVariantLine(line) {
   };
 }
 
-export function classifyVcfVariant(record) {
-  const alts = String(record.alt ?? ".").split(",").filter(Boolean);
-  if (alts.length > 1) {
-    return "multiallelic";
-  }
-  const alt = alts[0] ?? "";
-  if (alt.startsWith("<") || alt.includes("[") || alt.includes("]")) {
-    return "symbolic";
-  }
-  if (record.ref.length === 1 && alt.length === 1) {
-    return "snv";
-  }
-  if (record.ref.length > 1 && alt.length === record.ref.length) {
-    return "mnv";
-  }
-  if (alt.length > record.ref.length) {
-    return "insertion";
-  }
-  if (alt.length < record.ref.length) {
-    return "deletion";
-  }
-  return "indel";
-}
+export { classifyVcfVariant };
 
 function variantTypeMatches(record, requestedType) {
   if (requestedType === "any") {
@@ -169,8 +149,7 @@ function isAutosome(chrom) {
 }
 
 function isBiallelic(record) {
-  const alts = String(record.alt ?? ".").split(",").filter(Boolean);
-  return alts.length === 1 && alts[0] !== ".";
+  return /^[ACGTN]+$/i.test(record.alt);
 }
 
 function parseGt(sampleText, formatKeys) {
@@ -181,14 +160,6 @@ function parseGt(sampleText, formatKeys) {
   return String(sampleText ?? "").split(":")[gtIndex] ?? "";
 }
 
-function isMissingGt(gt) {
-  if (!gt || gt === ".") {
-    return true;
-  }
-  const alleles = gt.split(/[\/|]/);
-  return alleles.length === 0 || alleles.every((allele) => allele === ".");
-}
-
 function missingGenotypeRate(record) {
   if (record.sampleFields.length === 0 || !record.format) {
     return null;
@@ -197,9 +168,10 @@ function missingGenotypeRate(record) {
   if (!formatKeys.includes("GT")) {
     return null;
   }
+  const alternateCount = record.alt === "." ? 0 : record.alt.split(",").length;
   let missing = 0;
   for (const sampleField of record.sampleFields) {
-    if (isMissingGt(parseGt(sampleField, formatKeys))) {
+    if (genotypeEvidence(parseGt(sampleField, formatKeys), alternateCount).missing) {
       missing += 1;
     }
   }
@@ -260,7 +232,9 @@ function processLine(state, line, context) {
   }
   if (line.startsWith("#CHROM")) {
     state.columnHeader = line;
-    state.sampleNames = line.split("\t").slice(9);
+    const fields = line.split("\t");
+    state.expectedFields = fields.length;
+    state.sampleNames = fields.slice(9);
     return;
   }
   if (!line.trim()) {
@@ -276,7 +250,7 @@ function processLine(state, line, context) {
   }
   state.inputVariants += 1;
   checkCancelled(context, state.inputVariants);
-  const record = parseVariantLine(line);
+  const record = parseVariantLine(line, state.expectedFields);
   if (!record) {
     state.malformedLines += 1;
     return;

@@ -4,6 +4,7 @@ export const kruskalWallisTestMetadata = {
   id: "kruskal-wallis-test",
   name: "Kruskal-Wallis Test",
   category: "Statistics",
+  inputRecordUnit: "row",
   tags: ["table", "CSV", "TSV", "Excel", "statistics"],
   summary: "Compare a numeric value across two or more independent groups using a rank-based Kruskal-Wallis test.",
   inputType: "CSV, TSV, or Excel table",
@@ -48,9 +49,9 @@ export const kruskalWallisTestMetadata = {
           label: "Value column",
           defaultValue: "expression",
           suggestionsFrom: "table-numeric-columns",
-          help: "Blank, NA, N/A, null, and - values are excluded from the rank test."
+          help: "Leave blank to select a value column automatically. Blank, NA, N/A, null, and - values are excluded from the rank test."
         },
-        { id: "groupColumn", type: "text", label: "Group column", defaultValue: "condition", suggestionsFrom: "table-columns" }
+        { id: "groupColumn", type: "text", label: "Group column", defaultValue: "condition", suggestionsFrom: "table-columns", help: "Leave blank to select a group column automatically." }
       ]
     },
     {

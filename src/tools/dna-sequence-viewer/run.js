@@ -1,3 +1,4 @@
+import { splitPairedAnnotationAndFasta } from "../../core/paired-annotation-input.js";
 import { parseSequenceInput } from "../../core/fasta.js";
 import {
   makeBiologicalRecordViewerRecords,
@@ -7,10 +8,7 @@ import { makeDnaViewerData, makeDnaViewerStream } from "../../core/dna-viewer-da
 import { cleanDnaRnaSequence } from "../../core/sequence.js";
 import { makeTextStream, makeToolResult } from "../../core/workflow.js";
 
-function normalizeOptions(options = {}, forcedLayout = "") {
-  const topology = forcedLayout === "circular" || options.topology === "circular"
-    ? "circular"
-    : "linear";
+function normalizeOptions(options, topology) {
   const legacyCompositionMode = ["none", "gc", "gc-skew", "gc-and-skew"].includes(options.compositionTracks)
     ? options.compositionTracks
     : "none";
@@ -46,6 +44,7 @@ async function parsePlainSequenceViewerRecords(input, normalized, context, warni
     }
     if (cleaned.sequence.length === 0) {
       warnings.push(`${record.title}: no DNA/RNA sequence characters were found.`);
+      continue;
     }
     records.push({
       title: record.title,
@@ -98,10 +97,6 @@ function makeDnaViewerSummaryReport(records, normalized, metrics) {
   return lines.join("\n");
 }
 
-function filterNucleotideRecords(records) {
-  return records.filter((record) => record.sequence && record.molecule !== "protein");
-}
-
 async function runDnaSequenceViewerWithLayout(input, options = {}, context = {}, layout = "linear") {
   const normalized = normalizeOptions(options, layout);
   context.reportProgress?.({ phase: "parsing-input", progress: 0.05 });
@@ -112,7 +107,11 @@ async function runDnaSequenceViewerWithLayout(input, options = {}, context = {},
   const notes = [];
   const parsed = parseBiologicalRecordInput(input, options);
   warnings.push(...parsed.warnings);
-  const annotatedRecords = filterNucleotideRecords(parsed.records);
+  const annotatedRecords = parsed.records.filter(record => {
+    if (record.molecule !== "protein") return Boolean(record.sequence);
+    warnings.push(`${record.accession || record.title}: skipped protein record in the nucleotide viewer.`);
+    return false;
+  });
   let basesProcessed = 0;
   let charactersRemoved = 0;
   let records = [];
@@ -125,8 +124,15 @@ async function runDnaSequenceViewerWithLayout(input, options = {}, context = {},
     basesProcessed = records.reduce((sum, record) => sum + record.sequence.length, 0);
     notes.push(`Input format: ${parsed.sourceFormat}; ${annotatedRecords.length.toLocaleString()} annotated nucleotide record(s).`);
     await context.yieldIfNeeded?.();
-  } else {
-    const plain = await parsePlainSequenceViewerRecords(input, normalized, context, warnings);
+  } else if (!parsed.records.length) {
+    const parts = splitPairedAnnotationAndFasta(input);
+    const format = options.inputFormat || "auto";
+    if (!["auto", "sequence"].includes(format) || (parts.paired && parts.fastaPart.trim()) || parsed.warnings.length) {
+      throw new Error(parsed.warnings[0] || `No nucleotide records could be read as ${format}. Check the annotation format and matching sequence.`);
+    }
+    // An empty paired editor pane can leave its separator after a FASTA record.
+    const sequenceInput = String(input ?? "").replace(/(?:\r\n?|\n)(?:##FASTA|---[ \t]*FASTA[ \t]*---)\s*$/iu, "");
+    const plain = await parsePlainSequenceViewerRecords(sequenceInput, normalized, context, warnings);
     records = plain.records;
     basesProcessed = plain.basesProcessed;
     charactersRemoved = plain.charactersRemoved;
@@ -140,7 +146,7 @@ async function runDnaSequenceViewerWithLayout(input, options = {}, context = {},
         : ["No nucleotide sequence records were found."],
       recordsProcessed: 0,
       basesProcessed: 0,
-      charactersRemoved: 0
+      charactersRemoved
     });
   }
 

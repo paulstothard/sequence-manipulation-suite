@@ -5,6 +5,8 @@ import {
 } from "../../core/tsne-plot.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
+import { tsnePlotExample } from "./metadata.js";
+
 const OUTPUT_FORMATS = new Set(["svg", "embedding-table", "report"]);
 
 export async function runTsnePlot(input, options = {}, context = {}) {
@@ -13,7 +15,8 @@ export async function runTsnePlot(input, options = {}, context = {}) {
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const result = await runTsneEmbedding(input, options, context);
+  const title = options.title || (input === tsnePlotExample ? "RNA expression t-SNE" : "t-SNE plot");
+  const result = await runTsneEmbedding(input, { ...options, title }, context);
   const embeddingTsv = tsneEmbeddingToTsv(result.embeddingRows);
   const output = outputFormat === "report"
     ? result.report
@@ -34,7 +37,7 @@ export async function runTsnePlot(input, options = {}, context = {}) {
     },
     warnings: result.warnings,
     notes: result.runOptions?.seed != null ? [`Random seed: ${result.runOptions.seed}.`] : [],
-    optionsUsed: result.runOptions?.seed != null ? { seed: result.runOptions.seed } : {},
+    optionsUsed: { ...options, ...result.runOptions, title, outputFormat },
     recordsProcessed: result.table.rows.length,
     streams: {
       report: makeTextStream(result.report, "text/plain"),

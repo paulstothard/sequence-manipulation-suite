@@ -47,6 +47,7 @@ function measure(text,font,size) {
 }
 const css = `
 .asv-editor{border:1px solid var(--app-output-border);border-radius:8px;overflow:hidden;container-type:inline-size;min-width:0;color:var(--app-output-text);font-size:.75rem}
+.asv-header .editor-session-status{min-inline-size:24ch}
 .asv-header{background:var(--app-output-surface-strong);padding:.55rem .7rem;border-bottom:1px solid var(--app-output-border)}
 .asv-titlebar,.asv-footer,.asv-actions,.asv-row-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.asv-titlebar{justify-content:space-between;margin-bottom:8px}.asv-titlebar strong{font-size:14px}.asv-actions button,.asv-row-actions button{width:auto;min-height:30px}
 .asv-workspace{display:grid;grid-template-columns:minmax(0,1fr) 260px;min-width:0}.asv-stage{min-width:0;display:flex;flex-direction:column;background:var(--app-output-surface-strong)}
@@ -92,7 +93,7 @@ export async function renderAlignedSequenceViewer(container,source,editorDocumen
   for(const [value,label] of [['fit','Fit width'],['.5','50%'],['1','100%'],['1.5','150%'],['2','200%']])zoom.add(new Option(label,value));
   zoomLabel.append(make('span','Preview'),zoom);footer.append(dimensions,zoomLabel);stage.append(rangeNote,viewport,footer);
   const tabs=make('div',undefined,'asv-tabs');tabs.setAttribute('role','tablist');tabs.setAttribute('aria-label','Alignment settings');
-  const fields=make('div',undefined,'asv-fields');fields.setAttribute('role','tabpanel');panel.append(tabs,fields);
+  const fields=make('div',undefined,'asv-fields');fields.setAttribute('role','tabpanel');fields.id=`asv-settings-${crypto.randomUUID()}`;panel.append(tabs,fields);
   workspace.append(stage,panel);
   const description=make('details',undefined,'asv-description'),descriptionText=make('p');description.append(make('summary','Figure description'),descriptionText);
   root.append(header,message,workspace,description);loading.replaceWith(root);
@@ -164,7 +165,7 @@ export async function renderAlignedSequenceViewer(container,source,editorDocumen
     for(const section of fields.querySelectorAll('details'))expandedSections.set(section.dataset.section,section.open);
     const focused=fields.contains(document.activeElement)?document.activeElement.dataset.focusKey:null;
     const scroll=panel.scrollTop;pickers.splice(0).forEach(p=>p.dispose());helps.splice(0).forEach(h=>h.dispose());fields.replaceChildren();
-    for(const tab of tabs.children)tab.setAttribute('aria-selected',String(tab.dataset.tab===activeTab));
+    for(const tab of tabs.children){const selected=tab.dataset.tab===activeTab;tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;if(selected)fields.setAttribute('aria-labelledby',tab.id);}
     const protein=model.alphabet==='protein';
     if(activeTab==='style') {
       const groupFor=scheme=>IDENTITY_SCHEMES.includes(scheme)||scheme==='conservation'?'identity':REFERENCE_SCHEMES.includes(scheme)?'reference':['clustalx','plain'].includes(scheme)?scheme:'residue';
@@ -238,19 +239,27 @@ export async function renderAlignedSequenceViewer(container,source,editorDocumen
       fields.append(make('p','SVG and PNG use these physical dimensions. PNG is 600 DPI. Preview zoom changes only the screen view.','asv-help'));
     } else if(activeTab==='sequences') {
       const row=state.rows.find(row=>row.id===selectedRow)??state.rows[0];selectedRow=row.id;
-      field(fields,'Sequence','row',{choices:state.rows.map((r,i)=>[r.id,`${i+1}: ${r.label}`]),value:row.id,onChange:value=>{selectedRow=value;renderSettings();}});
-      field(fields,'Display name','label',{type:'text',value:row.label,onChange:value=>change(()=>{row.label=value;})});
+      const rowChoice=field(fields,'Sequence','row',{choices:state.rows.map((r,i)=>[r.id,`${i+1}: ${r.label}`]),value:row.id,onChange:value=>{selectedRow=value;renderSettings();}});
+      field(fields,'Display name','label',{type:'text',value:row.label,onChange:value=>change(()=>{row.label=value;rowChoice.selectedOptions[0].textContent=`${state.rows.indexOf(row)+1}: ${value}`;})});
       field(fields,'Show sequence','visible',{type:'checkbox',value:row.visible,onChange:value=>change(()=>{row.visible=value;})});
       field(fields,'Starting number','start',{value:row.start,min:-1e9,max:1e9,help:'Number of the first letter in this sequence. Gaps are skipped.',onChange:value=>change(()=>{row.start=value;})});
       const order=make('div',undefined,'asv-row-actions');fields.append(order);
       for(const [label,offset]of[['Move up',-1],['Move down',1]])button(order,label,()=>change(()=>{const i=state.rows.indexOf(row),j=i+offset;if(j>=0&&j<state.rows.length)[state.rows[i],state.rows[j]]=[state.rows[j],state.rows[i]];},{rebuild:true}));
-      button(fields,'Reset sequence names and numbers',()=>change(()=>{state.rows=createAlignedSequenceSettings(model).rows;},{rebuild:true}));
-      fields.append(make('p','Names, numbering and row order change the figure only.','asv-help'));
+      button(fields,'Reset sequence names, numbers, visibility and order',()=>change(()=>{state.rows=createAlignedSequenceSettings(model).rows;},{rebuild:true}));
+      fields.append(make('p','Names, numbering, visibility and row order change the figure only.','asv-help'));
     }
     if(focused)fields.querySelector(`[data-focus-key="${focused}"]`)?.focus({preventScroll:true});
     panel.scrollTop=scroll;
   }
-  for(const [key,label]of[['style','Style'],['layout','Layout'],['sequences','Sequences']]){const b=button(tabs,label,()=>{activeTab=key;renderSettings();});b.dataset.tab=key;b.setAttribute('role','tab');}
+  for(const [key,label]of[['style','Style'],['layout','Layout'],['sequences','Sequences']]){const b=button(tabs,label,()=>{activeTab=key;renderSettings();});b.dataset.tab=key;b.id=`${fields.id}-${key}`;b.setAttribute('role','tab');b.setAttribute('aria-controls',fields.id);}
+  tabs.addEventListener('keydown',event=>{
+    if(event.altKey||event.ctrlKey||event.metaKey)return;
+    const index=[...tabs.children].indexOf(event.target);
+    if(index<0||!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return;
+    event.preventDefault();
+    const target=event.key==='Home'?0:event.key==='End'?tabs.children.length-1:(index+(event.key==='ArrowRight'?1:-1)+tabs.children.length)%tabs.children.length;
+    const tab=tabs.children[target];tab.click();tab.focus({preventScroll:true});
+  },{signal:controller.signal});
   async function printFigure() {
     const frame=make('iframe');frame.title='Alignment print document';frame.style.cssText='position:fixed;left:-10000px;width:1000px;height:800px';document.body.append(frame);
     const doc=frame.contentDocument;doc.open();doc.write('<!doctype html><html><head><title>Aligned Sequence Viewer</title></head><body></body></html>');doc.close();

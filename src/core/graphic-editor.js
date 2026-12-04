@@ -590,7 +590,7 @@ export function annotationSvg(a, interactive = false) {
     shape = `<polyline points="${a.points.map((p) => p.join(",")).join(" ")}" ${common}/>`;
   else if (a.type === "box" || a.type === "ellipse") shape = annotationShapeSvg(a);
   else if (a.type === "highlight")
-    shape = `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${a.color}" opacity="${a.opacity * (a.fillOpacity ?? .3)}" stroke="none"/>`;
+    shape = `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${a.color}" opacity="${a.opacity}" stroke="none"/>`;
   else shape = connectorSvg(a);
   return `<g${interactive ? ` data-object="${a.id}"` : ""}>${shape}</g>`;
 }
@@ -611,6 +611,6 @@ export function renderGraphic(
   // Render in the original viewBox coordinate system, including nonzero origins.
   return svg.replace(
     /<\/svg>\s*$/,
-    `<g data-annotations="true">${state.annotations.map((a) => annotationSvg(a, interactive)).join("")}</g></svg>`,
+    () => `<g data-annotations="true">${state.annotations.map((a) => annotationSvg(a, interactive)).join("")}</g></svg>`,
   );
 }

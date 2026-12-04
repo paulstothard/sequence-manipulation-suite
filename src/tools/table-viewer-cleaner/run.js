@@ -1,10 +1,19 @@
 import {
   applyTableOperations,
   exportDelimitedTable,
+  findColumnByLabel,
   parseDelimitedTable,
+  parseTableSortRules,
   summarizeTable
 } from "../../core/table.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
+
+import { tableViewerCleanerMetadata } from "./metadata.js";
+
+const defaultOptions = Object.fromEntries(tableViewerCleanerMetadata.options
+  .flatMap(option => option.options ?? [option])
+  .filter(option => option.defaultValue !== undefined)
+  .map(option => [option.id, option.defaultValue]));
 
 function coerceTableInput(input) {
   if (input?.kind === "table" && Array.isArray(input.columns) && Array.isArray(input.rows)) {
@@ -18,7 +27,22 @@ function coerceTableInput(input) {
   return null;
 }
 
-function makeOperationReport(summary, stats = {}) {
+function getAppliedSortKeys(columns, options) {
+  const rules = parseTableSortRules(options.sortRules);
+  const direction = options.sortDirection ?? "none";
+  if (direction !== "none") {
+    rules.unshift({ column: options.sortColumn, direction });
+  }
+  return rules.flatMap((rule) => {
+    const column = findColumnByLabel(columns, rule.column);
+    if (!column) return [];
+    const duplicatedLabel = columns.filter((item) => item.label.toLowerCase() === column.label.toLowerCase()).length > 1;
+    const label = duplicatedLabel ? `${column.label} (${column.id})` : column.label;
+    return [`${label} ${rule.direction === "desc" ? "desc" : "asc"}`];
+  });
+}
+
+function makeOperationReport(summary, stats = {}, sortKeys = []) {
   const lines = [summary, "", "Operations"];
   let changed = false;
   lines.push(`Input size: ${stats.inputRows ?? 0} row(s), ${stats.inputColumns ?? 0} column(s)`);
@@ -51,13 +75,18 @@ function makeOperationReport(summary, stats = {}) {
     lines.push(`Duplicate rows removed: ${stats.duplicateRowsRemoved}`);
     changed = true;
   }
+  if (sortKeys.length > 0) {
+    lines.push(`Sort keys: ${sortKeys.join(", ")}`);
+    changed = true;
+  }
   if (!changed) {
-    lines.push("No cleanup, filter, or sort changes were requested.");
+    lines.push("No cleanup, filter, or sort changes were applied.");
   }
   return lines.join("\n");
 }
 
 export function runTableViewerCleaner(input, options = {}) {
+  options = { ...defaultOptions, ...Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) };
   const structuredInput = coerceTableInput(input);
   const parsed = structuredInput ?? parseDelimitedTable(String(input ?? ""), {
     delimiter: options.delimiter ?? "auto",
@@ -81,7 +110,8 @@ export function runTableViewerCleaner(input, options = {}) {
 
   const report = makeOperationReport(
     summarizeTable(cleaned.columns, cleaned.rows, parsed.delimiterId),
-    cleaned.stats
+    cleaned.stats,
+    getAppliedSortKeys(parsed.columns, options)
   );
   const outputFormat = ["csv", "report"].includes(options.outputFormat) ? options.outputFormat : "tsv";
   const output = outputFormat === "report"

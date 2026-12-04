@@ -1,8 +1,11 @@
+import { escapeDelimitedValue, parseColumnList } from "../core/table.js";
 import { designFeatureTargetLabel } from "../core/design-feature-targets.js";
 import { readToolInputFileText } from "./input-file-readers.js";
 import { STANDARD_BROWSER_FILE_BYTES } from "../core/tool-limit-options.js";
 import { prepareToolOptionsForDisplay } from "./tool-option-layout.js";
 import { getToolOptionChoices } from "../core/tool-option-choices.js";
+
+let optionHelpId = 0;
 
 export function createToolOptionsController({
   elements,
@@ -14,8 +17,10 @@ export function createToolOptionsController({
     clearToolOutput,
     updateToolOptionSuggestions
   } = callbacks;
+  let closeActiveOptionHelp;
 
   function renderToolOptions(options) {
+    closeActiveOptionHelp?.();
     const displayOptions = prepareToolOptionsForDisplay(options, state.selectedTool?.metadata);
     const visibleOptions = displayOptions.filter(shouldRenderToolOption);
     if (visibleOptions.length === 0) {
@@ -112,6 +117,7 @@ export function createToolOptionsController({
     return [...root.querySelectorAll(".option-value-list-input")]
       .map((input) => input.value.trim())
       .filter(Boolean)
+      .map(value => escapeDelimitedValue(value, ","))
       .join(",");
   }
 
@@ -140,10 +146,7 @@ export function createToolOptionsController({
   }
 
   function parseValueListValue(value) {
-    return String(value ?? "")
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
+    return parseColumnList(value);
   }
 
   function appendValueListRow(list, option, value = "", onChange = null) {
@@ -889,16 +892,49 @@ export function createToolOptionsController({
     help.tabIndex = 0;
     help.setAttribute("role", "button");
     help.setAttribute("aria-label", "Show option help");
+    help.dataset.optionHelpManaged = "true";
+    help.setAttribute("aria-expanded", "false");
     help.textContent = "?";
 
     const popover = document.createElement("span");
     popover.className = "option-help-popover";
+    popover.id = `option-help-${++optionHelpId}`;
+    // Reference the text as a description without adding it to the enclosing
+    // control label's accessible name.
     popover.setAttribute("aria-hidden", "true");
     popover.textContent = helpText;
-    const positionPopover = () => positionOptionHelpPopover(help, popover);
-    help.addEventListener("mouseenter", positionPopover);
-    help.addEventListener("focus", positionPopover);
-    help.addEventListener("click", positionPopover);
+    help.setAttribute("aria-describedby", popover.id);
+    help.setAttribute("aria-controls", popover.id);
+    const close = () => {
+      help.setAttribute("aria-expanded", "false");
+      if (closeActiveOptionHelp === close) closeActiveOptionHelp = undefined;
+    };
+    const show = () => {
+      if (closeActiveOptionHelp !== close) closeActiveOptionHelp?.();
+      closeActiveOptionHelp = close;
+      positionOptionHelpPopover(help, popover);
+      help.setAttribute("aria-expanded", "true");
+    };
+    help.addEventListener("mouseenter", show);
+    help.addEventListener("focus", show);
+    help.addEventListener("blur", close);
+    help.addEventListener("mouseleave", () => {
+      if (document.activeElement !== help) close();
+    });
+    help.addEventListener("click", (event) => {
+      event.preventDefault();
+      show();
+    });
+    help.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+      } else if (event.key === "Enter" || event.key === " ") {
+        event.preventDefault();
+        show();
+      }
+    });
     label.append(" ", help, popover);
     return label;
   }
@@ -1086,7 +1122,10 @@ export function createToolOptionsController({
     return normalized;
   }
 
+  let refreshCurrentDependentOptions = () => {};
+
   function wireDependentToolOptions(options) {
+    refreshCurrentDependentOptions = () => {};
     const allOptions = flattenOptionNodes(options);
     const flatOptions = flattenOptions(options);
     const dependentOptions = flatOptions.filter((option) => option.dependsOn);
@@ -1139,6 +1178,7 @@ export function createToolOptionsController({
         }
       }
     }
+    refreshCurrentDependentOptions = refreshDynamicOptions;
     refreshDynamicOptions();
   }
 
@@ -1175,6 +1215,7 @@ export function createToolOptionsController({
     populateDependentSelect,
     normalizeDependentOptionValues,
     wireDependentToolOptions,
+    refreshDependentToolOptions: () => refreshCurrentDependentOptions(),
     getDisabledToolLimitIds,
     isLimitEnforced
   };

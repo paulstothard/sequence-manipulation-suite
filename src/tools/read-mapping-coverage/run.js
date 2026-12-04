@@ -4,17 +4,14 @@ import {
   readMappingAlignmentColumns,
   readMappingCoverageColumns
 } from "../../core/read-mapping-coverage.js";
+import { requestedReadMappingOutputs } from "../../core/read-mapping-coverage-options.js";
 import { makeDnaViewerData, makeDnaViewerStream } from "../../core/dna-viewer-data.js";
 import { complementDnaRnaSequence } from "../../core/sequence.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
-const OUTPUT_FORMATS = new Set(["coverage-plot", "alignment-table", "coverage-table", "interactive-viewer", "summary-report"]);
 const READ_SEQUENCE_DETAIL_LIMIT = 180;
 const MISMATCH_BASES = ["A", "C", "G", "T"];
 
-function normalizeOutputFormat(value) {
-  return OUTPUT_FORMATS.has(value) ? value : "coverage-plot";
-}
 
 function selectedOutput(result, outputFormat) {
   if (outputFormat === "alignment-table") return result.alignmentTsv;
@@ -83,7 +80,7 @@ function readSequenceForAlignment(row, readRecord) {
 
 function makeAlignedReadBases(row, readRecord, referenceSequence, remainingBudget) {
   const readSequence = readSequenceForAlignment(row, readRecord);
-  if (!readSequence || remainingBudget <= 0) return { bases: [], omitted: false };
+  if (!readSequence || remainingBudget <= 0) return { bases: [], omitted: true };
   const ops = parseCigar(row.cigar);
   if (!ops.length) return { bases: [], omitted: false };
   const estimatedAlignedBases = ops.reduce((sum, entry) => "M=XDN".includes(entry.op) ? sum + entry.length : sum, 0);
@@ -122,8 +119,10 @@ function makeAlignedReadBases(row, readRecord, referenceSequence, remainingBudge
         });
       }
       referencePosition += entry.length;
-    } else if (entry.op === "H" || entry.op === "P") {
-      // Hard clips and pads consume neither displayed query bases nor reference bases.
+    } else if (entry.op === "H") {
+      // Projection uses the complete original input read, so bases absent
+      // from a hard-clipped SAM SEQ still occupy its original query offset.
+      queryIndex += entry.length;
     }
   }
   return { bases, omitted: false };
@@ -202,6 +201,7 @@ export function makeCoverageViewerData(result) {
     coverageByReference.get(row.reference).push(row);
   }
   const readRecordByTitle = new Map(result.readRecords.map((record) => [record.title, record]));
+  const eligibleCounts = new Map(result.eligibleAlignmentCounts ?? []);
   let remainingAlignedReadBases = MAX_VIEWER_ALIGNED_READ_BASES;
   let omittedAlignedReadDetails = 0;
   return makeDnaViewerData(result.referenceRecords.map((record, index) => {
@@ -209,11 +209,12 @@ export function makeCoverageViewerData(result) {
     const maxDepth = coverageRows.reduce((max, row) => Math.max(max, Number(row.max_depth || 0)), 0);
     const readRows = rowsByReference.get(record.title) ?? [];
     const mismatchCountsByPosition = new Map();
+    let omittedForReference = 0;
     const readItems = readRows.map((row, readIndex) => {
       const readRecord = readRecordByTitle.get(row.read);
       const alignedReadBases = makeAlignedReadBases(row, readRecord, record.sequence, remainingAlignedReadBases);
       remainingAlignedReadBases -= alignedReadBases.bases.length;
-      if (alignedReadBases.omitted) omittedAlignedReadDetails += 1;
+      if (alignedReadBases.omitted) { omittedAlignedReadDetails += 1; omittedForReference += 1; }
       for (const entry of alignedReadBases.bases) {
         addMismatchBaseCount(mismatchCountsByPosition, entry);
       }
@@ -249,12 +250,13 @@ export function makeCoverageViewerData(result) {
         alignedReadBases: alignedReadBases.bases,
         referenceSpan: Number(row.end) - Number(row.start) + 1,
         percentIdentity: row.identity_percent,
-        mismatches: row.mismatches,
+        editDistance: row.mismatches,
         status: row.status,
         color: row.strand === "-" ? "#c2410c" : "#2563eb"
       };
     });
     annotateReadMateFeatures(readItems);
+    const mismatchCountsComplete = omittedForReference === 0 && (eligibleCounts.get(record.title) ?? readRows.length) === readRows.length;
     const coverageItems = coverageRows.map((row) => {
       const start = Number(row.start);
       const end = Number(row.end);
@@ -265,17 +267,18 @@ export function makeCoverageViewerData(result) {
         value: Number(row.mean_depth || 0),
         label: [
           `${record.title}:${row.start}-${row.end} mean depth ${row.mean_depth}x`,
-          mismatchSummary.total > 0 ? `${mismatchSummary.total} mismatch base${mismatchSummary.total === 1 ? "" : "s"}` : ""
+          !mismatchCountsComplete ? "Mismatch counts unavailable: read details are limited" : mismatchSummary.total > 0 ? `${mismatchSummary.total} mismatch base${mismatchSummary.total === 1 ? "" : "s"}` : ""
         ].filter(Boolean).join("; "),
         maxDepth: row.max_depth,
         coveredPercent: row.covered_percent,
-        mismatchCount: mismatchSummary.total,
-        mismatchBaseCounts: mismatchSummary.counts
+        ...(mismatchCountsComplete ? { mismatchCount: mismatchSummary.total, mismatchBaseCounts: mismatchSummary.counts } : {})
       };
     });
     if (omittedAlignedReadDetails > 0 && !result.warnings.includes("Some base-level read details were omitted from the coverage viewer to keep the viewer data size bounded.")) {
       result.warnings.push("Some base-level read details were omitted from the coverage viewer to keep the viewer data size bounded.");
     }
+    const incompleteWarning = "Mismatch counts are unavailable where viewer read alignments or base details were limited.";
+    if (!mismatchCountsComplete && !result.warnings.includes(incompleteWarning)) result.warnings.push(incompleteWarning);
     return {
       id: `read-coverage-reference-${index + 1}`,
       title: record.title,
@@ -322,9 +325,13 @@ export function makeCoverageViewerData(result) {
 export async function runReadMappingCoverage(input, options = {}, context = {}) {
   context.reportProgress?.({ phase: "starting", progress: 0.02 });
   context.throwIfCancelled?.();
-  const outputFormat = normalizeOutputFormat(options.outputFormat);
-  const result = await calculateReadMappingCoverage(input, { ...options, outputFormat }, context);
-  const viewer = outputFormat === "interactive-viewer" ? makeCoverageViewerData(result) : null;
+  const result = await calculateReadMappingCoverage(input, options, context);
+  const outputFormat = result.options.outputFormat;
+  const wanted = requestedReadMappingOutputs(result.options);
+  const analysisWarningCount = result.warnings.length;
+  const viewer = wanted.has("viewer") ? makeCoverageViewerData(result) : null;
+  if (wanted.has("report") && result.warnings.length > analysisWarningCount) result.report += "\n\nViewer warnings\n" + result.warnings.slice(analysisWarningCount).map(warning => `- ${warning}`).join("\n");
+  const { requestedReadMappingOutputs: requested, ...effectiveOptions } = result.options;
   if (viewer) {
     result.viewer = viewer;
   }
@@ -334,14 +341,15 @@ export async function runReadMappingCoverage(input, options = {}, context = {}) 
     output: selectedOutput(result, outputFormat),
     download: downloadMetadata(outputFormat),
     warnings: result.warnings,
+    notes: result.notes,
     recordsProcessed: result.referenceRecords.length + result.readRecords.length,
     basesProcessed: result.referenceBases + result.readBases,
     streams: {
-      plot: makeTextStream(result.svg, "image/svg+xml"),
-      table: makeTableStream(readMappingAlignmentColumns, result.alignmentRows, "read-mapping-alignments"),
-      coverageTable: makeTableStream(readMappingCoverageColumns, result.coverageRows, "read-mapping-coverage"),
+      ...(wanted.has("plot") ? { plot: makeTextStream(result.svg, "image/svg+xml") } : {}),
+      ...(wanted.has("table") ? { table: makeTableStream(readMappingAlignmentColumns, result.alignmentRows, "read-mapping-alignments") } : {}),
+      ...(wanted.has("coverageTable") ? { coverageTable: makeTableStream(readMappingCoverageColumns, result.coverageRows, "read-mapping-coverage") } : {}),
       ...(viewer ? { viewer: makeDnaViewerStream(viewer) } : {}),
-      report: makeTextStream(result.report, "text/plain")
+      ...(wanted.has("report") ? { report: makeTextStream(result.report, "text/plain") } : {})
     },
     visual: outputFormat === "interactive-viewer"
       ? { viewer }
@@ -355,8 +363,8 @@ export async function runReadMappingCoverage(input, options = {}, context = {}) 
         }
       : undefined,
     optionsUsed: {
-      ...result.options,
-      alignmentEngine: result.engine,
+      ...effectiveOptions,
+      engine: result.engine,
       command: result.command
     }
   });

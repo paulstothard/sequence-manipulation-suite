@@ -93,6 +93,7 @@ function commonToolFields({ id, name, summary, whenToUse, inputType, outputType,
     workerModule: "../tools/sanger-trace-viewer/run.js",
     workerExport,
     workflow: {
+      ...(["assemble", "edit"].includes(task) ? { requestedOutputStreamsOption: "requestedOutputStreams" } : {}),
       inputs: commonWorkflowInputs,
       outputs: workflowOutputIds.map(outputId => workflowOutputs[outputId])
     }

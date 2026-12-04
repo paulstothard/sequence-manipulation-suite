@@ -4,6 +4,12 @@ import {
 } from "../../core/table-group-summary.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
+import { tableGroupSummaryMetadata } from "./metadata.js";
+
+const columnDefaults = Object.fromEntries(tableGroupSummaryMetadata.options
+  .filter(option => option.type === "value-list")
+  .map(option => [option.id, option.defaultValue]));
+
 const OUTPUT_FORMATS = new Set(["summary-tsv", "report"]);
 
 function normalizeOutputFormat(value) {
@@ -15,7 +21,11 @@ export async function runTableGroupSummary(input, options = {}, context = {}) {
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const result = summarizeTableGroups(input, options);
+  const result = summarizeTableGroups(input, {
+    ...options,
+    groupColumns: options.groupColumns ?? columnDefaults.groupColumns,
+    valueColumns: options.valueColumns ?? columnDefaults.valueColumns
+  });
 
   context.reportProgress?.({ phase: "building-output", progress: 0.75 });
   context.throwIfCancelled?.();
@@ -45,6 +55,7 @@ export async function runTableGroupSummary(input, options = {}, context = {}) {
       mimeType: mimeTypes[outputFormat]
     },
     warnings: result.warnings,
+    optionsUsed: { operations: result.operations.join(", "), outputFormat },
     recordsProcessed: result.rows.length,
     streams: {
       report: makeTextStream(result.report, "text/plain"),

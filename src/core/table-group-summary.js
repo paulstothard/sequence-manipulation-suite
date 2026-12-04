@@ -1,6 +1,7 @@
 import {
+  aggregateTableNumbers,
   exportDelimitedTable,
-  findColumn,
+  findColumnByLabel,
   parseColumnList,
   parseDelimitedTable
 } from "./table.js";
@@ -67,12 +68,13 @@ function quantile(sortedValues, probability) {
   return sortedValues[lower] * (1 - weight) + sortedValues[upper] * weight;
 }
 
-function sampleSd(values, mean) {
-  if (values.length < 2) {
-    return "";
-  }
-  const sumSquares = values.reduce((sum, value) => sum + (value - mean) ** 2, 0);
-  return Math.sqrt(sumSquares / (values.length - 1));
+function sampleSd(values) {
+  if (values.length < 2) return "";
+  const scale = Math.max(Math.abs(values[0]), Math.abs(values.at(-1))) || 1;
+  const scaled = values.map(value => value / scale);
+  const mean = aggregateTableNumbers(scaled, "mean");
+  const sumSquares = scaled.reduce((sum, value) => sum + (value - mean) ** 2, 0);
+  return Math.sqrt(sumSquares / (values.length - 1)) * scale;
 }
 
 function normalizeOperations(value) {
@@ -114,17 +116,14 @@ function summarizeValues(values, operation) {
     return new Set(values).size;
   }
   const numericValues = values
-    .map((value) => Number(value))
+    .map(value => value.trim() ? Number(value) : NaN)
     .filter((value) => Number.isFinite(value))
     .sort((left, right) => left - right);
   if (numericValues.length === 0) {
     return "";
   }
-  if (operation === "sum") {
-    return roundNumber(numericValues.reduce((sum, value) => sum + value, 0));
-  }
-  if (operation === "mean") {
-    return roundNumber(numericValues.reduce((sum, value) => sum + value, 0) / numericValues.length);
+  if (operation === "sum" || operation === "mean") {
+    return aggregateTableNumbers(numericValues, operation);
   }
   if (operation === "median") {
     return roundNumber(quantile(numericValues, 0.5));
@@ -136,8 +135,7 @@ function summarizeValues(values, operation) {
     return roundNumber(numericValues[numericValues.length - 1]);
   }
   if (operation === "sd") {
-    const mean = numericValues.reduce((sum, value) => sum + value, 0) / numericValues.length;
-    return roundNumber(sampleSd(numericValues, mean));
+    return sampleSd(numericValues);
   }
   return "";
 }
@@ -147,12 +145,12 @@ export function summarizeTableGroups(input, options = {}) {
   const warnings = [...parsed.warnings];
   const missingSet = makeMissingSet(options.missingValues ?? "NA,N/A,na,n/a,null,NULL,-");
   const trimCells = options.trimCells !== false;
-  const groupColumns = parseColumnList(options.groupColumns).map((name) => findColumn(parsed.columns, name)).filter(Boolean);
+  const groupColumns = parseColumnList(options.groupColumns).map((name) => findColumnByLabel(parsed.columns, name)).filter(Boolean);
   const requestedGroupCount = parseColumnList(options.groupColumns).length;
   if (requestedGroupCount > groupColumns.length) {
     warnings.push("One or more requested group columns were not found.");
   }
-  const valueColumns = parseColumnList(options.valueColumns).map((name) => findColumn(parsed.columns, name)).filter(Boolean);
+  const valueColumns = parseColumnList(options.valueColumns).map((name) => findColumnByLabel(parsed.columns, name)).filter(Boolean);
   if (parseColumnList(options.valueColumns).length > valueColumns.length) {
     warnings.push("One or more requested value columns were not found.");
   }
@@ -163,6 +161,7 @@ export function summarizeTableGroups(input, options = {}) {
 
   if (parsed.columns.length === 0) {
     return {
+      operations,
       columns: [],
       rows: [],
       summaryColumns: [],
@@ -191,7 +190,7 @@ export function summarizeTableGroups(input, options = {}) {
       const badCount = parsed.rows
         .map((row) => normalizeCell(row[valueColumn.id], trimCells))
         .filter((value) => !isMissingValue(value, missingSet, false))
-        .filter((value) => !Number.isFinite(Number(value))).length;
+        .filter((value) => !value.trim() || !Number.isFinite(Number(value))).length;
       if (badCount > 0) {
         warnings.push(
           `Value column "${valueColumn.label}" has ${badCount} non-missing nonnumeric value(s); numeric operations ignore them.`
@@ -222,6 +221,7 @@ export function summarizeTableGroups(input, options = {}) {
     }
   }
 
+  let overflowCount = 0;
   const summaryRows = [...groups.values()].map((group) => {
     const outputRow = {};
     groupColumns.forEach((column, index) => {
@@ -232,10 +232,14 @@ export function summarizeTableGroups(input, options = {}) {
       const values = group.rows
         .map((row) => normalizeCell(row[metric.valueColumn.id], trimCells))
         .filter((value) => !isMissingValue(value, missingSet, false));
-      outputRow[metric.column.id] = summarizeValues(values, metric.operation);
+      const value = summarizeValues(values, metric.operation);
+      if (typeof value === "number" && !Number.isFinite(value)) overflowCount++;
+      outputRow[metric.column.id] = typeof value === "number" ? roundNumber(value) : value;
     }
     return outputRow;
   });
+
+  if (overflowCount) warnings.push(`${overflowCount} summary value(s) exceeded the numeric range and were left blank.`);
 
   const report = [
     "Table group summary",
@@ -249,6 +253,7 @@ export function summarizeTableGroups(input, options = {}) {
   ].join("\n");
 
   return {
+    operations,
     columns: parsed.columns,
     rows: parsed.rows,
     summaryColumns,

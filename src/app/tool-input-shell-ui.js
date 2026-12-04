@@ -4,7 +4,7 @@ import { wrapFastaText } from "../core/fasta.js";
 import { applyFixedToolLimits } from "../core/tool-limit-options.js";
 import { DISABLED_TOOL_LIMIT_IDS_OPTION } from "../core/tool-limit-policy.js";
 import { EDITOR_TOOLS } from "./editor-session.js";
-import { createTableInputPreview } from "./table-input-preview-ui.js";
+import { createTableInputPreview, getTableInputPreviewConfig } from "./table-input-preview-ui.js";
 import { createFilePreviewOptionsController } from "./file-preview-options-ui.js";
 
 export function getToolInputFileUiForMetadata(tool) {
@@ -641,6 +641,13 @@ export function createToolInputShellController({
         maybeLoadInputModeExampleIfSafe(tool);
         clearToolOutput();
       }
+      // A table mode consumes the editable table, while biological Workspace
+      // collections belong to sequence modes. Keep the selected records for later.
+      if (getTableInputPreviewConfig(tool.metadata, getOptions()) && workspaceInputSources.getToolSourceMode(tool) === "workspace") {
+        workspaceInputSources.setToolSourceMode(tool.metadata.id, "paste");
+        updateInputFileUi(tool);
+      }
+      workspaceInputSources.renderToolSource();
       updateInputActionButtons({ previewTable: true });
       updateToolOptionSuggestions({ autofillColumns: true, forceAutofillColumns: true });
     });
@@ -762,7 +769,8 @@ export function createToolInputShellController({
       } else if (option.type === "number") {
         const raw = optionRoot.querySelector(`#${option.id}`)?.value;
         const numeric = raw === '' || raw === undefined ? NaN : Number(raw);
-        values[option.id] = Number.isFinite(numeric) ? numeric : option.defaultValue;
+        values[option.id] = raw === "" && option.allowEmpty === true
+          ? "" : Number.isFinite(numeric) ? numeric : option.defaultValue;
       } else if (option.type === "text" || option.type === "textarea") {
         values[option.id] = optionRoot.querySelector(`#${option.id}`)?.value ?? option.defaultValue ?? "";
       } else if (option.type === "file") {
@@ -794,7 +802,7 @@ export function createToolInputShellController({
       } else if (option.type === "value-list") {
         const control = optionRoot.querySelector(`#${option.id}`);
         values[option.id] = control
-          ? (serializeValueListControl(control) || (option.defaultValue ?? ""))
+          ? serializeValueListControl(control)
           : (option.defaultValue ?? "");
       }
     }
@@ -942,9 +950,14 @@ export function createToolInputShellController({
       syncMarkdownWorkspaceFromSource("Loaded the bundled notebook example.");
     }
     if (isSamBamSummaryRegionViewerTool()) {
+      elements.inputPanel.querySelectorAll("#samInputFile, #indexedBamFile, #bamIndexFile").forEach(input => { input.value = ""; });
       updateSamBamInputModeUi();
     }
     if (isVcfTabbedInputTool()) {
+      if (state.selectedTool?.metadata?.id === "vcf-genotype-table") {
+        const fileInput = elements.inputPanel.querySelector("#vcfInputFile");
+        if (fileInput) fileInput.value = "";
+      }
       updateVcfInputModeUi();
     }
     if (isAlignmentViewerTool()) {

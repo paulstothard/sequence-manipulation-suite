@@ -71,7 +71,7 @@ export const heatmapMetadata = {
           label: "Show missing cells as blanks",
           defaultValue: true
         },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "Expression heatmap" }
+        { id: "title", type: "text", label: "Plot title", defaultValue: "", placeholder: "Automatic" }
       ]
     },
     {

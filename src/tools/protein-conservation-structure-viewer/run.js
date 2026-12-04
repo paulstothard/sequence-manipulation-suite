@@ -132,7 +132,8 @@ export async function runProteinConservationStructureViewer(input, options = {},
   const conservationTsv = normalized.outputFormat === "conservation-tsv"
     ? exportDelimitedTable(proteinStructureConservationColumns, prepared.conservationRows, "\t")
     : "";
-  const viewer = normalized.outputFormat === "interactive-viewer"
+  const requested = new Set(Array.isArray(options.requestedOutputStreams) ? options.requestedOutputStreams : []);
+  const viewer = normalized.outputFormat === "interactive-viewer" || requested.has("viewer")
     ? makeViewerPayload(prepared, normalized)
     : null;
 
@@ -163,7 +164,7 @@ export async function runProteinConservationStructureViewer(input, options = {},
     processedUnitLabel: "residue",
     streams: {
       report: makeTextStream(report, "text/plain"),
-      ...(normalized.outputFormat === "conservation-tsv"
+      ...(normalized.outputFormat === "conservation-tsv" || requested.has("conservation")
         ? { conservation: makeTableStream(proteinStructureConservationColumns, prepared.conservationRows, "protein-structure-conservation") }
         : {}),
       ...(viewer

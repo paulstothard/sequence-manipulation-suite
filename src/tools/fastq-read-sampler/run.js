@@ -93,16 +93,11 @@ function makeStreams(result, report) {
     table: makeTableStream(fastqSamplerColumns, result.rows, "fastq-read-sampler"),
     report: makeTextStream(report, "text/plain")
   };
-  if (result.sampledFastq) {
+  if (result.layout === "single") {
     streams.fastq = makeTextStream(result.sampledFastq, "text/x-fastq");
-  }
-  if (result.read1Fastq) {
+  } else {
     streams.read1Fastq = makeTextStream(result.read1Fastq, "text/x-fastq");
-  }
-  if (result.read2Fastq) {
     streams.read2Fastq = makeTextStream(result.read2Fastq, "text/x-fastq");
-  }
-  if (result.interleavedFastq) {
     streams.interleavedFastq = makeTextStream(result.interleavedFastq, "text/x-fastq");
   }
   return streams;
@@ -143,8 +138,8 @@ export async function runFastqReadSampler(input, options = {}, context = {}) {
     output,
     download: downloadMetadata(outputFormat),
     warnings: result.warnings,
-    recordsProcessed: result.availableReads,
-    basesProcessed: result.rows.reduce((sum, row) => sum + Number(row.read_length || 0), 0),
+    recordsProcessed: layout === "paired" ? result.availableReads * 2 : result.availableReads,
+    basesProcessed: result.inspectedBases,
     processedUnitLabel: "base",
     streams: makeStreams(result, report),
     optionsUsed: {

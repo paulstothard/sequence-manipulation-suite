@@ -11,7 +11,10 @@ export const upsetPlotMetadata = {
   outputType: "UpSet plot, comparison report, item list, or table",
   splitInput: {
     separator: "---",
+    itemLists: true,
     allowAdd: true,
+    minPanels: 2,
+    removeLastLabel: "Remove last list",
     addLabel: "Add list",
     panels: [
       { id: "a", label: "List A", dropLabel: "Drop List A plain-text, CSV, or TSV items here", accept: ".txt,.csv,.tsv,.tab" },
@@ -22,7 +25,7 @@ export const upsetPlotMetadata = {
   workflow: {
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
+      { id: "primary", kind: "text", label: "Selected figure, table, report or item list" },
       { id: "report", kind: "text", mediaType: "text/plain" },
       { id: "upset", kind: "text", mediaType: "image/svg+xml", label: "UpSet plot" },
       { id: "sharedItems", kind: "text", mediaType: "text/plain", label: "Shared items" },
@@ -61,7 +64,7 @@ export const upsetPlotMetadata = {
             { value: "linear", label: "Linear counts" },
             { value: "log", label: "Log10 counts" }
           ],
-          help: "Auto uses a linear scale for compact count ranges and log10 scaling when positive counts span 100-fold or more. Labels always show raw counts."
+          help: "Auto uses a linear scale for compact count ranges and log10(count + 1) scaling when positive counts span 100-fold or more. Labels always show raw counts."
         },
         {
           id: "outputFormat",

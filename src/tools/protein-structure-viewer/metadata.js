@@ -19,15 +19,16 @@ export const proteinStructureViewerMetadata = {
   workerModule: "../tools/protein-structure-viewer/run.js",
   workerExport: "runProteinStructureViewer",
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },
       { id: "viewer", kind: "viewer", viewerType: "protein-structure-viewer" },
       { id: "report", kind: "text", mediaType: "text/plain" },
-      { id: "residues", kind: "table", schema: "protein-structure-residues", columns: proteinStructureResidueColumns },
+      { id: "residues", outputFormat: "residue-tsv", kind: "table", schema: "protein-structure-residues", columns: proteinStructureResidueColumns },
       { id: "missingResidues", kind: "table", schema: "protein-structure-missing-residues", columns: proteinStructureMissingResidueColumns },
       { id: "biologicalAssemblies", kind: "table", schema: "protein-structure-biological-assemblies", columns: proteinStructureAssemblyColumns },
-      { id: "atoms", kind: "table", schema: "protein-structure-atoms", columns: proteinStructureAtomColumns },
+      { id: "atoms", outputFormat: "atom-tsv", kind: "table", schema: "protein-structure-atoms", columns: proteinStructureAtomColumns },
       { id: "warnings", kind: "warnings" }
     ]
   },

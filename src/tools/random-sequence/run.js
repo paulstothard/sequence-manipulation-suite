@@ -1,4 +1,5 @@
-import { formatFastaRecord } from "../../core/fasta.js";
+import { exportDelimitedTable } from "../../core/table.js";
+import { formatFastaRecord, uniqueFastaTitle } from "../../core/fasta.js";
 import {
   DNA_RNA_RANDOM_ALPHABET,
   PROTEIN_RANDOM_ALPHABET,
@@ -63,6 +64,13 @@ export const randomFragmentTableColumns = [
   { id: "seed", label: "Seed" }
 ];
 
+export const FRAGMENT_DEFAULTS = { fragmentCount: 8, targetSize: 120, sizeVariationPercent: 20 };
+export const SAMPLE_DEFAULTS = { samplesPerRecord: 2, sampleLength: 120 };
+export const REGION_DEFAULTS = { regionCount: 3, regionLength: 8 };
+export const NUCLEOTIDE_GENERATOR_DEFAULTS = { sequenceCount: 1, sequenceLength: 1000000 };
+export const PROTEIN_GENERATOR_DEFAULTS = { sequenceCount: 3, sequenceLength: 120 };
+export const MUTATION_DEFAULTS = { mutationCount: 5, substitutionProbability: 1 };
+export const DEFAULT_CODING_RECORD_COUNT = 3;
 export const RANDOM_MAX_MUTATIONS_PER_RECORD = 50000;
 const LARGE_MUTATION_TABLE_ROWS = 10000;
 export const RANDOM_MAX_GENERATED_RECORDS = 10000;
@@ -80,35 +88,36 @@ function clampPositiveInteger(value, fallback = 1) {
   return Math.max(1, Number.parseInt(value, 10) || fallback);
 }
 
-function resolveOutputCountAndLength({
+export function resolveOutputCountAndLength({
   requestedCount,
   requestedLength,
   warnings,
   countLabel = "sequence count",
   lengthLabel = "sequence length",
+  charactersPerUnit = 1,
+  recordGroupSize = 1,
   maxRecords = RANDOM_MAX_GENERATED_RECORDS,
   maxCharacters = RANDOM_MAX_GENERATED_CHARACTERS
 }) {
   let count = clampPositiveInteger(requestedCount, 1);
   let length = clampPositiveInteger(requestedLength, 1);
-  if (count > maxRecords) {
-    warnings.push(`Requested ${countLabel} ${count.toLocaleString()}; limited to ${maxRecords.toLocaleString()} records.`);
-    count = maxRecords;
+  const unitBudget = Math.floor(maxCharacters / charactersPerUnit);
+  if (recordGroupSize > maxRecords || recordGroupSize > unitBudget) {
+    throw new Error("The active output limits cannot fit even one sample per input record. Use fewer input records or adjust the output limits.");
   }
-  if (count * length > maxCharacters) {
-    const adjustedCount = Math.max(1, Math.floor(maxCharacters / length));
-    if (adjustedCount < count) {
-      warnings.push(
-        `Requested ${count.toLocaleString()} records x ${length.toLocaleString()} ${lengthLabel}; limited to ${adjustedCount.toLocaleString()} records to keep generated FASTA output under ${maxCharacters.toLocaleString()} characters.`
-      );
-      count = adjustedCount;
-    } else {
-      const adjustedLength = Math.max(1, Math.floor(maxCharacters / count));
-      warnings.push(
-        `Requested ${lengthLabel} ${length.toLocaleString()}; limited to ${adjustedLength.toLocaleString()} to keep generated FASTA output under ${maxCharacters.toLocaleString()} characters.`
-      );
-      length = adjustedLength;
-    }
+  if (count > maxRecords) {
+    const limited = Math.floor(maxRecords / recordGroupSize) * recordGroupSize;
+    warnings.push(`Requested ${countLabel} ${count.toLocaleString()}; limited to ${limited.toLocaleString()} records.`);
+    count = limited;
+  }
+  if (count * length > unitBudget) {
+    const requested = `${count.toLocaleString()} records x ${length.toLocaleString()} ${lengthLabel}`;
+    const groups = Math.max(1, Math.floor(unitBudget / (recordGroupSize * length)));
+    count = groups * recordGroupSize;
+    length = Math.min(length, Math.floor(unitBudget / count));
+    warnings.push(
+      `Requested ${requested}; limited to ${count.toLocaleString()} records x ${length.toLocaleString()} ${lengthLabel} within the ${maxCharacters.toLocaleString()}-character generated output limit.`
+    );
   }
   return { count, length };
 }
@@ -119,13 +128,18 @@ function weightedAlphabetFromWeights(values) {
     .filter((item) => item.weight > 0);
 }
 
+function resolveGcPercent(value) {
+  const percent = Number.parseFloat(value);
+  return Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 50;
+}
+
 function makeDnaRnaAlphabet(options = {}, alphabet = "dna-rna", sourceSequence = "") {
   const useRna = alphabet === "rna" || options.nucleotideAlphabet === "rna";
   const thymineOrUracil = useRna ? "U" : "T";
   const fallback = useRna ? RNA_RANDOM_ALPHABET : DNA_RNA_RANDOM_ALPHABET;
   const mode = String(options.compositionMode ?? options.replacementCompositionMode ?? "equal");
   if (mode === "gc") {
-    const gcFraction = Math.max(0, Math.min(100, Number(options.gcPercent) || 50)) / 100;
+    const gcFraction = resolveGcPercent(options.gcPercent) / 100;
     const atFraction = 1 - gcFraction;
     const weighted = weightedAlphabetFromWeights([
       ["A", atFraction / 2],
@@ -181,14 +195,14 @@ function alphabetLabel(alphabet) {
   return alphabet === "protein" ? "protein" : "DNA/RNA";
 }
 
-function makeReport({ toolName, seed, recordsProcessed, sequencesGenerated, basesProcessed, details = [] }) {
+function makeReport({ toolName, seed, recordsProcessed, sequencesGenerated, charactersGenerated, details = [] }) {
   return [
     `${toolName}`,
     `Random seed: ${seed}`,
     ...details,
     `Input records processed: ${recordsProcessed}`,
     `Sequences generated: ${sequencesGenerated}`,
-    `Characters generated: ${basesProcessed}`
+    `Characters generated: ${charactersGenerated}`
   ].join("\n") + "\n";
 }
 
@@ -243,20 +257,10 @@ function pluralize(count, singular, plural = `${singular}s`) {
   return Number(count) === 1 ? singular : plural;
 }
 
-function escapeTsvValue(value) {
-  return String(value ?? "").replace(/\t/g, " ").replace(/\r?\n/g, " ");
-}
-
 function tableToTsv(table) {
-  if (!table) {
-    return "";
-  }
-  const columns = table.columns ?? [];
-  const rows = table.rows ?? [];
-  return [
-    columns.map((column) => column.id).join("\t"),
-    ...rows.map((row) => columns.map((column) => escapeTsvValue(row[column.id])).join("\t"))
-  ].join("\n") + "\n";
+  if (!table) return "";
+  const columns = table.columns.map(column => ({ ...column, label: column.id }));
+  return exportDelimitedTable(columns, table.rows) + "\n";
 }
 
 function makeEmptyResult(message) {
@@ -368,7 +372,7 @@ function finishSequenceResult({
   alphabet,
   seed,
   outputRecords,
-  inputRecordsProcessed,
+  inputRecords,
   charactersRemoved = 0,
   warnings = [],
   table,
@@ -377,13 +381,13 @@ function finishSequenceResult({
   reportDetails = []
 }) {
   const output = outputRecords.map((record) => formatFastaRecord(record.title, record.sequence, lineWidth)).join("\n");
-  const basesProcessed = outputRecords.reduce((sum, record) => sum + record.sequence.length, 0);
+  const charactersGenerated = outputRecords.reduce((sum, record) => sum + record.sequence.length, 0);
   const report = makeReport({
     toolName,
     seed,
-    recordsProcessed: inputRecordsProcessed,
+    recordsProcessed: inputRecords?.length ?? 0,
     sequencesGenerated: outputRecords.length,
-    basesProcessed,
+    charactersGenerated,
     details: reportDetails
   });
   const outputFormat = table && options?.outputFormat === "tsv"
@@ -404,8 +408,12 @@ function finishSequenceResult({
           : "text/x-fasta;charset=utf-8"
     },
     warnings,
-    recordsProcessed: inputRecordsProcessed,
-    basesProcessed,
+    recordsProcessed: inputRecords?.length ?? 0,
+    basesProcessed: inputRecords ? inputRecords.reduce((sum, record) => sum + record.sequence.length, 0) : charactersGenerated,
+    optionsUsed: { seed },
+    processedUnitLabel: alphabet === "protein"
+      ? ((inputRecords ?? outputRecords).some(record => record.sequence.includes("*")) ? "character" : "residue")
+      : "base",
     charactersRemoved,
     streams: {
       fasta: makeTextStream(output, "text/x-fasta"),
@@ -428,14 +436,15 @@ export async function runRandomSequenceGenerator(input, options = {}, context = 
     : options.nucleotideAlphabet === "rna"
       ? "rna"
       : "dna-rna";
+  const defaults = generatedAlphabet === "protein" ? PROTEIN_GENERATOR_DEFAULTS : NUCLEOTIDE_GENERATOR_DEFAULTS;
   const workflowAlphabet = generatedAlphabet === "protein" ? "protein" : "dna-rna";
   const { seed, random } = resolveRandom(options);
   const warnings = [];
   const maxRecords = effectiveToolLimit(options, "generatedRecords", RANDOM_MAX_GENERATED_RECORDS);
   const maxCharacters = effectiveToolLimit(options, "generatedCharacters", RANDOM_MAX_GENERATED_CHARACTERS);
   const { count: sequenceCount, length: sequenceLength } = resolveOutputCountAndLength({
-    requestedCount: options.sequenceCount,
-    requestedLength: options.sequenceLength,
+    requestedCount: options.sequenceCount ?? defaults.sequenceCount,
+    requestedLength: options.sequenceLength ?? defaults.sequenceLength,
     warnings,
     countLabel: "sequence count",
     lengthLabel: generatedAlphabet === "protein" ? "residues" : "bases",
@@ -453,7 +462,7 @@ export async function runRandomSequenceGenerator(input, options = {}, context = 
       : "";
     reportDetails.push(`Residue model: amino-acid frequencies implied by ${reference?.name ?? "selected codon usage reference"}${geneticCodeDetail}`);
   } else if (generatedAlphabet !== "protein") {
-    reportDetails.push(`Base composition model: ${options.compositionMode === "gc" ? `GC ${Math.max(0, Math.min(100, Number(options.gcPercent) || 50))}%` : options.compositionMode === "custom" ? "custom base weights" : "equal base probability"}`);
+    reportDetails.push(`Base composition model: ${options.compositionMode === "gc" ? `GC ${resolveGcPercent(options.gcPercent)}%` : options.compositionMode === "custom" ? "custom base weights" : "equal base probability"}`);
   }
   const outputRecords = [];
 
@@ -498,7 +507,6 @@ export async function runRandomSequenceGenerator(input, options = {}, context = 
     alphabet: workflowAlphabet,
     seed,
     outputRecords,
-    inputRecordsProcessed: 0,
     warnings: [...new Set(warnings)],
     reportDetails,
     lineWidth: options.lineWidth,
@@ -511,15 +519,16 @@ export async function runRandomCodingDna(input, options = {}, context = {}) {
   const warnings = [];
   const maxRecords = effectiveToolLimit(options, "generatedRecords", RANDOM_MAX_GENERATED_RECORDS);
   const maxCharacters = effectiveToolLimit(options, "generatedCharacters", RANDOM_MAX_GENERATED_CHARACTERS);
-  const requestedCodonCount = clampPositiveInteger(options.codonCount, 30);
+  const requestedCodonCount = Math.max(2, clampPositiveInteger(options.codonCount, 30));
   const { count: sequenceCount, length: codonCount } = resolveOutputCountAndLength({
-    requestedCount: options.sequenceCount,
+    requestedCount: options.sequenceCount ?? DEFAULT_CODING_RECORD_COUNT,
     requestedLength: requestedCodonCount,
     warnings,
     countLabel: "sequence count",
     lengthLabel: "codons",
     maxRecords,
-    maxCharacters: Math.floor(maxCharacters / 3)
+    charactersPerUnit: 3,
+    maxCharacters
   });
   const codingOptions = { ...options, codonCount };
   let codonReferenceDetail = "Internal codon model: equal probability across sense codons";
@@ -565,11 +574,10 @@ export async function runRandomCodingDna(input, options = {}, context = {}) {
     alphabet: "dna-rna",
     seed,
     outputRecords,
-    inputRecordsProcessed: 0,
     warnings: [...new Set(warnings)],
     reportDetails: [
       `Codons per sequence: ${codonCount}`,
-      `Start codon: ${outputRecords[0]?.startCodon || "none"}`,
+      `Start codon: ${[...new Set(outputRecords.map(record => record.startCodon || "none"))].join(", ")}`,
       `Start codon mode: ${outputRecords[0]?.startCodonMode || "none"}`,
       codonReferenceDetail
     ],
@@ -613,13 +621,17 @@ async function runInputSequenceTool(input, options = {}, operation, context = {}
 export async function runShuffleSequence(input, options = {}, context = {}) {
   return runInputSequenceTool(input, options, async ({ records, warnings, charactersRemoved, seed, random, alphabet }) => {
     const outputRecords = [];
+    const seenTitles = new Map();
+    const reservedTitles = new Set(records.map(record => record.title));
     context.reportProgress?.({ phase: "shuffling-records", progress: 0.1 });
     for (const [recordIndex, record] of records.entries()) {
       context.throwIfCancelled?.();
+      const sourceTitle = uniqueFastaTitle(record.title, seenTitles, reservedTitles);
+      if (sourceTitle !== record.title) warnings.push(`Duplicate source "${record.title}" is labeled "${sourceTitle}" in the shuffled records.`);
       outputRecords.push({
-        title: `${record.title} shuffled seed=${seed}`,
+        title: `${sourceTitle} shuffled seed=${seed}`,
         sequence: shuffleSequence(record.sequence, random),
-        sourceTitle: record.title,
+        sourceTitle,
         seed
       });
       await context.yieldIfNeeded?.();
@@ -636,7 +648,7 @@ export async function runShuffleSequence(input, options = {}, context = {}) {
       alphabet,
       seed,
       outputRecords,
-      inputRecordsProcessed: records.length,
+      inputRecords: records,
       charactersRemoved,
       warnings,
       lineWidth: options.lineWidth,
@@ -649,12 +661,13 @@ export async function runSampleSequence(input, options = {}, context = {}) {
   return runInputSequenceTool(input, options, async ({ records, warnings, charactersRemoved, seed, random, alphabet }) => {
     const outputRecords = [];
     const sampleSource = options.sampleSource === "per-record" ? "per-record" : "combined";
-    const requestedSamples = clampPositiveInteger(options.samplesPerRecord ?? options.sampleCount, 1);
+    const requestedSamples = clampPositiveInteger(options.samplesPerRecord ?? options.sampleCount, SAMPLE_DEFAULTS.samplesPerRecord);
     const maxRecords = effectiveToolLimit(options, "generatedRecords", RANDOM_MAX_GENERATED_RECORDS);
     const maxCharacters = effectiveToolLimit(options, "generatedCharacters", RANDOM_MAX_GENERATED_CHARACTERS);
     const { count: sampleCount, length: sampleLength } = resolveOutputCountAndLength({
       requestedCount: sampleSource === "combined" ? requestedSamples : requestedSamples * records.length,
-      requestedLength: options.sampleLength,
+      recordGroupSize: sampleSource === "combined" ? 1 : records.length,
+      requestedLength: options.sampleLength ?? SAMPLE_DEFAULTS.sampleLength,
       warnings,
       countLabel: "sample count",
       lengthLabel: alphabet === "protein" ? "residues" : "bases",
@@ -677,14 +690,18 @@ export async function runSampleSequence(input, options = {}, context = {}) {
         }
       }
     } else {
-      const perRecordCount = Math.max(1, Math.floor(sampleCount / Math.max(1, records.length)));
+      const perRecordCount = sampleCount / records.length;
+      const seenTitles = new Map();
+      const reservedTitles = new Set(records.map(record => record.title));
       for (const record of records) {
+        const sourceTitle = uniqueFastaTitle(record.title, seenTitles, reservedTitles);
+        if (sourceTitle !== record.title) warnings.push(`Duplicate source "${record.title}" is labeled "${sourceTitle}" in the samples.`);
         for (let index = 0; index < perRecordCount; index += 1) {
           context.throwIfCancelled?.();
           outputRecords.push({
-            title: `${record.title} sample ${index + 1} seed=${seed}`,
+            title: `${sourceTitle} sample ${index + 1} seed=${seed}`,
             sequence: sampleSequence(record.sequence, sampleLength, random),
-            sourceTitle: record.title,
+            sourceTitle,
             seed
           });
         }
@@ -698,7 +715,7 @@ export async function runSampleSequence(input, options = {}, context = {}) {
       alphabet,
       seed,
       outputRecords,
-      inputRecordsProcessed: records.length,
+      inputRecords: records,
       charactersRemoved,
       warnings,
       reportDetails: [
@@ -712,7 +729,8 @@ export async function runSampleSequence(input, options = {}, context = {}) {
   }, context);
 }
 
-export async function runMutateSequence(input, options = {}, context = {}) {
+export async function runMutateSequence(input, settings = {}, context = {}) {
+  const options = { ...MUTATION_DEFAULTS, ...settings };
   return runInputSequenceTool(input, options, async ({ records, warnings, charactersRemoved, seed, random, alphabet }) => {
     const outputRecords = [];
     const rows = [];
@@ -750,7 +768,7 @@ export async function runMutateSequence(input, options = {}, context = {}) {
         warnings.push(`${record.title}: mutation events were limited to ${maxMutationEvents.toLocaleString()} rows for browser responsiveness.`);
       }
       if (mutationSettings.mutationMode === "counts" && result.rows.length < requestedCountEvents) {
-        warnings.push(`${record.title}: ${requestedCountEvents.toLocaleString()} mutation events were requested, but ${result.rows.length.toLocaleString()} were possible with the selected protected termini and deletion settings.`);
+        warnings.push(`${record.title}: ${requestedCountEvents.toLocaleString()} mutation events were requested, but ${result.rows.length.toLocaleString()} were possible with the selected protected termini, deletion settings and replacement alphabet.`);
       }
       outputRecords.push({
         title: outputTitle,
@@ -780,7 +798,7 @@ export async function runMutateSequence(input, options = {}, context = {}) {
       alphabet,
       seed,
       outputRecords,
-      inputRecordsProcessed: records.length,
+      inputRecords: records,
       charactersRemoved,
       warnings,
       table: makeTableStream(randomMutationTableColumns, rows, "random-mutations"),
@@ -812,7 +830,8 @@ export async function runMutateSequence(input, options = {}, context = {}) {
   }, context);
 }
 
-export async function runRandomRegions(input, options = {}, context = {}) {
+export async function runRandomRegions(input, settings = {}, context = {}) {
+  const options = { ...REGION_DEFAULTS, ...settings };
   return runInputSequenceTool(input, options, async ({ records, warnings, charactersRemoved, seed, random, alphabet }) => {
     const outputRecords = [];
     const rows = [];
@@ -865,7 +884,7 @@ export async function runRandomRegions(input, options = {}, context = {}) {
       alphabet,
       seed,
       outputRecords,
-      inputRecordsProcessed: records.length,
+      inputRecords: records,
       charactersRemoved,
       warnings,
       table: makeTableStream(randomRegionTableColumns, rows, "random-regions"),
@@ -880,7 +899,8 @@ export async function runRandomRegions(input, options = {}, context = {}) {
   }, context);
 }
 
-export async function runRandomDnaFragmenter(input, options = {}, context = {}) {
+export async function runRandomDnaFragmenter(input, settings = {}, context = {}) {
+  const options = { ...FRAGMENT_DEFAULTS, ...settings };
   return runInputSequenceTool(input, { ...options, alphabet: "dna-rna" }, async ({ records, warnings, charactersRemoved, seed, random }) => {
     const outputRecords = [];
     const rows = [];
@@ -930,7 +950,7 @@ export async function runRandomDnaFragmenter(input, options = {}, context = {}) 
       alphabet: "dna-rna",
       seed,
       outputRecords,
-      inputRecordsProcessed: records.length,
+      inputRecords: records,
       charactersRemoved,
       warnings,
       table: makeTableStream(randomFragmentTableColumns, rows, "random-dna-fragments"),

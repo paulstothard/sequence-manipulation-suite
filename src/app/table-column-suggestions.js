@@ -1,5 +1,7 @@
 import { buildTableFromRows, detectDelimiter, parseColumnList, parseDelimitedRows } from "../core/table.js";
 
+import { isNumericStatisticsColumn } from "../core/statistics-utils.js";
+
 const DELIMITER_BY_CHOICE = {
   tab: "\t",
   comma: ",",
@@ -29,7 +31,7 @@ export function getTableColumnSuggestionsFromTexts(
     }
     const table = buildTableFromRows(parsed, { hasHeader });
     const columns = source === "table-numeric-columns"
-      ? table.columns.filter((column) => column.type === "number")
+      ? table.columns.filter((column) => column.type === "number" || isNumericStatisticsColumn(table.rows, column.id))
       : table.columns;
     suggestions.push(...columns.map((column) => column.label || column.id));
   }
@@ -76,7 +78,7 @@ export function suggestionOrdinalForOption(option) {
 }
 
 export function chooseSuggestedColumnForOption(option, suggestions = []) {
-  if (suggestions.length === 0) {
+  if (option.autofill === false || suggestions.length === 0) {
     return "";
   }
   const id = String(option.id ?? "").toLowerCase();

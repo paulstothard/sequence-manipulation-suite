@@ -12,7 +12,7 @@ export const violinPlotMetadata = {
   workflow: {
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
+      { id: "primary", kind: "text" },
       { id: "densityTable", kind: "table", schema: "violin-density", columns: violinDensityColumns },
       { id: "summaryTable", kind: "table", schema: "violin-summary", columns: violinSummaryColumns },
       { id: "warnings", kind: "warnings" }
@@ -41,7 +41,7 @@ export const violinPlotMetadata = {
       label: "Plot columns",
       options: [
         { id: "valueColumn", type: "text", label: "Value column", defaultValue: "expression", suggestionsFrom: "table-numeric-columns" },
-        { id: "groupColumn", type: "text", label: "Group column", defaultValue: "condition", suggestionsFrom: "table-columns" },
+        { id: "groupColumn", optionalColumn: true, excludeSuggestedColumnsFrom: ["valueColumn"], help: "Clear to pool all measurements.", type: "text", label: "Group column", defaultValue: "condition", suggestionsFrom: "table-columns" },
         {
           id: "bandwidth",
           type: "number",
@@ -61,7 +61,7 @@ export const violinPlotMetadata = {
           step: 8,
           help: "Number of vertical points used to draw each kernel-density curve and density table."
         },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "Expression distribution by condition" }
+        { id: "title", type: "text", label: "Plot title", defaultValue: "", placeholder: "Automatic" }
       ]
     },
     makeAxisLimitsGroup({ x: false, y: true }),

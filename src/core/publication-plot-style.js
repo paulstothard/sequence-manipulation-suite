@@ -252,3 +252,9 @@ export function makePlotAxisLabel(sourceLabel, explicitLabel = "", explicitUnit 
   const unit = requestedUnit || inferredUnit;
   return unit && label && !/\([^()]+\)\s*$/u.test(label) ? `${label} (${unit})` : label;
 }
+
+export function limitedPlotLabel(label, width, size) {
+  const chars = Array.from(String(label ?? ""));
+  const capacity = Math.max(4, Math.floor(width / (size * 1.05)));
+  return chars.length <= capacity ? label : chars.slice(0, capacity - 1).join("") + "…";
+}

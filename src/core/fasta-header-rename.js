@@ -8,8 +8,24 @@ export const fastaHeaderRenameTableColumns = [
   { id: "changed", label: "Changed", type: "boolean" }
 ];
 
+export const FASTA_HEADER_NUMBERING = Object.freeze({
+  start: Object.freeze({ defaultValue: 1, min: 0, max: Number.MAX_SAFE_INTEGER, step: 1 }),
+  width: Object.freeze({ defaultValue: 3, min: 1, max: 12, step: 1 })
+});
+
+function numericOption(value, { defaultValue, min, max }, label) {
+  if (value == null || (typeof value === "string" && !value.trim())) return defaultValue;
+  const number = ["number", "string"].includes(typeof value) ? Number(value) : NaN;
+  if (!Number.isSafeInteger(number) || number < min || number > max) {
+    throw new Error(`${label} must be a whole number from ${min} to ${max}.`);
+  }
+  return number;
+}
+
 function normalizeOptions(options = {}) {
   const useRegex = options.findMode === "regex" || options.useRegex === true;
+  const numberMode = ["prefix", "suffix"].includes(options.numberMode) ? options.numberMode : "none";
+  const { start, width } = FASTA_HEADER_NUMBERING;
   return {
     findText: String(options.findText ?? ""),
     replaceText: String(options.replaceText ?? ""),
@@ -18,9 +34,9 @@ function normalizeOptions(options = {}) {
     prefix: String(options.prefix ?? ""),
     suffix: String(options.suffix ?? ""),
     safeIds: options.safeIds !== false,
-    numberMode: ["none", "prefix", "suffix"].includes(options.numberMode) ? options.numberMode : "none",
-    numberStart: Number.parseInt(options.numberStart, 10) || 1,
-    numberWidth: Math.max(1, Math.min(12, Number.parseInt(options.numberWidth, 10) || 3)),
+    numberMode,
+    numberStart: numberMode === "none" ? start.defaultValue : numericOption(options.numberStart, start, "First number"),
+    numberWidth: numberMode === "none" ? width.defaultValue : numericOption(options.numberWidth, width, "Number width"),
     lineWidth: Math.max(10, Math.min(200, Number.parseInt(options.lineWidth, 10) || 60))
   };
 }
@@ -42,12 +58,7 @@ function makeReplacer(options, warnings) {
     return (value) => value.split(options.findText).join(options.replaceText);
   }
   try {
-    const cleanFlags = [...new Set(options.regexFlags.replace(/[^dgimsuvy]/g, "").split(""))].join("");
-    const flags = cleanFlags.includes("g") ? cleanFlags : `${cleanFlags}g`;
-    if (cleanFlags !== options.regexFlags) {
-      warnings.push(`Regular expression flags were normalized from "${options.regexFlags}" to "${flags}".`);
-    }
-    const pattern = new RegExp(options.findText, flags);
+    const pattern = new RegExp(options.findText, options.regexFlags);
     return (value) => value.replace(pattern, options.replaceText);
   } catch (error) {
     warnings.push(`Invalid regular expression "${options.findText}": ${error.message}`);
@@ -55,9 +66,9 @@ function makeReplacer(options, warnings) {
   }
 }
 
-export function renameFastaHeaders(input, options = {}) {
+export function renameFastaHeaders(input, options = {}, wanted = null) {
   const normalized = normalizeOptions(options);
-  const records = parseSequenceInput(input, "sequence");
+  const records = parseSequenceInput(input, "sequence", { strictHeaders: true });
   const warnings = [];
   const notes = [];
 
@@ -69,6 +80,7 @@ export function renameFastaHeaders(input, options = {}) {
       fasta: "",
       report: "",
       warnings: ["No sequence input was provided."],
+      notes,
       basesProcessed: 0,
       options: normalized
     };
@@ -77,11 +89,18 @@ export function renameFastaHeaders(input, options = {}) {
     notes.push("Input format: one unheadered sequence record, named sequence.");
   }
 
+  if (normalized.numberMode !== "none" && records.length - 1 > Number.MAX_SAFE_INTEGER - normalized.numberStart) {
+    throw new Error("First number and record count exceed the maximum safe numbering value.");
+  }
   const replaceTitle = makeReplacer(normalized, warnings);
   const renamedRecords = [];
   const tableRows = [];
   const titleCounts = new Map();
+  const firstTokenTitles = normalized.safeIds ? null : new Map();
+  const keepRecords = wanted === null || wanted.has("fasta") || wanted.has("sequenceRecords");
+  const keepTable = wanted === null || wanted.has("table");
   let basesProcessed = 0;
+  let changedCount = 0;
 
   records.forEach((record, index) => {
     basesProcessed += record.sequence.length;
@@ -96,19 +115,33 @@ export function renameFastaHeaders(input, options = {}) {
     if (normalized.safeIds) {
       title = makeSafeId(title);
     }
+    if (!title.trim()) {
+      throw new Error(`Record ${index + 1} has an empty header after renaming. Keep part of its title or add a prefix, suffix, or number.`);
+    }
     if (titleCounts.has(title)) {
       titleCounts.set(title, titleCounts.get(title) + 1);
     } else {
       titleCounts.set(title, 1);
     }
-    const renamed = { title, sequence: record.sequence, hadHeader: true };
-    renamedRecords.push(renamed);
-    tableRows.push({
+    if (firstTokenTitles) {
+      const id = title.trim().split(/\s+/, 1)[0];
+      const group = firstTokenTitles.get(id);
+      if (group) {
+        group.count += 1;
+        group.varied ||= group.first !== title;
+      } else {
+        firstTokenTitles.set(id, { count: 1, first: title, varied: false });
+      }
+    }
+    const changed = title !== record.title;
+    if (changed) changedCount += 1;
+    if (keepRecords) renamedRecords.push({ title, sequence: record.sequence, hadHeader: true });
+    if (keepTable) tableRows.push({
       record_number: index + 1,
       original_title: record.title,
       new_title: title,
       length: record.sequence.length,
-      changed: title !== record.title
+      changed
     });
   });
 
@@ -118,17 +151,22 @@ export function renameFastaHeaders(input, options = {}) {
     }
   }
 
-  const changedCount = tableRows.filter((row) => row.changed).length;
-  const report = [
+  for (const [id, group] of firstTokenTitles ?? []) {
+    if (group.varied) warnings.push(`Renamed identifier "${id}" appears in ${group.count} headers with differing descriptions.`);
+  }
+
+  const report = (wanted === null || wanted.has("report")) ? [
     "FASTA header rename",
     "",
     `Records processed: ${records.length}`,
-    `Bases processed: ${basesProcessed}`,
+    `Sequence characters processed: ${basesProcessed}`,
     `Headers changed: ${changedCount}`,
     `Safe ID cleanup: ${normalized.safeIds ? "on" : "off"}`,
     `Numbering: ${normalized.numberMode}`
-  ].join("\n");
-  const fasta = renamedRecords.map((record) => formatFastaRecord(record.title, record.sequence, normalized.lineWidth)).join("");
+  ].join("\n") : "";
+  const fasta = (wanted === null || wanted.has("fasta"))
+    ? renamedRecords.map((record) => formatFastaRecord(record.title, record.sequence, normalized.lineWidth)).join("")
+    : "";
 
   return {
     records,

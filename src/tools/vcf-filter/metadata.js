@@ -1,4 +1,8 @@
-import { vcfFilterVariantColumns } from "../../core/vcf-filter.js";
+import { VCF_FILTER_DEFAULTS, VCF_FILTER_LIMITS, VCF_FILTER_MAX_VARIANTS, vcfFilterVariantColumns } from "../../core/vcf-filter.js";
+
+const limitRow = (id, label, value, help) => ({ id, label, value, help, type: "limit-value" });
+const L = VCF_FILTER_LIMITS;
+const print = (value) => value.toLocaleString("en-US");
 
 export const vcfFilterMetadata = {
   id: "vcf-filter",
@@ -7,15 +11,17 @@ export const vcfFilterMetadata = {
   tags: ["table", "VCF", "validation", "coordinates"],
   summary: "Filter VCF records by region, FILTER status, QUAL, allele type, INFO values, predicted consequences, sample columns, and genotype fields.",
   whenToUse: "Select variants by genomic region, quality, annotation or genotype, and export a filtered VCF or table.",
+  citations: [{ text: "VCF format specification. https://samtools.github.io/hts-specs/VCFv4.5.pdf" }],
   inputType: "VCF text, VCF.GZ, or indexed VCF.GZ plus TBI/CSI",
   outputType: "Filtered VCF, variant table, or summary report",
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },
-      { id: "filteredVcf", kind: "text", mediaType: "text/vcf" },
-      { id: "table", kind: "table", schema: "vcf-filter", columns: vcfFilterVariantColumns },
-      { id: "report", kind: "text", mediaType: "text/plain" },
+      { id: "filteredVcf", outputFormat: "filtered-vcf", kind: "text", mediaType: "text/vcf" },
+      { id: "table", outputFormat: "variant-table", kind: "table", schema: "vcf-filter", columns: vcfFilterVariantColumns },
+      { id: "report", outputFormat: "report", kind: "text", mediaType: "text/plain" },
       { id: "warnings", kind: "warnings" }
     ]
   },
@@ -32,7 +38,7 @@ export const vcfFilterMetadata = {
           id: "vcfSourceMode",
           type: "radio",
           label: "Input mode",
-          defaultValue: "paste-upload",
+          defaultValue: VCF_FILTER_DEFAULTS.vcfSourceMode,
           choices: [
             { value: "paste-upload", label: "Paste/upload VCF" },
             { value: "indexed-vcf", label: "Indexed VCF region file" }
@@ -78,7 +84,7 @@ export const vcfFilterMetadata = {
       type: "group",
       id: "vcfRegionFilter",
       label: "Region filters",
-      help: "Add a chromosome and optional 1-based inclusive coordinates to restrict variants by position. Leave all fields blank to apply no region filter in paste/upload mode; indexed VCF mode requires a chromosome.",
+      help: "Add a chromosome and optional 1-based inclusive coordinates to retain records whose reference span overlaps the interval. A valid INFO/END extends the span; breakends use only the local locus. Leave all fields blank to apply no region filter in paste/upload mode; indexed VCF mode requires a chromosome.",
       options: [
         {
           id: "chromosome",
@@ -112,18 +118,18 @@ export const vcfFilterMetadata = {
       type: "group",
       id: "variantFilters",
       label: "Variant record filters",
-      help: "These filters apply to whole VCF records. Defaults keep PASS or unfiltered records with QUAL at least 20; set FILTER status to Any status and clear Minimum QUAL for a pass-through variant filter.",
+      help: `These filters apply to whole VCF records. Defaults keep PASS or unfiltered records with QUAL at least ${VCF_FILTER_DEFAULTS.minQual}; set FILTER status to Any status and clear Minimum QUAL for a pass-through variant filter.`,
       options: [
         {
           id: "variantFilterDefaultsNote",
           type: "note",
-          text: "Defaults are active filters: FILTER must be PASS or . and QUAL must be at least 20. Empty optional fields do not filter."
+          text: `Defaults are active filters: FILTER must be PASS or . and QUAL must be at least ${VCF_FILTER_DEFAULTS.minQual}. Empty optional fields do not filter.`
         },
         {
           id: "filterStatus",
           type: "select",
           label: "FILTER status",
-          defaultValue: "pass",
+          defaultValue: VCF_FILTER_DEFAULTS.filterStatus,
           choices: [
             { value: "any", label: "Any status" },
             { value: "pass", label: "PASS or ." },
@@ -144,11 +150,12 @@ export const vcfFilterMetadata = {
         {
           id: "minQual",
           type: "number",
+          allowEmpty: true,
           label: "Minimum QUAL",
-          defaultValue: 20,
+          defaultValue: VCF_FILTER_DEFAULTS.minQual,
           min: 0,
           step: 1,
-          help: "Default keeps records with QUAL >= 20. Leave blank to disable the QUAL cutoff; records with missing QUAL are removed only when a minimum is set."
+          help: `Default keeps records with QUAL >= ${VCF_FILTER_DEFAULTS.minQual}. Leave blank to disable the QUAL cutoff; records with missing QUAL are removed only when a minimum is set.`
         },
         {
           id: "variantType",
@@ -163,9 +170,11 @@ export const vcfFilterMetadata = {
             { value: "insertion", label: "Insertion" },
             { value: "deletion", label: "Deletion" },
             { value: "multiallelic", label: "Multiallelic" },
-            { value: "symbolic", label: "Symbolic allele" }
+            { value: "symbolic", label: "Symbolic allele or breakend" },
+            { value: "spanning-deletion", label: "Spanning deletion (*)" },
+            { value: "no-alt", label: "No alternate allele (.)" }
           ],
-          help: "Classifies records from REF and ALT allele lengths. Any type disables this filter."
+          help: "Classifies explicit REF/ALT lengths separately from symbolic, breakend and placeholder alleles. Records with multiple ALT entries are classified as multiallelic."
         },
         {
           id: "idMode",
@@ -185,7 +194,7 @@ export const vcfFilterMetadata = {
           label: "INFO filters",
           defaultValue: "",
           placeholder: "DP>=20; AF>=0.05",
-          help: "Optional semicolon- or line-separated INFO comparisons. Leave blank to skip INFO filtering. Supported operators are =, !=, <, <=, >, and >=."
+          help: "Optional semicolon- or line-separated INFO comparisons. Leave blank to skip INFO filtering. Supports =, !=, <, <=, >, and >=. For a list, one observed value must satisfy all positive comparisons for its tag, and no observed value may equal a != value. Missing values do not match."
         }
       ]
     },
@@ -262,7 +271,7 @@ export const vcfFilterMetadata = {
       type: "group",
       id: "sampleColumnFilters",
       label: "Sample columns",
-      help: "Optionally keep or remove sample columns from filtered VCF output. This changes the #CHROM header and every kept data row so the emitted VCF remains valid.",
+      help: "Optionally keep or remove sample columns from filtered VCF output. The output header and rows use the selected set; INFO annotations, including input-population AC, AN and AF, are unchanged.",
       collapsible: true,
       collapsedByDefault: true,
       options: [
@@ -305,7 +314,7 @@ export const vcfFilterMetadata = {
           defaultValue: "",
           suggestionsFrom: "vcf-samples",
           placeholder: "optional comma-separated sample names",
-          help: "Optional comma- or whitespace-separated sample names used for genotype filters. Leave blank to evaluate the output sample set, or all samples when sample-column filtering is not used."
+          help: "Optional comma- or whitespace-separated sample names used for genotype filters. Names restrict the output sample set. Leave blank to evaluate every output sample. An empty output set cannot satisfy genotype criteria."
         },
         {
           id: "siteGenotypeMode",
@@ -319,7 +328,7 @@ export const vcfFilterMetadata = {
             { value: "all-hom-ref", label: "All evaluated samples homozygous reference" },
             { value: "all-reference", label: "All evaluated samples reference only" }
           ],
-          help: "Applies a per-site rule across evaluated samples. All-called excludes ./.; any-missing keeps sites with at least one missing GT; reference-only choices require called reference genotypes."
+          help: "Applies a per-site rule across evaluated samples. All-called requires complete GTs. Any-missing includes partial calls; reference-only choices require complete reference calls."
         },
         {
           id: "maxMissingGenotypeRate",
@@ -344,7 +353,7 @@ export const vcfFilterMetadata = {
             { value: "homozygous-alt", label: "Homozygous alternate" },
             { value: "missing", label: "Missing genotype" }
           ],
-          help: "Uses each selected sample's GT field. Any genotype disables genotype-state filtering; other choices require at least one selected sample to match."
+          help: "A missing GT includes partial calls. Any alternate allele also counts known ALT alleles in partial calls. Heterozygous and homozygous choices require a complete GT with at least two alleles."
         },
         {
           id: "minSampleDepth",
@@ -374,7 +383,7 @@ export const vcfFilterMetadata = {
           id: "outputFormat",
           type: "radio",
           label: "Output format",
-          defaultValue: "filtered-vcf",
+          defaultValue: VCF_FILTER_DEFAULTS.outputFormat,
           choices: [
             { showcase: false, value: "filtered-vcf", label: "Filtered VCF" },
             { showcase: false, value: "variant-table", label: "Variant table" },
@@ -390,13 +399,18 @@ export const vcfFilterMetadata = {
       collapsible: true,
       collapsed: true,
       options: [
+        limitRow("vcfFilterBytes", "Full VCF scan / index file", `${L.fileBytes / 1048576} MiB; decoded upload ${L.decodedBytes / 1048576} MiB`, "File limit applies to full scans or the TBI/CSI index, not the whole indexed VCF."),
+        limitRow("vcfFilterSource", "Decoded VCF and line sizes", `${print(L.textCharacters)} characters; ${print(L.lines)} lines; ${print(L.lineCharacters)} characters per line`),
+        limitRow("vcfFilterMetadataLimits", "VCF metadata lines / samples", `${print(L.metadataLines)} metadata lines; ${print(L.samples)} samples`),
+        limitRow("vcfFilterWork", "Indexed variants / genotype comparisons", `${print(L.indexedRecords)} indexed variants; ${print(L.sampleComparisons)} sample comparisons`),
+        limitRow("vcfFilterResult", "Materialized output", `${print(L.outputCharacters)} characters; ${print(L.tableCells)} table cells`),
         {
           id: "maxVariants",
           type: "number",
           label: "Maximum variants to keep",
-          defaultValue: 10000,
+          defaultValue: VCF_FILTER_DEFAULTS.maxVariants,
           min: 1,
-          max: 100000,
+          max: VCF_FILTER_MAX_VARIANTS,
           step: 1000,
           help: "Caps materialized filtered VCF rows and table rows."
         }

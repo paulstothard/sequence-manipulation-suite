@@ -1,3 +1,4 @@
+import { QQ_LIMITS } from './limits.js';
 import { qqPlotColumns } from "../../core/plot-tools.js";
 import { makeAxisLimitsGroup, makePublicationPlotGroup } from "../plot-axis-options.js";
 
@@ -6,14 +7,15 @@ export const qqPlotMetadata = {
   name: "Q-Q Plot",
   category: "Plots",
   tags: ["table", "CSV", "TSV", "Excel", "plot", "statistics"],
-  summary: "Compare a numeric column against normal-theory quantiles with a downloadable quantile table.",
+  summary: "Compare a numeric column against standard normal quantiles with a downloadable quantile table.",
+  whenToUse: "Check how a numeric column departs from a normal distribution.",
   inputType: "CSV, TSV, or Excel table",
   outputType: "Q-Q plot or quantile table",
   workflow: {
-    inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
+    inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }, { id: "table", kind: "table" }],
     outputs: [
-      { id: "primary", kind: "text", mediaType: "image/svg+xml" },
-      { id: "quantileTable", kind: "table", schema: "qq-plot-quantiles", columns: qqPlotColumns },
+      { id: "primary", kind: "text", label: "Selected output", advanced: false },
+      { id: "quantileTable", kind: "table", label: "Quantile table", outputFormat: "quantile-tsv", schema: "qq-plot-quantiles", columns: qqPlotColumns },
       { id: "warnings", kind: "warnings" }
     ]
   },
@@ -39,9 +41,9 @@ export const qqPlotMetadata = {
       type: "group",
       label: "Q-Q plot",
       options: [
-        { id: "valueColumn", type: "text", label: "Value column", defaultValue: "normalized_expression", suggestionsFrom: "table-numeric-columns" },
-        { id: "labelColumn", type: "text", label: "Label column", defaultValue: "sample_id", suggestionsFrom: "table-columns" },
-        { id: "title", type: "text", label: "Plot title", defaultValue: "Normal Q-Q plot of normalized expression" }
+        { id: "valueColumn", type: "text", label: "Value column", defaultValue: "normalized_expression", suggestionsFrom: "table-numeric-columns", help: "Leave blank to select the first numeric column. Named columns must exist." },
+        { id: "labelColumn", type: "text", label: "Label column", defaultValue: "sample_id", suggestionsFrom: "table-columns", help: "Leave blank for the first text column or row numbers. Labels are retained literally." },
+        { id: "title", type: "text", label: "Plot title", defaultValue: "Normal Q-Q plot" }
       ]
     },
     makeAxisLimitsGroup({ x: true, y: true }),
@@ -63,17 +65,17 @@ export const qqPlotMetadata = {
       collapsible: true,
       collapsed: true,
       options: [
+        { type: "limit-value", label: "Source characters", value: QQ_LIMITS.sourceCharacters },
+        { type: "limit-value", label: "Data rows", value: QQ_LIMITS.rows },
+        { type: "limit-value", label: "Columns", value: QQ_LIMITS.columns },
+        { type: "limit-value", label: "Table cells", value: QQ_LIMITS.cells },
         {
-          id: "maxPointsDrawn",
-          type: "number",
-          label: "Max plotted points",
-          defaultValue: 10000,
-          min: 100,
-          max: 20000,
-          step: 100,
-          help: "The plot samples evenly across sorted quantiles above this limit; the quantile TSV still includes every usable row."
+          id: "maxPointsDrawn", type: "number", label: "Max plotted points",
+          defaultValue: QQ_LIMITS.defaultPlotted, min: QQ_LIMITS.minPlotted, max: QQ_LIMITS.maxPlotted, step: 100,
+          help: "Larger plots draw evenly spaced sorted ranks including both tails. Quantile tables retain every usable value."
         }
       ]
-    }
+    },
+    { type: "note", text: "Standard normal theoretical quantiles use (rank − 0.5) / n. The reference line uses the mean and sample standard deviation of all usable values." }
   ]
 };

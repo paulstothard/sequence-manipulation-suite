@@ -59,17 +59,20 @@ export async function runTableColumnComparison(input, options = {}, context = {}
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const streams = {
-    ...(outputFormat === "plot" ? { plot: makeTextStream(result.svg, "image/svg+xml") } : {}),
-    ...(outputFormat === "compact-heatmap" ? { plot: makeTextStream(result.compactHeatmapSvg, "image/svg+xml") } : {}),
-    ...(outputFormat === "comparison-table"
-      ? { comparisonTable: makeTableStream(tableColumnComparisonColumns, result.comparisonRows, "table-column-comparison") }
-      : {}),
-    ...(outputFormat === "pair-table"
-      ? { pairTable: makeTableStream(tableColumnComparisonPairColumns, result.pairRows, "table-column-comparison-pairs") }
-      : {}),
-    ...(outputFormat === "report" ? { report: makeTextStream(result.report, "text/plain") } : {})
-  };
+  const requested = new Set(Array.isArray(options.requestedOutputStreams) ? options.requestedOutputStreams : []);
+  const streams = {};
+  if (outputFormat === "plot" || outputFormat === "compact-heatmap" || requested.has("plot")) {
+    streams.plot = makeTextStream(outputFormat === "compact-heatmap" ? result.compactHeatmapSvg : result.svg, "image/svg+xml");
+  }
+  if (outputFormat === "comparison-table" || requested.has("comparisonTable")) {
+    streams.comparisonTable = makeTableStream(tableColumnComparisonColumns, result.comparisonRows, "table-column-comparison");
+  }
+  if (outputFormat === "pair-table" || requested.has("pairTable")) {
+    streams.pairTable = makeTableStream(tableColumnComparisonPairColumns, result.pairRows, "table-column-comparison-pairs");
+  }
+  if (outputFormat === "report" || requested.has("report")) {
+    streams.report = makeTextStream(result.report, "text/plain");
+  }
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({

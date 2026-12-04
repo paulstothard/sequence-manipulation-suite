@@ -1,3 +1,5 @@
+import { makeSamLimitOptions } from "../../core/sam-summary-limits.js";
+import { SAM_VIEWER_BASE_LIMIT } from "../../core/alignment-viewer-data.js";
 import { samAlignmentColumns } from "../../core/sam-bam-summary.js";
 import { MAX_VIEWER_REGION_SPAN } from "../../core/alignment-viewer-data.js";
 import { makeOptionalReferenceGenomeOptionGroup } from "../reference-genome-options.js";
@@ -77,11 +79,12 @@ export const alignmentViewerMetadata = {
     ]
   },
   workflow: {
+    requestedOutputStreamsOption: "requestedSamOutputs",
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },
       { id: "report", kind: "text", mediaType: "text/plain" },
-      { id: "alignments", kind: "table", schema: "sam-alignments", columns: samAlignmentColumns },
+      { id: "alignments", outputFormat: "alignment-tsv", kind: "table", schema: "sam-alignments", columns: samAlignmentColumns },
       { id: "viewer", kind: "viewer", viewerType: "dna-sequence-viewer" },
       { id: "warnings", kind: "warnings" }
     ]
@@ -251,6 +254,8 @@ export const alignmentViewerMetadata = {
       collapsible: true,
       collapsed: true,
       options: [
+        ...makeSamLimitOptions(),
+        { id: "samViewerBaseOverlays", type: "limit-value", label: "Viewer read-base overlays", value: SAM_VIEWER_BASE_LIMIT, help: "Total aligned/deletion positions retained for read-letter overlays. Limited overlays are disclosed; CIGAR spans and coverage are retained." },
         { type: "limit-value", label: "Interactive viewer region", value: `${MAX_VIEWER_REGION_SPAN.toLocaleString("en-US")} bp`,
           help: "A larger selected span skips the mapped read alignment viewer; choose a narrower region." },
         {

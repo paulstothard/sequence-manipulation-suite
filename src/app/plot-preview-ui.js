@@ -1,4 +1,4 @@
-import { plotColorDomain, plotValueColor } from "../core/plot-color-scale.js";
+import { formatPlotNumber, plotColorDomain, plotLegendColor, plotValueColor } from "../core/plot-color-scale.js";
 import { isolateSvgElementStyles } from "../core/svg-style-scope.js";
 import {
   HEATMAP_CELL_GUTTER_PX,
@@ -127,17 +127,6 @@ function addObservablePlotLegend(svg, plotSpec, plotTop, publicationStyle) {
 
 let observableHeatmapLegendCounter = 0;
 
-function formatPlotNumber(value) {
-  if (!Number.isFinite(value)) {
-    return "";
-  }
-  const absolute = Math.abs(value);
-  if ((absolute > 0 && absolute < 0.01) || absolute >= 100000) {
-    return value.toExponential(2);
-  }
-  return String(Number(value.toFixed(3)));
-}
-
 function truncatePlotLabel(value, maxLength) {
   const text = String(value ?? "");
   if (text.length <= maxLength) {
@@ -207,7 +196,7 @@ function addObservableHeatmapAnnotations(svg, plotSpec, publicationStyle, matrix
     const fraction = index / 255;
     const stop = document.createElementNS(namespace, "stop");
     stop.setAttribute("offset", `${fraction * 100}%`);
-    stop.setAttribute("stop-color", plotValueColor(max - fraction * (max - min), [min, max], plotSpec.colorScheme));
+    stop.setAttribute("stop-color", plotLegendColor(fraction, [min, max], plotSpec.colorScheme));
     gradient.append(stop);
   }
   defs.append(gradient);
@@ -498,6 +487,16 @@ export function renderObservablePlotPreview(plotSpec) {
         bottom: Math.max(68, Math.min(150, 42 + maxXLabelLength * 4)),
         left: Math.max(84, Math.min(240, 42 + maxYLabelLength * 7))
       };
+      const { bodyFontSize } = makePublicationPlotStyle(width, height, plotSpec);
+      const xDomain = (plotSpec.xCategories ?? []).map(item => item.label);
+      const yDomain = (plotSpec.yCategories ?? []).map(item => item.label);
+      const xSpace = (width - margins.left - margins.right) / Math.max(1, xDomain.length);
+      const ySpace = (height - margins.top - margins.bottom) / Math.max(1, yDomain.length);
+      const labelWidth = Math.min(24, maxXLabelLength) * bodyFontSize * 0.75;
+      const rotate = labelWidth + 8 > xSpace || maxXLabelLength > 8;
+      const xStride = Math.max(1, Math.ceil(((rotate ? (labelWidth + bodyFontSize) * 0.72 : labelWidth) + 8) / xSpace));
+      const yStride = Math.max(1, Math.ceil((bodyFontSize + 5) / ySpace));
+      if (rotate) margins.bottom = Math.max(margins.bottom, Math.ceil(labelWidth * 0.72 + bodyFontSize + 40));
       const plot = window.Plot.plot({
         width,
         height,
@@ -507,13 +506,17 @@ export function renderObservablePlotPreview(plotSpec) {
         marginLeft: margins.left,
         x: {
           label: null,
-          tickRotate: maxXLabelLength > 8 ? -45 : 0,
-          domain: (plotSpec.xCategories ?? []).map((item) => item.label),
+          tickRotate: rotate ? -45 : 0,
+          ticks: xDomain.filter((_, i) => i % xStride === 0),
+          tickFormat: label => truncatePlotLabel(label, 24),
+          domain: xDomain,
           padding: 0
         },
         y: {
           label: null,
-          domain: (plotSpec.yCategories ?? []).map((item) => item.label),
+          domain: yDomain,
+          ticks: yDomain.filter((_, i) => i % yStride === 0),
+          tickFormat: label => truncatePlotLabel(label, 30),
           padding: 0
         },
         color: { type: "identity", legend: false },

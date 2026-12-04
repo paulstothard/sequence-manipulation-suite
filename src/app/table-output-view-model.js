@@ -11,7 +11,7 @@ export function formatTableCellValue(value, column = {}) {
   }
 
   const source = String(value);
-  if (column.type !== "number" || typeof value === "boolean" || source.trim() === "") {
+  if (column.preserveCellText || column.type !== "number" || typeof value === "boolean" || source.trim() === "") {
     return source;
   }
 

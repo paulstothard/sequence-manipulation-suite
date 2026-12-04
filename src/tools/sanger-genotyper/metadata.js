@@ -45,6 +45,7 @@ export const sangerGenotyperMetadata = {
   workerModule: "../tools/sanger-genotyper/run.js",
   workerExport: "runSangerGenotyper",
   workflow: {
+    requestedOutputStreamsOption: "requestedOutputStreams",
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },

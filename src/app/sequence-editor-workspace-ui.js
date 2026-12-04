@@ -196,6 +196,7 @@ function renderSequenceEditorWorkspace(previousState = null) {
   editor.spellcheck = false;
   editor.wrap = "off";
   editor.dataset.sequenceEditorControl = "editor";
+  editor.setAttribute("aria-label", "Raw sequence input");
 
   const sourceDetails = document.createElement("details");
   sourceDetails.className = "sequence-editor-source-panel";

@@ -1,7 +1,9 @@
-import { axisRenderOptions, renderScatterSvg, stratifiedRowsForSvg } from "./plot-tools.js";
+import { normalizePcaPlotOptions, PCA_PLOT_DEFAULT_OPTIONS } from "../tools/pca-plot/options.js";
+import { axisRenderOptions, renderScatterSvg } from "./plot-tools.js";
+import { sampleScatterExtrema } from "./point-plot-inspection.js";
 import { makePlotAxisLabel } from "./publication-plot-style.js";
-import { isNumericStatisticsColumn, parseStatisticsNumber } from "./statistics-utils.js";
-import { findColumn, parseColumnList, parseDelimitedTable } from "./table.js";
+import { binaryScale, isNumericStatisticsColumn, parseStatisticsNumber, sumAndMean } from "./statistics-utils.js";
+import { escapeDelimitedValue, exportDelimitedTable, findColumnByLabel, parseColumnList, parseDelimitedTable } from "./table.js";
 
 export const pcaScoreColumns = [
   { id: "label", label: "Label", type: "string" },
@@ -26,14 +28,11 @@ function round(value, digits = 6) {
   return Number.isFinite(value) ? Number(value !== 0 && Math.abs(value) < 10 ** -digits ? value.toPrecision(digits) : value.toFixed(digits)) : "";
 }
 
-function mean(values) {
-  return values.reduce((sum, value) => sum + value, 0) / values.length;
-}
-
-function sampleSd(values, valueMean = mean(values)) {
+function sampleSd(values, valueMean) {
   if (values.length < 2) return Number.NaN;
-  const variance = values.reduce((sum, value) => sum + (value - valueMean) ** 2, 0) / (values.length - 1);
-  return Math.sqrt(variance);
+  const scale = values.reduce((max, value) => Math.max(max, Math.abs(value - valueMean)), 0);
+  if (scale === 0) return 0;
+  return scale * Math.sqrt(values.reduce((sum, value) => sum + ((value - valueMean) / scale) ** 2, 0) / (values.length - 1));
 }
 
 function identity(size) {
@@ -129,16 +128,28 @@ function covarianceMatrix(centeredRows) {
       for (const values of centeredRows) {
         total += values[row] * values[column];
       }
-      return total / Math.max(1, rowCount - 1);
+      const denominator = Math.max(1, rowCount - 1);
+      if (Number.isFinite(total)) return total / denominator;
+      // The sum before division may overflow even when the covariance fits.
+      let aScale = 0, bScale = 0;
+      for (const values of centeredRows) {
+        aScale = Math.max(aScale, Math.abs(values[row]));
+        bScale = Math.max(bScale, Math.abs(values[column]));
+      }
+      if (aScale === 0 || bScale === 0) return 0;
+      let normalizedSum = 0;
+      for (const values of centeredRows) {
+        normalizedSum += (values[row] / aScale) * (values[column] / bScale);
+      }
+      const factor = normalizedSum / denominator;
+      const big = Math.max(aScale, bScale), small = Math.min(aScale, bScale);
+      return Math.abs(factor) <= 1 ? (factor * big) * small : (factor * small) * big;
     })
   );
 }
 
 function rowsToTsv(columns, rows) {
-  return [
-    columns.map((column) => column.id).join("\t"),
-    ...rows.map((row) => columns.map((column) => String(row[column.id] ?? "").replace(/\t/g, " ")).join("\t"))
-  ].join("\n");
+  return exportDelimitedTable(columns.map(column => ({ ...column, label: column.id })), rows, "\t");
 }
 
 export function pcaScoresToTsv(rows) {
@@ -154,21 +165,36 @@ export function pcaVarianceToTsv(rows) {
 }
 
 export function makePcaPlot(input, options = {}) {
+  const requestedOptions = options;
+  options = normalizePcaPlotOptions(options);
   const table = parseDelimitedTable(input, {
     delimiter: options.delimiter ?? "auto",
     hasHeader: options.hasHeader !== false
   });
   const warnings = [...table.warnings];
-  const requested = parseColumnList(options.numericColumns);
+  const resolveColumn = name => findColumnByLabel(table.columns, name);
+  const requestedNames = parseColumnList(options.numericColumns);
+  const useAuto = requestedOptions.numericColumns === undefined && !requestedNames.every(resolveColumn);
+  const requested = useAuto ? [] : requestedNames;
   let columns = requested.length > 0
-    ? requested.map((name) => findColumn(table.columns, name)).filter(Boolean)
+    ? requested.map((name) => resolveColumn(name)).filter(Boolean)
     : table.columns.filter((column) => isNumericStatisticsColumn(table.rows, column.id));
   if (requested.length > 0 && columns.length !== requested.length) {
-    warnings.push("One or more requested numeric columns could not be found.");
+    throw new Error("One or more requested numeric columns could not be found.");
   }
-  const labelColumn = findColumn(table.columns, options.labelColumn) ?? table.columns[0] ?? null;
-  const groupColumn = findColumn(table.columns, options.groupColumn);
+  if (new Set(columns.map(column => column.id)).size !== columns.length) throw new Error("PCA requires distinct numeric columns; a column was selected more than once.");
+  for (const id of ["labelColumn", "groupColumn"]) {
+    if (String(requestedOptions[id] ?? "").trim() && !resolveColumn(options[id])) throw new Error(`PCA column "${options[id]}" was not found.`);
+  }
+  const labelColumn = options.labelColumn === "" ? null : resolveColumn(options.labelColumn) ?? table.columns[0];
+  const groupColumn = resolveColumn(options.groupColumn);
   const scaleColumns = options.scaleColumns !== false;
+  const columnName = col => col ? (resolveColumn(col.label) === col ? col.label : col.id) : "";
+  const title = options.title || (columns.map(col => col.label).join(",") === PCA_PLOT_DEFAULT_OPTIONS.numericColumns
+    ? "RNA expression PCA" : "PCA plot");
+  const effectiveOptions = () => ({ ...options,
+    numericColumns: columns.map(col => escapeDelimitedValue(columnName(col), ",")).join(","),
+    labelColumn: columnName(labelColumn), groupColumn: columnName(groupColumn) });
 
   const completeRows = [];
   let skipped = 0;
@@ -190,15 +216,20 @@ export function makePcaPlot(input, options = {}) {
   }
   if (columns.length < 2 || completeRows.length < 2) {
     warnings.push("PCA requires at least two numeric columns and two complete rows.");
-    return { table, rows: [], loadingRows: [], varianceRows: [], warnings, report: makePcaReport({ columns: [], rows: [], varianceRows: [], warnings }), svg: renderScatterSvg([], { title: options.title || "PCA plot" }) };
+    return { table, rows: [], loadingRows: [], varianceRows: [], warnings, optionsUsed: effectiveOptions(), report: makePcaReport({ columns, rows: [], varianceRows: [], warnings, scaleColumns }), svg: renderScatterSvg([], { title, ...axisRenderOptions(options, warnings) }) };
   }
 
   const columnValues = columns.map((column, columnIndex) => completeRows.map((row) => row.values[columnIndex]));
-  const means = columnValues.map((values) => mean(values));
-  const sds = columnValues.map((values, index) => sampleSd(values, means[index]));
-  if (means.some(value => !Number.isFinite(value)) || sds.some(value => !Number.isFinite(value))) throw new Error("PCA variance exceeds the finite numerical range; rescale the input.");
-  const usableIndexes = columns.map((column, index) => ({ column, index, sd: sds[index] }))
-    .filter((item) => item.sd > 0 || !scaleColumns);
+  // Subtract an observed origin in power-of-two scaled units before estimating
+  // the mean. A large common offset and an overflowing raw sum then cancel safely.
+  const usableIndexes = columnValues.map((values, index) => {
+    const unit = binaryScale(values);
+    const origin = values[0] / unit;
+    const deltas = values.map(value => value / unit - origin);
+    const center = sumAndMean(deltas).mean;
+    const sd = sampleSd(deltas, center);
+    return { column: columns[index], index, unit, origin, center, sd };
+  }).filter(item => item.sd > 0);
   const dropped = columns.length - usableIndexes.length;
   if (dropped > 0) {
     warnings.push(`Dropped ${dropped} zero-variance numeric column(s) before PCA.`);
@@ -206,40 +237,49 @@ export function makePcaPlot(input, options = {}) {
   columns = usableIndexes.map((item) => item.column);
   if (columns.length < 2) {
     warnings.push("At least two nonconstant numeric columns are required after filtering.");
-    return { table, rows: [], loadingRows: [], varianceRows: [], warnings, report: makePcaReport({ columns, rows: [], varianceRows: [], warnings }), svg: renderScatterSvg([], { title: options.title || "PCA plot" }) };
+    return { table, rows: [], loadingRows: [], varianceRows: [], warnings, optionsUsed: effectiveOptions(), report: makePcaReport({ columns, rows: [], varianceRows: [], warnings, scaleColumns }), svg: renderScatterSvg([], { title, ...axisRenderOptions(options, warnings) }) };
   }
 
   const centeredRows = completeRows.map((row) => usableIndexes.map((item) => {
-    const centered = row.values[item.index] - means[item.index];
-    return scaleColumns ? centered / item.sd : centered;
+    const centered = (row.values[item.index] / item.unit - item.origin) - item.center;
+    return scaleColumns ? centered / item.sd : centered * item.unit;
   }));
-  const eigenPairs = jacobiEigenDecomposition(covarianceMatrix(centeredRows));
+  const covariance = covarianceMatrix(centeredRows);
+  if (covariance.some((row, index) => row[index] === 0)) throw new Error("PCA covariance is below the finite numerical range; rescale the input or enable column scaling.");
+  const eigenPairs = jacobiEigenDecomposition(covariance);
+  if (!eigenPairs.some(pair => pair.value > 0)) throw new Error("PCA covariance is below the finite numerical range; rescale the input or enable column scaling.");
   const pc1 = orientEigenvector(eigenPairs[0].vector);
   const pc2 = orientEigenvector(eigenPairs[1].vector);
-  const totalVariance = eigenPairs.reduce((sum, pair) => sum + pair.value, 0);
+  if (eigenPairs.some(pair => !Number.isFinite(pair.value))) throw new Error("PCA eigenvalue exceeds the finite numerical range; rescale the input or enable column scaling.");
+  const varianceScale = eigenPairs[0].value;
+  const totalRelativeVariance = eigenPairs.reduce((sum, pair) => sum + pair.value / varianceScale, 0);
   const scoreRows = completeRows.map((row, rowIndex) => {
     const centered = centeredRows[rowIndex];
     return {
       label: row.label,
-      group: row.group || "Data",
-      pc1: round(centered.reduce((sum, value, index) => sum + value * pc1[index], 0)),
-      pc2: round(centered.reduce((sum, value, index) => sum + value * pc2[index], 0))
+      group: row.group,
+      pc1: centered.reduce((sum, value, index) => sum + value * pc1[index], 0),
+      pc2: centered.reduce((sum, value, index) => sum + value * pc2[index], 0)
     };
   });
   const loadingRows = columns.map((column, index) => ({
-    variable: column.label,
-    pc1_loading: round(pc1[index]),
-    pc2_loading: round(pc2[index])
+    variable: columns.filter(other => other.label === column.label).length > 1 ? column.id : column.label,
+    pc1_loading: pc1[index],
+    pc2_loading: pc2[index]
   }));
   const varianceRows = eigenPairs.slice(0, Math.min(6, eigenPairs.length)).map((pair, index) => ({
     component: `PC${index + 1}`,
-    eigenvalue: round(pair.value),
-    variance_percent: totalVariance > 0 ? round((pair.value / totalVariance) * 100, 3) : ""
+    eigenvalue: pair.value,
+    variance_percent: (pair.value / varianceScale) / totalRelativeVariance * 100
   }));
-  const pc1Percent = varianceRows[0]?.variance_percent || 0;
-  const pc2Percent = varianceRows[1]?.variance_percent || 0;
+  const pc1Percent = round(varianceRows[0]?.variance_percent || 0, 3);
+  const pc2Percent = round(varianceRows[1]?.variance_percent || 0, 3);
   const pointLimit = Math.max(100, Math.min(20000, Number.parseInt(options.maxPointsDrawn, 10) || 5000));
-  const plottedRows = stratifiedRowsForSvg(scoreRows, pointLimit, warnings, "PCA", (row) => row.group || "Data");
+  let plottedRows = scoreRows;
+  if (scoreRows.length > pointLimit) {
+    plottedRows = sampleScatterExtrema(scoreRows, pointLimit, ["pc1", "pc2"]);
+    warnings.push(`PCA SVG draws a group-stratified sample of ${pointLimit.toLocaleString()} points including both score axes' extrema. The table contains all ${scoreRows.length.toLocaleString()} observations.`);
+  }
   const svgRows = plottedRows.map((row) => ({
     label: row.label,
     x: row.pc1,
@@ -252,10 +292,11 @@ export function makePcaPlot(input, options = {}) {
     loadingRows,
     varianceRows,
     columns,
+    optionsUsed: effectiveOptions(),
     warnings,
     report: makePcaReport({ columns, rows: scoreRows, varianceRows, warnings, scaleColumns }),
     svg: renderScatterSvg(svgRows, {
-      title: options.title || "PCA plot",
+      title,
       xLabel: makePlotAxisLabel(`PC1 (${pc1Percent}%)`, options.xAxisLabel, options.xAxisUnit),
       yLabel: makePlotAxisLabel(`PC2 (${pc2Percent}%)`, options.yAxisLabel, options.yAxisUnit),
       showLegend: groupColumn !== null,
@@ -273,7 +314,7 @@ export function makePcaReport(result) {
     `Variables used: ${result.columns?.map((column) => column.label).join(", ") || "none"}`,
     `Column scaling: ${result.scaleColumns === false ? "centered only" : "centered and scaled to sample standard deviation"}`,
     "Explained variance:",
-    ...((result.varianceRows ?? []).slice(0, 4).map((row) => `${row.component}: ${row.variance_percent}%`)),
+    ...((result.varianceRows ?? []).slice(0, 4).map((row) => `${row.component}: ${round(row.variance_percent, 3)}%`)),
     "Method note: PCA is calculated from the covariance matrix of complete rows after centering and optional column scaling."
   ].join("\n").trimEnd() + "\n";
 }

@@ -259,6 +259,7 @@ export function createWorkspaceInputSourceController({
   getWorkspaceFeatureLayers = () => [],
   toolRequiresInput,
   isTabbedInputWorkflowTool,
+  isToolInputTableActive = () => false,
   selectTool,
   applyWorkspaceSequenceToToolInput,
   syncToolOptionsForWorkspaceSequences = () => {},
@@ -276,6 +277,7 @@ export function createWorkspaceInputSourceController({
   function canRenderToolSource(tool) {
     return (
       toolCanOpenWorkspaceSequence({ tool, toolRequiresInput }) &&
+      !isToolInputTableActive(tool) &&
       toolSupportsWorkspaceSourcePanel(tool) &&
       (!isTabbedInputWorkflowTool(tool) || splitInputCanUseWorkspaceSourcePanel(tool))
     );

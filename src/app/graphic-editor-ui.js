@@ -11,7 +11,7 @@ import {
   editableTags,
 } from "../core/graphic-editor.js";
 import { IMAGE_FONTS } from "../core/image-fonts.js";
-import { isImageColor, colorOpacity, withColorOpacity, annotationColor, setAnnotationColor, normalizeAnnotationFill } from "../core/image-colors.js";
+import { isImageColor, colorOpacity, withColorOpacity, annotationColor, setAnnotationColor } from "../core/image-colors.js";
 import { createEditorSession } from "./editor-session.js";
 import { installControlHelp } from "./control-help.js";
 import { createColorPicker } from "./color-picker.js";
@@ -178,7 +178,6 @@ export async function renderGraphicEditor(
       editorDocument?.state ?? initialGraphicState(),
     );
     validateGraphicState(state, source, parsed);
-    state.annotations.forEach(a => normalizeAnnotationFill(a, { highlightOpacity: .3 }));
     if (source.kind === "png")
       await loadRaster(JSON.parse(source.input).dataUrl);
     if (disposed) return;
@@ -590,6 +589,7 @@ function mount(container, source, initial, parsed, { preview }) {
           const a = s.annotations.find((a) => a.id === selected);
           if (key === 'color' || key === 'fill') setAnnotationColor(a, key, value);
           else a[key] = value;
+          if (key === 'fillStyle') a.fillOpacity = 1;
         },
         options,
       );
@@ -1322,7 +1322,6 @@ function mount(container, source, initial, parsed, { preview }) {
       labelEditor.close();
       validateGraphicState(value, source, parsed);
       state = structuredClone(value);
-      state.annotations.forEach(a => normalizeAnnotationFill(a, { highlightOpacity: .3 }));
       selected = "";
       draw();
     },

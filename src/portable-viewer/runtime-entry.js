@@ -74,7 +74,12 @@ function renderPortableSequenceViewer(container, artifact) {
   if (artifact.source?.type === "materialized-region") {
     const note = document.createElement("p");
     note.className = "portable-viewer-note";
-    note.textContent = `Materialized region ${artifact.source.reference}:${Number(artifact.source.start).toLocaleString()}–${Number(artifact.source.end).toLocaleString()}. Loading other regions requires the original indexed source files in SMS3.`;
+    const sourceInputs = artifact.source.sourceMode === "sam-text"
+      ? "original SAM text or SAM/SAM.GZ file"
+      : artifact.source.sourceMode === "indexed-bam"
+        ? "original BAM file and matching BAI or CSI index"
+        : "original source inputs";
+    note.textContent = `Materialized region ${artifact.source.reference}:${Number(artifact.source.start).toLocaleString()}–${Number(artifact.source.end).toLocaleString()}. Loading other regions requires the ${sourceInputs} in SMS3.`;
     container.append(note);
     const host = document.createElement("div");
     host.className = "viewer-sequence-host";

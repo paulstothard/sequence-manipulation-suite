@@ -1,6 +1,6 @@
-import { formatFastaRecord, parseSequenceInput } from "./fasta.js";
+import { formatFastaRecord, parseSequenceInput, uniqueFastaTitle } from "./fasta.js";
 import { cleanDnaRnaSequence } from "./sequence.js";
-import { generateRandomSeed } from "./random-sequence.js";
+import { createSeededRandom, generateRandomSeed } from "./random-sequence.js";
 import { exportDelimitedTable } from "./table.js";
 import { createBioWasmCli, requireBioWasmRuntime } from "./biowasm-runner.js";
 import { effectiveToolLimit } from "./tool-limit-policy.js";
@@ -56,8 +56,9 @@ export function normalizeReadSimulatorOptions(options = {}) {
   );
   const readCount = parsePositiveInteger(options.readCount, 20, 1, maxReads);
   const readLength = parsePositiveInteger(options.readLength, 100, 20, 2000);
-  const insertSize = parsePositiveInteger(options.insertSize, 300, readLength, 100_000);
-  const insertSizeStdDev = parsePositiveInteger(options.insertSizeStdDev, 40, 0, 100_000);
+  const singleEnd = options.readLayout === "single";
+  const insertSize = singleEnd ? readLength : parsePositiveInteger(options.insertSize, 300, readLength, 100_000);
+  const insertSizeStdDev = singleEnd ? 0 : parsePositiveInteger(options.insertSizeStdDev, 40, 0, 100_000);
   const rawLayout = String(options.readLayout ?? "paired");
   const rawOutputFormat = String(options.outputFormat ?? "fastq");
 
@@ -85,6 +86,7 @@ export function normalizeReadSimulatorOptions(options = {}) {
 function cleanRecords(records, warnings) {
   let charactersRemoved = 0;
   const titleCounts = new Map();
+  const reservedTitles = new Set(records.map(record => record.title));
   const cleaned = records.map((record, index) => {
     const result = cleanDnaRnaSequence(record.sequence, { preserveCase: false, keepGaps: false });
     charactersRemoved += result.removedCount;
@@ -97,10 +99,8 @@ function cleanRecords(records, warnings) {
       warnings.push(`${record.title || `record ${index + 1}`}: converted ${ambiguousCount.toLocaleString()} ambiguous base(s) to N for read simulation.`);
     }
     const baseTitle = record.title || `reference_${index + 1}`;
-    const seenCount = titleCounts.get(baseTitle) ?? 0;
-    titleCounts.set(baseTitle, seenCount + 1);
-    const title = seenCount === 0 ? baseTitle : `${baseTitle} (${seenCount + 1})`;
-    if (seenCount > 0) {
+    const title = uniqueFastaTitle(baseTitle, titleCounts, reservedTitles);
+    if (title !== baseTitle) {
       warnings.push(`Reference title "${baseTitle}" appeared more than once; renamed one record to "${title}".`);
     }
     return {
@@ -209,16 +209,52 @@ function wgsimError(stderr) {
   return "";
 }
 
-async function runBioWasmWgsim(parsed, context = {}) {
-  requireBioWasmRuntime("Read Simulator");
+// WGSIM rounds the proportional count independently for each reference.
+function simulationBatches(records, options) {
+  const total = records.reduce((sum, record) => sum + record.sequence.length, 0);
+  const requested = options.readCount;
+  const rounded = records.reduce((sum, record) =>
+    sum + Math.round(requested * record.sequence.length / total), 0);
+  if (rounded === requested) return [{ records, count: requested }];
+
+  // One seeded offset apportions whole pairs while preserving proportional
+  // representation across seeds. Similar-length records with equal allocations
+  // can still use the same WGSIM invocation.
+  const offset = createSeededRandom(options.seed + ":allocation")();
+  const allocations = [];
+  let bases = 0;
+  let assigned = 0;
+  for (const record of records) {
+    bases += record.sequence.length;
+    const cumulative = Math.floor(requested * bases / total + offset);
+    const count = cumulative - assigned;
+    assigned = cumulative;
+    if (!count) continue;
+    allocations.push({ record, count });
+  }
+  allocations.sort((a,b) => a.count - b.count || a.record.sequence.length - b.record.sequence.length);
+  const groups = [];
+  for (const { record, count } of allocations) {
+    let group = groups.at(-1);
+    // Within this length range every proportional share rounds to count.
+    if (!group || group.perReference !== count || record.sequence.length >= group.maxLength) {
+      group = { records: [], count: 0, perReference: count, maxLength: record.sequence.length * (1 + 0.5 / count) };
+      groups.push(group);
+    }
+    group.records.push(record);
+    group.count += count;
+  }
+  return groups;
+}
+
+async function simulateBatch(records, options, context) {
   const cli = await getBioWasmWgsimCli();
   try {
-    const safeReferences = makeWgsimSafeReferences(parsed.records);
     const runId = nextRunId();
     const referenceName = `${runId}_reference.fasta`;
     const read1Path = `/shared/data/${runId}_R1.fastq`;
     const read2Path = `/shared/data/${runId}_R2.fastq`;
-    const referenceFasta = safeReferences.records.map((record) => formatFastaRecord(record.title, record.sequence, 60)).join("");
+    const referenceFasta = records.map((record) => formatFastaRecord(record.title, record.sequence, 60)).join("");
 
     context.reportProgress?.({ phase: "mounting-wgsim-reference", progress: 0.18 });
     const [referencePath] = await cli.mount([
@@ -226,7 +262,7 @@ async function runBioWasmWgsim(parsed, context = {}) {
     ]);
     context.throwIfCancelled?.();
 
-    const args = buildWgsimArgs(parsed.options, referencePath, read1Path, read2Path);
+    const args = buildWgsimArgs(options, referencePath, read1Path, read2Path);
     context.reportProgress?.({ phase: "running-wgsim", progress: 0.42 });
     const result = await cli.exec("wgsim", args);
     context.throwIfCancelled?.();
@@ -236,24 +272,50 @@ async function runBioWasmWgsim(parsed, context = {}) {
     }
     const read1Fastq = String(await cli.cat(read1Path) ?? "");
     const read2Fastq = String(await cli.cat(read2Path) ?? "");
-    const fastq = parsed.options.readLayout === "single"
-      ? read1Fastq
-      : interleaveFastqText(read1Fastq, read2Fastq);
-    if (!fastq.trim()) {
+    if (!read1Fastq.trim() || !read2Fastq.trim()) {
       throw new Error("wgsim did not produce FASTQ output.");
     }
     return {
-      fastq,
-      read1Fastq,
-      read2Fastq: parsed.options.readLayout === "paired" ? read2Fastq : "",
-      engine: "wgsim",
-      engineLabel: `WGSIM ${WGSIM_VERSION}`,
-      command: `wgsim ${args.slice(0, -3).join(" ")} reference.fasta reads_R1.fastq reads_R2.fastq`.replace(/\s+/gu, " ").trim(),
-      referenceNameMap: safeReferences.referenceNameMap
+      read1Fastq, read2Fastq,
+      command: "wgsim " + args.slice(0, -3).join(" ") + " reference.fasta reads_R1.fastq reads_R2.fastq"
     };
   } finally {
     await resetBioWasmWgsimCli(cli);
   }
+}
+
+async function runBioWasmWgsim(parsed, context = {}) {
+  requireBioWasmRuntime("Read Simulator");
+  const { records, referenceNameMap } = makeWgsimSafeReferences(parsed.records);
+  const { options } = parsed;
+  const minimumLength = options.insertSize + 3 * options.insertSizeStdDev;
+  const longEnough = records.filter(record => record.sequence.length >= minimumLength);
+  if (!longEnough.length) throw new Error(`WGSIM requires a reference of at least ${minimumLength} bp with these read and fragment settings.`);
+  if (longEnough.length < records.length) {
+    parsed.warnings.push(`Skipped ${records.length - longEnough.length} reference(s) shorter than the WGSIM minimum of ${minimumLength} bp.`);
+  }
+  const eligible = longEnough.filter(record => /[ACGT]/.test(record.sequence));
+  if (!eligible.length) throw new Error("Eligible reference sequences contain no resolved A, C, G or T bases for WGSIM.");
+  if (eligible.length < longEnough.length) {
+    parsed.warnings.push(`Skipped ${longEnough.length - eligible.length} reference(s) with no resolved A, C, G or T bases.`);
+  }
+  const batches = simulationBatches(eligible, options);
+  const outputs = [];
+  for (const batch of batches) {
+    context.throwIfCancelled?.();
+    const seed = batches.length === 1 ? options.seed : options.seed + ":" + batch.records[0].title;
+    outputs.push(await simulateBatch(batch.records, { ...options, readCount: batch.count, seed }, context));
+  }
+  const read1Fastq = outputs.map(output => output.read1Fastq).join("");
+  const read2Fastq = options.readLayout === "paired" ? outputs.map(output => output.read2Fastq).join("") : "";
+  const command = outputs.map((output, i) => batches.length === 1 ? output.command :
+    output.command + " [" + batches[i].records.map(record => referenceNameMap.get(record.title)).join(", ") + "]").join("\nCommand: ");
+  return {
+    fastq: read2Fastq ? interleaveFastqText(read1Fastq, read2Fastq) : read1Fastq,
+    read1Fastq, read2Fastq, command, referenceNameMap,
+    engine: "wgsim",
+    engineLabel: `WGSIM ${WGSIM_VERSION}`
+  };
 }
 
 export function parseFastqRecords(fastqText) {
@@ -424,8 +486,8 @@ export async function simulateReads(input, rawOptions = {}, context = {}) {
   context.reportProgress?.({ phase: "parsing-reference", progress: 0.05 });
   const parsed = parseReadSimulatorInput(input, rawOptions);
   context.throwIfCancelled?.();
-  const warnings = [...parsed.warnings, "WGSIM metadata contains fragment outer bounds, not individual read alignments. Read start, end and strand are unavailable; R1/R2 do not specify strand."];
   const simulation = await runBioWasmWgsim(parsed, context);
+  const warnings = [...parsed.warnings, "WGSIM metadata contains fragment outer bounds, not individual read alignments. Read start, end and strand are unavailable; R1/R2 do not specify strand."];
 
   const truthRows = simulation.rows?.length
     ? simulation.rows

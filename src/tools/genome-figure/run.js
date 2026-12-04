@@ -5,20 +5,21 @@ import {
 } from "../../core/genome-figure-data.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
-function normalizeOptions(options = {}) {
+function normalizeOptions(options, fixedLayout) {
   const outputFormat = options.outputFormat ?? options.layout;
+  const layout = fixedLayout ?? ((outputFormat === "report" ? options.layout : outputFormat) === "linear" ? "linear" : "circular");
   return {
-    outputFormat: outputFormat === "report" ? "report" : outputFormat === "linear" ? "linear" : "circular",
-    layout: outputFormat === "linear" ? "linear" : "circular",
+    outputFormat: outputFormat === "report" ? "report" : layout,
+    layout,
     labelDensity: new Set(["low", "medium", "high"]).has(options.labelDensity) ? options.labelDensity : "medium",
     featureLayout: new Set(["non-overlap", "type-slots"]).has(options.featureLayout) ? options.featureLayout : "non-overlap",
     featureSlotGrouping: new Set(["types", "rna", "families"]).has(options.featureSlotGrouping) ? options.featureSlotGrouping : "rna"
   };
 }
 
-export function runGenomeFigure(input, options = {}, context = {}) {
-  const normalized = normalizeOptions(options);
-  const prepared = makeGenomeFigureData(input, { ...normalized, workflowSequenceRecords: options.workflowSequenceRecords }, context);
+export function runGenomeFigure(input, options = {}, context = {}, fixedLayout) {
+  const normalized = normalizeOptions(options, fixedLayout);
+  const prepared = makeGenomeFigureData(input, { ...normalized, inputFormat: options.inputFormat, workflowSequenceRecords: options.workflowSequenceRecords }, context);
   const { figure, rows, warnings } = prepared;
 
   if (figure.records.length === 0) {
@@ -60,6 +61,14 @@ export function runGenomeFigure(input, options = {}, context = {}) {
         },
     visual: normalized.outputFormat === "report" ? undefined : { figure }
   });
+}
+
+export function runLinearGenomeFigure(input, options, context) {
+  return runGenomeFigure(input, options, context, "linear");
+}
+
+export function runCircularGenomeFigure(input, options, context) {
+  return runGenomeFigure(input, options, context, "circular");
 }
 
 export const genomeFigureRunner = runGenomeFigure;

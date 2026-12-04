@@ -46,7 +46,7 @@ export function prepareSangerSimulation(input, options = {}) {
   if (!['forward', 'reverse-complement'].includes(settings.direction)) throw new Error('Choose a supported sequencing direction.');
   const templates = [], warnings = [];
   let charactersRemoved = 0;
-  for (const [panelIndex, part] of text.split(SANGER_SIMULATION_SEPARATOR).entries()) {
+  for (const [panelIndex, part] of text.split(new RegExp(`^${SANGER_SIMULATION_SEPARATOR}[ \\t]*\\r?$`, 'm')).entries()) {
     if (!part.trim()) continue;
     // The shared repeatable-input UI serializes the relative amount with its source.
     let source = part, weight = 1;

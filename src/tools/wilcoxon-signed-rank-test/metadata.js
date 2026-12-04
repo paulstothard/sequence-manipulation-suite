@@ -50,6 +50,7 @@ export const wilcoxonSignedRankTestMetadata = {
       options: [
         {
           id: "firstColumn",
+          excludeSuggestedColumnsFrom: ["secondColumn"],
           type: "text",
           label: "First measurement column",
           defaultValue: "before",
@@ -58,6 +59,7 @@ export const wilcoxonSignedRankTestMetadata = {
         },
         {
           id: "secondColumn",
+          excludeSuggestedColumnsFrom: ["firstColumn"],
           type: "text",
           label: "Second measurement column",
           defaultValue: "after",

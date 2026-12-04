@@ -82,7 +82,7 @@ export const gffGtfFeatureExtractorMetadata = {
           label: "Output format",
           defaultValue: "feature-table",
           choices: [
-            { showcase: false, value: "feature-table", label: "Feature table" },
+            { showcase: false, value: "feature-table", label: "Feature table", resultView: { kind: "table", streamId: "table" } },
             { showcase: false, value: "transcript-fasta", label: "Transcript FASTA" },
             { showcase: false, value: "cds-fasta", label: "CDS DNA/RNA FASTA" },
             { showcase: false, value: "protein-fasta", label: "Protein FASTA" },
@@ -128,7 +128,7 @@ export const gffGtfFeatureExtractorMetadata = {
     {
       id: "methodsAndCitations",
       type: "note",
-      text: "Uses local gffread for GFF3/GTF normalization and sequence extraction. Feature coordinates are reported as 1-based inclusive."
+      text: "Uses local gffread for sequence extraction and inferred GTF transcripts. Normalized GFF3 includes the selected annotation rows. Feature coordinates are reported as 1-based inclusive."
     }
   ]
 };

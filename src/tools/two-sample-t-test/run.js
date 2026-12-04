@@ -14,9 +14,8 @@ export async function runTwoSampleTTest(input, options = {}, context = {}) {
 
   const outputFormat = OUTPUT_FORMATS.has(options.outputFormat) ? options.outputFormat : "result-tsv";
   const result = runTwoGroupTTest(input, options);
-  const report = result.report ?? "Two-sample t-test\nNo test result was calculated.\n";
-  const tsv = hypothesisRowsToTsv(result.rows);
-  const output = outputFormat === "report" ? report : tsv;
+  const report = result.report ?? ["Two-sample t-test", "No test result was calculated.", ...result.warnings].join("\n") + "\n";
+  const output = outputFormat === "report" ? report : hypothesisRowsToTsv(result.rows);
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
   return makeToolResult({

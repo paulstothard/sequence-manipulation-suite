@@ -1,5 +1,6 @@
-import { streamTextLines } from "./compressed-text-reader.js";
+import { streamTextLineSegments } from "./compressed-text-reader.js";
 import { exportDelimitedTable } from "./table.js";
+import { classifyVcfVariant, genotypeEvidence, normalizeVcfExtractorRegion, vcfRecordEnd } from "./vcf-genotype-table.js";
 import { effectiveToolLimit } from "./tool-limit-policy.js";
 
 export const vcfFilterVariantColumns = [
@@ -18,9 +19,30 @@ export const vcfFilterVariantColumns = [
   { id: "info", label: "Info", type: "string" }
 ];
 
+export const VCF_FILTER_DEFAULTS = Object.freeze({ minQual: 20, maxVariants: 10000, filterStatus: "pass", outputFormat: "filtered-vcf", vcfSourceMode: "paste-upload" });
+export const VCF_FILTER_MAX_VARIANTS = 100000;
+export const VCF_FILTER_LIMITS = Object.freeze({
+  fileBytes: 100 * 1024 * 1024, decodedBytes: 100 * 1024 * 1024, textCharacters: 50_000_000,
+  lineCharacters: 1_000_000, lines: 1_000_000, metadataLines: 50_000, indexedRecords: 200_000,
+  samples: 10_000, sampleComparisons: 10_000_000, outputCharacters: 20_000_000, tableCells: 2_000_000
+});
+
+export function checkVcfFilterLimit(label, amount, limit) {
+  if (amount > limit) {
+    throw new Error(`${label} exceed the fixed VCF Filter limit of ${limit.toLocaleString("en-US")}. Choose a smaller source or region.`);
+  }
+}
+
+export function checkVcfFilterCancelled(context = {}) {
+  context.throwIfCancelled?.();
+  if (context.signal?.aborted) throw new DOMException("VCF filtering cancelled.", "AbortError");
+}
+
+const FIXED_VCF_COLUMNS = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO"];
+
 const OUTPUT_FORMATS = new Set(["filtered-vcf", "variant-table", "report"]);
 const FILTER_STATUSES = new Set(["any", "pass", "non-pass", "named"]);
-const VARIANT_TYPES = new Set(["any", "snv", "mnv", "indel", "insertion", "deletion", "multiallelic", "symbolic"]);
+const VARIANT_TYPES = new Set(["any", "snv", "mnv", "indel", "insertion", "deletion", "multiallelic", "symbolic", "no-alt", "spanning-deletion"]);
 const ID_MODES = new Set(["any", "has-id", "missing-id"]);
 const GENOTYPE_MODES = new Set(["any", "called", "variant", "heterozygous", "homozygous-alt", "missing"]);
 const SITE_GENOTYPE_MODES = new Set(["any", "all-called", "any-missing", "all-hom-ref", "all-reference"]);
@@ -62,27 +84,28 @@ function normalizeChoice(value, allowed, fallback) {
   return allowed.has(value) ? value : fallback;
 }
 
-function normalizePositiveInteger(value, fallback = null) {
-  const number = Number.parseInt(String(value ?? "").trim(), 10);
-  return Number.isFinite(number) && number > 0 ? number : fallback;
-}
-
 function normalizeNumber(value, fallback = null) {
-  if (value === "" || value === null || value === undefined) {
-    return fallback;
-  }
-  const number = Number(String(value).trim());
+  const text = String(value ?? "").trim();
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return fallback;
+  const number = Number(text);
   return Number.isFinite(number) ? number : fallback;
 }
 
-function normalizeRate(value, fallback = null) {
-  const number = normalizeNumber(value, fallback);
-  return number === null ? null : Math.max(0, Math.min(1, number));
+function readThreshold(value, label, { fallback = null, min = 0, max = Infinity, integer = false } = {}) {
+  if (value === undefined) return fallback;
+  if (!String(value ?? "").trim()) return null;
+  const number = normalizeNumber(value);
+  if (number === null || number < min || number > max || (integer && !Number.isSafeInteger(number))) {
+    const range = max === Infinity ? `at least ${min}` : `from ${min} to ${max}`;
+    throw new Error(`${label} must be ${integer ? "a whole number" : "a number"} ${range}.`);
+  }
+  return number;
 }
 
 function normalizeMaxVariants(value) {
-  const number = normalizePositiveInteger(value, 10000);
-  return Math.min(Math.max(number, 1), 100000);
+  return readThreshold(value, "Maximum variants to keep", {
+    fallback: VCF_FILTER_DEFAULTS.maxVariants, min: 1, max: VCF_FILTER_MAX_VARIANTS, integer: true
+  }) ?? VCF_FILTER_DEFAULTS.maxVariants;
 }
 
 function parseList(value) {
@@ -94,12 +117,10 @@ function parseList(value) {
 
 function makeOptions(options = {}) {
   return {
-    chromosome: String(options.chromosome ?? "").trim(),
-    regionStart: normalizePositiveInteger(options.regionStart),
-    regionEnd: normalizePositiveInteger(options.regionEnd),
-    filterStatus: normalizeChoice(options.filterStatus, FILTER_STATUSES, "pass"),
+    ...normalizeVcfFilterRegion(options),
+    filterStatus: normalizeChoice(options.filterStatus, FILTER_STATUSES, VCF_FILTER_DEFAULTS.filterStatus),
     filterNames: new Set(parseList(options.filterNames)),
-    minQual: normalizeNumber(options.minQual, null),
+    minQual: readThreshold(options.minQual, "Minimum QUAL", { fallback: VCF_FILTER_DEFAULTS.minQual }),
     variantType: normalizeChoice(options.variantType, VARIANT_TYPES, "any"),
     idMode: normalizeChoice(options.idMode, ID_MODES, "any"),
     infoFilters: parseInfoFilters(options.infoFilters),
@@ -114,37 +135,50 @@ function makeOptions(options = {}) {
     sampleNames: new Set(parseList(options.sampleNames)),
     genotypeMode: normalizeChoice(options.genotypeMode, GENOTYPE_MODES, "any"),
     siteGenotypeMode: normalizeChoice(options.siteGenotypeMode, SITE_GENOTYPE_MODES, "any"),
-    maxMissingGenotypeRate: normalizeRate(options.maxMissingGenotypeRate, null),
-    minSampleDepth: normalizeNumber(options.minSampleDepth, null),
-    minSampleGq: normalizeNumber(options.minSampleGq, null),
+    maxMissingGenotypeRate: readThreshold(options.maxMissingGenotypeRate, "Maximum missing genotype rate", { max: 1 }),
+    minSampleDepth: readThreshold(options.minSampleDepth, "Minimum sample DP", { integer: true }),
+    minSampleGq: readThreshold(options.minSampleGq, "Minimum sample GQ"),
     maxVariants: effectiveToolLimit(options, "maxVariants", normalizeMaxVariants(options.maxVariants)),
-    outputFormat: normalizeChoice(options.outputFormat, OUTPUT_FORMATS, "filtered-vcf"),
+    outputFormat: normalizeChoice(options.outputFormat, OUTPUT_FORMATS, VCF_FILTER_DEFAULTS.outputFormat),
+    inputSourceLabel: String(options.inputSourceLabel ?? "pasted VCF text"),
     sourceEngineLabel: String(options.sourceEngineLabel ?? "").trim()
   };
+}
+
+export function normalizeVcfFilterRegion(options = {}) {
+  const region = normalizeVcfExtractorRegion(options);
+  if (region.regionStart !== null && region.regionEnd !== null && region.regionStart > region.regionEnd) {
+    throw new Error("Start position cannot exceed end position.");
+  }
+  return region;
 }
 
 function createState(options = {}) {
   const normalized = makeOptions(options);
   const warnings = [];
-  if (
-    normalized.regionStart !== null &&
-    normalized.regionEnd !== null &&
-    normalized.regionStart > normalized.regionEnd
-  ) {
-    warnings.push("Region start is greater than region end; no VCF records will be kept.");
+  const formats = options.materializeFormats ?? [...OUTPUT_FORMATS];
+  if (!Array.isArray(formats) || formats.some((format) => !OUTPUT_FORMATS.has(format))) {
+    throw new Error("Invalid VCF Filter output plan.");
   }
   return {
     options: normalized,
+    infoGroups: groupInfoFilters(normalized.infoFilters),
+    formats: new Set(formats),
     warnings,
     headerLines: [],
+    metadataLines: 0,
+    outputCharacters: 0,
+    sampleComparisons: 0,
+    evaluatedSampleIndexes: [],
     columnHeader: "",
+    sawFileformat: false,
+    expectedFields: 0,
     samples: [],
     outputSampleIndexes: [],
     outputSamples: [],
     missingSampleSelectionNames: [],
     missingGenotypeSampleNames: [],
     consequenceFormats: new Map(),
-    warnedInfoFilters: new Set(),
     keptLines: [],
     rows: [],
     inputVariants: 0,
@@ -161,15 +195,15 @@ function parseInfoFilters(value) {
     .filter(Boolean)
     .map((expression) => {
       const match = expression.match(/^([A-Za-z0-9_.-]+)\s*(<=|>=|!=|==|=|<|>)\s*(.+)$/);
-      if (!match) {
-        return { raw: expression, invalid: true };
+      if (!match || !match[3].trim()) {
+        throw new Error(`Invalid INFO filter expression "${expression}". Use forms like DP>=20 or AF<0.05.`);
       }
-      return {
-        raw: expression,
-        key: match[1],
-        operator: match[2] === "==" ? "=" : match[2],
-        value: match[3].trim().replace(/^"|"$/g, "")
-      };
+      const value = match[3].trim().replace(/^"|"$/g, "");
+      const operator = match[2] === "==" ? "=" : match[2];
+      if (operator !== "=" && operator !== "!=" && normalizeNumber(value) === null) {
+        throw new Error(`INFO filter "${expression}" requires a numeric value.`);
+      }
+      return { raw: expression, key: match[1], operator, value };
     });
 }
 
@@ -208,87 +242,64 @@ function parseInfoHeaderFormat(line) {
   return fields.length > 0 ? { id: idMatch[1], fields } : null;
 }
 
-function compareInfoValue(actualValues, operator, expected) {
-  const values = Array.isArray(actualValues) ? actualValues : [actualValues];
-  return values.some((actual) => {
-    if (actual === true) {
-      return operator === "=" && ["true", "1", ""].includes(String(expected).toLowerCase());
-    }
-    const actualNumber = Number(actual);
-    const expectedNumber = Number(expected);
-    const canCompareNumeric = Number.isFinite(actualNumber) && Number.isFinite(expectedNumber);
-    if (canCompareNumeric) {
-      if (operator === "<") return actualNumber < expectedNumber;
-      if (operator === "<=") return actualNumber <= expectedNumber;
-      if (operator === ">") return actualNumber > expectedNumber;
-      if (operator === ">=") return actualNumber >= expectedNumber;
-      if (operator === "=") return actualNumber === expectedNumber;
-      if (operator === "!=") return actualNumber !== expectedNumber;
-    }
-    const left = String(actual);
-    const right = String(expected);
-    if (operator === "=") return left === right;
-    if (operator === "!=") return left !== right;
-    return false;
-  });
+function compareInfoValue(actual, operator, expected) {
+  if (actual === true) return operator === "=" && ["true", "1", ""].includes(String(expected).toLowerCase());
+  const a = normalizeNumber(actual);
+  const b = normalizeNumber(expected);
+  if (a !== null && b !== null) {
+    if (operator === "<") return a < b;
+    if (operator === "<=") return a <= b;
+    if (operator === ">") return a > b;
+    if (operator === ">=") return a >= b;
+    if (operator === "=") return a === b;
+  }
+  return operator === "=" && String(actual) === expected;
 }
 
-function parseVariantLine(line) {
+function groupInfoFilters(filters) {
+  const groups = new Map();
+  for (const filter of filters) {
+    if (!groups.has(filter.key)) groups.set(filter.key, []);
+    groups.get(filter.key).push(filter);
+  }
+  return groups;
+}
+
+function parseVariantLine(line, expectedFields) {
   const fields = line.split("\t");
-  if (fields.length < 8) {
+  if (fields.length !== expectedFields || fields.some((field) => field === "")) {
     return null;
   }
-  const pos = Number.parseInt(fields[1], 10);
-  if (!Number.isFinite(pos) || pos <= 0) {
+  const pos = /^\d+$/.test(fields[1]) ? Number(fields[1]) : NaN;
+  if (!Number.isSafeInteger(pos) || pos <= 0 || !Number.isSafeInteger(pos + Math.max(1, fields[3].length) - 1)) {
     return null;
   }
   const ref = fields[3] ?? "";
+  const alt = fields[4] ?? ".";
+  const info = fields[7] ?? ".";
   return {
     line,
     fields,
     chrom: fields[0],
     pos,
-    end: pos + Math.max(1, ref.length) - 1,
+    end: vcfRecordEnd({ pos, ref, alt, info }),
     id: fields[2] ?? ".",
     ref,
-    alt: fields[4] ?? ".",
+    alt,
+    alternateCount: fields[4] === "." ? 0 : fields[4].split(",").length,
     qual: fields[5] ?? ".",
     filter: fields[6] ?? ".",
-    info: fields[7] ?? ".",
+    info,
     format: fields[8] ?? "",
     sampleFields: fields.slice(9)
   };
-}
-
-function classifyVariant(record) {
-  const alts = record.alt.split(",").filter(Boolean);
-  if (alts.length > 1) {
-    return "multiallelic";
-  }
-  const alt = alts[0] ?? "";
-  if (alt.startsWith("<") || alt.includes("[") || alt.includes("]")) {
-    return "symbolic";
-  }
-  if (record.ref.length === 1 && alt.length === 1) {
-    return "snv";
-  }
-  if (record.ref.length > 1 && alt.length === record.ref.length) {
-    return "mnv";
-  }
-  if (alt.length > record.ref.length) {
-    return "insertion";
-  }
-  if (alt.length < record.ref.length) {
-    return "deletion";
-  }
-  return "indel";
 }
 
 function variantTypeMatches(record, requestedType) {
   if (requestedType === "any") {
     return true;
   }
-  const type = classifyVariant(record);
+  const type = classifyVcfVariant(record);
   if (requestedType === "indel") {
     return type === "insertion" || type === "deletion" || type === "indel";
   }
@@ -296,9 +307,6 @@ function variantTypeMatches(record, requestedType) {
 }
 
 function recordOverlapsRegion(record, options) {
-  if (options.regionStart !== null && options.regionEnd !== null && options.regionStart > options.regionEnd) {
-    return false;
-  }
   if (options.chromosome && record.chrom !== options.chromosome) {
     return false;
   }
@@ -334,21 +342,18 @@ function idModeMatches(record, idMode) {
   return true;
 }
 
-function infoMatches(record, options, warnings) {
-  if (options.infoFilters.length === 0) {
-    return true;
-  }
+function infoMatches(record, groups) {
+  if (groups.size === 0) return true;
   const info = parseInfo(record.info);
-  for (const filter of options.infoFilters) {
-    if (filter.invalid) {
-      continue;
-    }
-    if (!info.has(filter.key)) {
-      return false;
-    }
-    if (!compareInfoValue(info.get(filter.key), filter.operator, filter.value)) {
-      return false;
-    }
+  for (const [key, filters] of groups) {
+    if (!info.has(key)) return false;
+    const raw = info.get(key);
+    const values = Array.isArray(raw) ? raw.filter((value) => value !== "." && value !== "") : [raw];
+    if (values.length === 0) return false;
+    const exclusions = filters.filter(({ operator }) => operator === "!=");
+    if (exclusions.some(({ value }) => values.some((item) => compareInfoValue(item, "=", value)))) return false;
+    const includes = filters.filter(({ operator }) => operator !== "!=");
+    if (!values.some((item) => includes.every(({ operator, value }) => compareInfoValue(item, operator, value)))) return false;
   }
   return true;
 }
@@ -466,56 +471,16 @@ function parseSample(formatKeys, sampleField) {
   return sample;
 }
 
-function splitGt(gt = "") {
-  return String(gt).split(/[\/|]/).filter(Boolean);
-}
-
-function isMissingGt(gt = "") {
-  return !gt || gt === "." || gt === "./." || gt === ".|." || splitGt(gt).every((allele) => allele === ".");
-}
-
-function isReferenceGt(gt = "") {
-  if (isMissingGt(gt)) {
-    return false;
-  }
-  const alleles = splitGt(gt).filter((allele) => allele !== ".");
-  return alleles.length > 0 && alleles.every((allele) => allele === "0");
-}
-
-function isHomozygousReferenceGt(gt = "") {
-  if (!isReferenceGt(gt)) {
-    return false;
-  }
-  const alleles = splitGt(gt).filter((allele) => allele !== ".");
-  return alleles.length >= 2 && new Set(alleles).size === 1;
-}
-
-function genotypeModeMatches(sample, mode) {
-  if (mode === "any") {
-    return true;
-  }
-  const gt = sample.GT ?? "";
-  const alleles = splitGt(gt).filter((allele) => allele !== ".");
-  const missing = isMissingGt(gt);
-  if (mode === "missing") {
-    return missing;
-  }
-  if (missing) {
-    return false;
-  }
-  if (mode === "called") {
-    return true;
-  }
-  const hasAlt = alleles.some((allele) => allele !== "0");
-  if (mode === "variant") {
-    return hasAlt;
-  }
-  if (mode === "heterozygous") {
-    return hasAlt && new Set(alleles).size > 1;
-  }
-  if (mode === "homozygous-alt") {
-    return alleles.length > 0 && new Set(alleles).size === 1 && alleles[0] !== "0";
-  }
+function genotypeModeMatches(evidence, mode) {
+  if (mode === "any") return true;
+  const { missing, alleles } = evidence;
+  if (mode === "missing") return missing;
+  if (mode === "variant") return alleles.some((allele) => allele > 0);
+  if (missing) return false;
+  if (mode === "called") return true;
+  const distinct = new Set(alleles);
+  if (mode === "heterozygous") return distinct.size > 1;
+  if (mode === "homozygous-alt") return alleles.length >= 2 && distinct.size === 1 && alleles[0] > 0;
   return true;
 }
 
@@ -539,16 +504,17 @@ function sampleCriteriaMatch(record, state) {
   if (candidateIndexes.length === 0) {
     return { matches: false, matchingSamples: "" };
   }
-  const siteStats = genotypeSiteStats(record, formatKeys, candidateIndexes);
+  const siteStats = genotypeSiteStats(record, formatKeys, candidateIndexes, state);
   if (!siteGenotypeMatches(siteStats, options)) {
     return { matches: false, matchingSamples: "" };
   }
+  chargeSampleComparisons(state, candidateIndexes.length);
   const matchingSamples = [];
   for (const index of candidateIndexes) {
     const sampleField = record.sampleFields[index];
     const sampleName = samples[index] ?? `sample_${index + 1}`;
     const sample = parseSample(formatKeys, sampleField);
-    if (!genotypeModeMatches(sample, options.genotypeMode)) {
+    if (!genotypeModeMatches(genotypeEvidence(sample.GT, record.alternateCount), options.genotypeMode)) {
       continue;
     }
     const dp = normalizeNumber(sample.DP, null);
@@ -565,33 +531,31 @@ function sampleCriteriaMatch(record, state) {
 }
 
 function getGenotypeSampleIndexes(state) {
-  const sourceIndexes = state.outputSampleIndexes.length > 0
-    ? state.outputSampleIndexes
-    : state.samples.map((_, index) => index);
-  if (state.options.sampleNames.size === 0) {
-    return sourceIndexes;
-  }
-  return sourceIndexes.filter((index) => state.options.sampleNames.has(state.samples[index]));
+  return state.evaluatedSampleIndexes;
 }
 
-function genotypeSiteStats(record, formatKeys, sampleIndexes) {
+function chargeSampleComparisons(state, count) {
+  state.sampleComparisons += count;
+  checkVcfFilterLimit("Evaluated sample comparisons", state.sampleComparisons, VCF_FILTER_LIMITS.sampleComparisons);
+}
+
+function genotypeSiteStats(record, formatKeys, sampleIndexes, state) {
+  chargeSampleComparisons(state, sampleIndexes.length);
   let missing = 0;
   let called = 0;
   let reference = 0;
   let homRef = 0;
   for (const index of sampleIndexes) {
     const sample = parseSample(formatKeys, record.sampleFields[index]);
-    const gt = sample.GT ?? "";
-    if (isMissingGt(gt)) {
+    const { missing: incomplete, alleles } = genotypeEvidence(sample.GT, record.alternateCount);
+    if (incomplete) {
       missing += 1;
       continue;
     }
     called += 1;
-    if (isReferenceGt(gt)) {
+    if (alleles.every((allele) => allele === 0)) {
       reference += 1;
-    }
-    if (isHomozygousReferenceGt(gt)) {
-      homRef += 1;
+      if (alleles.length >= 2) homRef += 1;
     }
   }
   return {
@@ -634,8 +598,8 @@ function missingGenotypeRate(record, state) {
   if (indexes.length === 0) {
     return "";
   }
-  const stats = genotypeSiteStats(record, record.format.split(":"), indexes);
-  return stats.missingRate === null ? "" : Number(stats.missingRate.toFixed(4));
+  const stats = genotypeSiteStats(record, record.format.split(":"), indexes, state);
+  return stats.missingRate ?? "";
 }
 
 function configureOutputSamples(state) {
@@ -651,6 +615,8 @@ function configureOutputSamples(state) {
     state.outputSampleIndexes = allIndexes.filter((index) => !sampleSelectionNames.has(state.samples[index]));
     state.outputSamples = state.outputSampleIndexes.map((index) => state.samples[index]);
   }
+  state.evaluatedSampleIndexes = state.options.sampleNames.size === 0 ? state.outputSampleIndexes
+    : state.outputSampleIndexes.filter((index) => state.options.sampleNames.has(state.samples[index]));
   state.missingSampleSelectionNames = [...sampleSelectionNames].filter((sample) => !state.samples.includes(sample));
   state.missingGenotypeSampleNames = [...state.options.sampleNames].filter((sample) => !state.samples.includes(sample));
 }
@@ -679,7 +645,7 @@ function projectedRecordLine(record, state) {
 }
 
 function recordPasses(record, state) {
-  const { options, warnings } = state;
+  const { options } = state;
   if (!recordOverlapsRegion(record, options)) return { passes: false, matchingSamples: "" };
   if (!filterStatusMatches(record, options)) return { passes: false, matchingSamples: "" };
   if (options.minQual !== null) {
@@ -688,11 +654,16 @@ function recordPasses(record, state) {
   }
   if (!variantTypeMatches(record, options.variantType)) return { passes: false, matchingSamples: "" };
   if (!idModeMatches(record, options.idMode)) return { passes: false, matchingSamples: "" };
-  if (!infoMatches(record, options, warnings)) return { passes: false, matchingSamples: "" };
+  if (!infoMatches(record, state.infoGroups)) return { passes: false, matchingSamples: "" };
   const consequenceMatch = consequenceMatches(record, state);
   if (!consequenceMatch.matches) return { passes: false, matchingSamples: "" };
   const sampleMatch = sampleCriteriaMatch(record, state);
   return { passes: sampleMatch.matches, matchingSamples: sampleMatch.matchingSamples, consequence: consequenceMatch.summary };
+}
+
+function addOutputCharacters(state, additional) {
+  state.outputCharacters += additional;
+  checkVcfFilterLimit("Materialized VCF Filter output characters", state.outputCharacters, VCF_FILTER_LIMITS.outputCharacters);
 }
 
 function addKeptRecord(record, result, state) {
@@ -701,8 +672,14 @@ function addKeptRecord(record, result, state) {
     return;
   }
   state.keptVariants += 1;
-  state.keptLines.push(projectedRecordLine(record, state));
-  state.rows.push({
+  if (state.formats.has("filtered-vcf")) {
+    const line = projectedRecordLine(record, state);
+    addOutputCharacters(state, line.length + 1);
+    state.keptLines.push(line);
+  }
+  if (!state.formats.has("variant-table")) return;
+  checkVcfFilterLimit("VCF table cells", (state.rows.length + 1) * vcfFilterVariantColumns.length, VCF_FILTER_LIMITS.tableCells);
+  const tableRow = {
     chrom: record.chrom,
     pos: record.pos,
     end: record.end,
@@ -711,37 +688,58 @@ function addKeptRecord(record, result, state) {
     alt: record.alt,
     qual: record.qual,
     filter: record.filter,
-    variant_type: classifyVariant(record),
+    variant_type: classifyVcfVariant(record),
     missing_genotype_rate: missingGenotypeRate(record, state),
     consequence: result.consequence ?? "",
     matching_samples: result.matchingSamples ?? "",
     info: record.info
-  });
+  };
+  const tableRowText = Object.values(tableRow).reduce((total, value) => {
+    const text = String(value ?? "");
+    return total + (text.includes('"') ? text.length + (text.match(/"/g)?.length ?? 0) + 2 : text.length) + 1;
+  }, 0);
+  addOutputCharacters(state, tableRowText);
+  state.rows.push(tableRow);
 }
 
 function processVcfLine(line, state) {
   if (!line) {
     return;
   }
+  if (!state.sawFileformat) {
+    if (!/^##fileformat=VCFv4\.\d+$/.test(line)) throw new Error("VCF must begin with a ##fileformat=VCFv4.x line.");
+    state.sawFileformat = true;
+  }
   if (line.startsWith("##")) {
-    state.headerLines.push(line);
-    const infoFormat = parseInfoHeaderFormat(line);
-    if (infoFormat) {
-      state.consequenceFormats.set(infoFormat.id, infoFormat.fields);
+    if (state.columnHeader) throw new Error("VCF metadata lines must precede the #CHROM header.");
+    checkVcfFilterLimit("VCF metadata lines", ++state.metadataLines, VCF_FILTER_LIMITS.metadataLines);
+    if (state.formats.has("filtered-vcf")) {
+      addOutputCharacters(state, line.length + 1);
+      state.headerLines.push(line);
     }
+    const infoFormat = parseInfoHeaderFormat(line);
+    if (infoFormat) state.consequenceFormats.set(infoFormat.id, infoFormat.fields);
     return;
   }
   if (line.startsWith("#CHROM")) {
+    const header = line.split("\t");
+    if (state.columnHeader || !FIXED_VCF_COLUMNS.every((name, i) => header[i] === name)
+      || (header.length > 8 && (header[8] !== "FORMAT" || header.length < 10))) {
+      throw new Error("VCF needs one valid #CHROM header with the fixed columns and FORMAT before any samples.");
+    }
+    checkVcfFilterLimit("VCF header samples", Math.max(0, header.length - 9), VCF_FILTER_LIMITS.samples);
+    state.samples = header.slice(9);
+    if (state.samples.some((name) => !name.trim()) || new Set(state.samples).size !== state.samples.length) {
+      throw new Error("VCF #CHROM header contains an empty or duplicate sample name.");
+    }
     state.columnHeader = line;
-    state.samples = line.split("\t").slice(9);
+    state.expectedFields = header.length;
     configureOutputSamples(state);
+    if (state.formats.has("filtered-vcf")) addOutputCharacters(state, projectedColumnHeader(state).length + 1);
     return;
   }
-  if (line.startsWith("#")) {
-    state.headerLines.push(line);
-    return;
-  }
-  const record = parseVariantLine(line);
+  if (!state.columnHeader) throw new Error("VCF #CHROM header must precede variant data.");
+  const record = parseVariantLine(line, state.expectedFields);
   if (!record) {
     state.malformedLines += 1;
     return;
@@ -779,9 +777,34 @@ function filterDescription(options) {
   ].filter(Boolean);
 }
 
+const VCF_FILTER_METHOD_NOTES = [
+  "Region overlap is 1-based inclusive. It includes the REF span and a valid INFO/END, but not a breakend mate's locus.",
+  "Filters keep or omit entire records. Consequence predicates must match one annotation, and genotype predicates use the evaluated output sample set. A partial GT counts as missing; any known alternate allele can still meet the alternate-evidence rule.",
+  "Missing-genotype rate is the fraction of evaluated samples with an absent, incomplete or invalid GT. Sample projection does not recalculate INFO."
+];
+
+function completedFilterOptions(options) {
+  const active = {
+    ...options, maxVariants: Number.isFinite(options.maxVariants) ? options.maxVariants : "disabled",
+    minQual: options.minQual ?? "disabled",
+    filterNames: options.filterStatus === "named" ? [...options.filterNames] : "",
+    infoFilters: options.infoFilters.map(({ raw }) => raw).join("; "),
+    sampleSelectionNames: options.sampleSelectionMode === "all" ? "" : [...options.sampleSelectionNames],
+    sampleNames: [...options.sampleNames]
+  };
+  delete active.sourceEngineLabel;
+  delete active.inputSourceLabel;
+  if (!consequenceFiltersAreActive(options)) {
+    delete active.consequenceField;
+    delete active.consequenceImpact;
+  }
+  return Object.fromEntries(Object.entries(active).filter(([, value]) =>
+    value !== "" && value !== null && !(Array.isArray(value) && value.length === 0)));
+}
+
 function finalizeState(state) {
   if (!state.columnHeader) {
-    state.warnings.push("No #CHROM header line was found; filtered VCF output may be incomplete.");
+    throw new Error("No #CHROM header line was found in the VCF.");
   }
   if (state.malformedLines > 0) {
     state.warnings.push(`Skipped ${state.malformedLines.toLocaleString()} malformed VCF data line(s).`);
@@ -795,30 +818,36 @@ function finalizeState(state) {
   if (state.missingGenotypeSampleNames.length > 0) {
     state.warnings.push(`Genotype filter sample name(s) not found in the VCF header: ${state.missingGenotypeSampleNames.slice(0, 6).join(", ")}.`);
   }
-  for (const filter of state.options.infoFilters) {
-    if (filter.invalid) {
-      state.warnings.push(`Ignored invalid INFO filter expression "${filter.raw}". Use forms like DP>=20 or AF<0.05.`);
-    }
+  const infoProjectionWarning = "Sample columns were removed. INFO annotations are unchanged (including input-population AC, AN and AF if present).";
+  if (state.outputSamples.length < state.samples.length) {
+    state.warnings.push(infoProjectionWarning);
   }
-  const filteredVcf = [
+  const filteredVcf = state.formats.has("filtered-vcf") ? [
     ...state.headerLines,
     projectedColumnHeader(state),
     ...state.keptLines
-  ].filter(Boolean).join("\n");
-  const table = exportDelimitedTable(vcfFilterVariantColumns, state.rows, "\t");
-  const report = [
+  ].filter(Boolean).join("\n") + "\n" : "";
+  const table = state.formats.has("variant-table") ? exportDelimitedTable(vcfFilterVariantColumns.map((column) => ({ ...column, label: column.id })), state.rows, "\t") : "";
+  const report = state.formats.has("report") ? [
     "VCF filter",
     "",
+    `Input source: ${state.options.inputSourceLabel}`,
     `Input variant records: ${state.inputVariants}`,
+    `Malformed VCF data lines skipped: ${state.malformedLines}`,
     `Kept variant records: ${state.keptVariants}`,
     `Removed variant records: ${Math.max(0, state.inputVariants - state.keptVariants - state.omittedAfterLimit)}`,
     `Matching variants omitted by limit: ${state.omittedAfterLimit}`,
-    `Samples in header: ${state.samples.length}`,
+    `Samples in input header: ${state.samples.length}`,
+    `Output samples: ${state.outputSamples.length}`,
+    `Evaluated genotype samples: ${getGenotypeSampleIndexes(state).length}`,
+    state.outputSamples.length < state.samples.length ? infoProjectionWarning : "",
     state.options.sourceEngineLabel ? `Indexed source reader: ${state.options.sourceEngineLabel}` : "",
     "",
     "Filters:",
-    ...filterDescription(state.options).map((line) => `- ${line}`)
-  ].filter((line) => line !== "").join("\n");
+    ...filterDescription(state.options).map((line) => `- ${line}`),
+    ...VCF_FILTER_METHOD_NOTES
+  ].filter((line) => line !== "").join("\n") : "";
+  checkVcfFilterLimit("Materialized VCF Filter output characters", filteredVcf.length + table.length + report.length, VCF_FILTER_LIMITS.outputCharacters);
   return {
     filteredVcf,
     table,
@@ -827,33 +856,66 @@ function finalizeState(state) {
     warnings: [...new Set(state.warnings)],
     inputVariants: state.inputVariants,
     keptVariants: state.keptVariants,
-    outputFormat: state.options.outputFormat
+    outputFormat: state.options.outputFormat,
+    optionsUsed: completedFilterOptions(state.options),
+    notes: VCF_FILTER_METHOD_NOTES
   };
 }
 
 export function filterVcfText(input, options = {}, context = {}) {
+  checkVcfFilterCancelled(context);
   const state = createState(options);
-  const lines = String(input ?? "").replace(/\r\n?/g, "\n").split("\n");
-  for (const [index, line] of lines.entries()) {
-    if (index % 1000 === 0) {
-      context.throwIfCancelled?.();
-    }
-    processVcfLine(line, state);
+  const source = String(input ?? "");
+  checkVcfFilterLimit("Decoded VCF characters", source.length, VCF_FILTER_LIMITS.textCharacters);
+  let start = 0;
+  let lineIndex = 0;
+  function accept(lineEnd) {
+    checkVcfFilterLimit("VCF lines", ++lineIndex, VCF_FILTER_LIMITS.lines);
+    checkVcfFilterLimit("Characters per VCF line", lineEnd - start, VCF_FILTER_LIMITS.lineCharacters);
+    if (lineIndex % 1000 === 0) checkVcfFilterCancelled(context);
+    processVcfLine(source.slice(start, lineEnd), state);
   }
+  for (const newline of source.matchAll(/\r\n?|\n/g)) {
+    accept(newline.index);
+    start = newline.index + newline[0].length;
+  }
+  if (start < source.length) accept(source.length);
+  checkVcfFilterCancelled(context);
   return finalizeState(state);
 }
 
+async function* boundedChunks(chunks, context) {
+  let characters = 0;
+  for await (const chunk of chunks) {
+    const text = String(chunk ?? "");
+    checkVcfFilterLimit("Decoded VCF characters", characters += text.length, VCF_FILTER_LIMITS.textCharacters);
+    for (let offset = 0; offset < text.length; offset += 65_536) {
+      checkVcfFilterCancelled(context);
+      if (offset > 0) await context.yieldIfNeeded?.();
+      yield text.slice(offset, offset + 65_536);
+    }
+  }
+}
+
 export async function filterVcfChunks(chunks, options = {}, context = {}) {
+  checkVcfFilterCancelled(context);
   const state = createState(options);
   let index = 0;
-  for await (const line of streamTextLines(chunks)) {
+  for await (const { text, endOfLine } of streamTextLineSegments(boundedChunks(chunks, context), {
+    maxSegmentCharacters: VCF_FILTER_LIMITS.lineCharacters + 1,
+    signal: context.signal
+  })) {
+    if (!endOfLine) checkVcfFilterLimit("Characters per VCF line", text.length, VCF_FILTER_LIMITS.lineCharacters);
+    checkVcfFilterLimit("VCF lines", index + 1, VCF_FILTER_LIMITS.lines);
     if (index % 1000 === 0) {
-      context.throwIfCancelled?.();
+      checkVcfFilterCancelled(context);
       context.reportProgress?.({ phase: "filtering-vcf", linesProcessed: index });
       await context.yieldIfNeeded?.();
+      checkVcfFilterCancelled(context);
     }
-    processVcfLine(line, state);
+    processVcfLine(text, state);
     index += 1;
   }
+  checkVcfFilterCancelled(context);
   return finalizeState(state);
 }

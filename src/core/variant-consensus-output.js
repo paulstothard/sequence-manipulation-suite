@@ -1,6 +1,7 @@
 import { isolateSvgStyles } from "./svg-style-scope.js";
 import '../vendor/d3/d3.min.js';
 import { checkpoint } from './variant-consensus.js';
+import {CONSENSUS_LIMITS} from './variant-consensus-options.js';
 import { makeDnaViewerData } from './dna-viewer-data.js';
 import {
   makePublicationPlotStyle,
@@ -8,7 +9,7 @@ import {
   publicationSvgAttributes,
   SMS3_PLOT_THEME
 } from './publication-plot-style.js';
-export const CONSENSUS_TABLE_CHARACTERS = 20_000_000;
+export const CONSENSUS_TABLE_CHARACTERS = CONSENSUS_LIMITS.tableCharacters;
 export const CONSENSUS_VIEWER_MAX_RECORDS = 12;
 // Count the shared TSV encoder's output before allocating a potentially huge export.
 export async function checkConsensusTableSize(columns, rows, context = {}, maxCharacters = CONSENSUS_TABLE_CHARACTERS) {
@@ -86,7 +87,14 @@ function mappedSiteInterval(site, index) {
     const changed=index.changedByLine.get(site.sourceLine);
     if(changed) return [changed.output_start0,changed.output_end0];
   }
-  const start=mapReferenceBoundary(index,site.referenceStart0,false),end=mapReferenceBoundary(index,site.referenceEnd0,true);
+  // Retained calls may straddle a crop even though their selected allele makes
+  // no edit. Preserve their original VCF facts, mapping only the visible span.
+  const first=index.referenceRows[0],last=index.referenceRows.at(-1);
+  if(!first||!last) return null;
+  const visibleStart=Math.max(site.referenceStart0,first.reference_start0);
+  const visibleEnd=Math.min(site.referenceEnd0,last.reference_end0);
+  if(visibleEnd<=visibleStart) return null;
+  const start=mapReferenceBoundary(index,visibleStart,false),end=mapReferenceBoundary(index,visibleEnd,true);
   return start===null||end===null?null:[Math.min(start,end),Math.max(start,end)];
 }
 export function makeConsensusViewerData(a) {
@@ -94,7 +102,7 @@ export function makeConsensusViewerData(a) {
   if(a.outputs.some(output=>!output.sequence.length)) throw new Error('Linear consensus viewer cannot display an empty consensus sequence. Choose FASTA or a table output for a fully deleted region.');
   const records=a.outputs.map((output,index)=>{
     const rows=a.coordinates.filter(row=>row.sequence_id===output.title),coordinatesByPosition=coordinateIndex(rows);
-    const sites=a.viewerSites.filter(site=>site.sequence_id===output.title||(site.status==='skipped'&&site.chrom===output.chrom&&site.pos>=output.start&&site.pos<=output.end));
+    const sites=a.viewerSites.filter(site=>site.sequence_id===output.title||(site.status==='skipped'&&site.chrom===output.chrom&&site.pos+site.ref.length-1>=output.start&&site.pos<=output.end));
     const items=sites.map(site=>{
       const interval=mappedSiteInterval(site,coordinatesByPosition);
       if(!interval) throw new Error(`${site.chrom}:${site.pos}: could not place the variant site on consensus coordinates. Choose the coordinate-map table to inspect this region.`);
@@ -102,6 +110,7 @@ export function makeConsensusViewerData(a) {
       const deletion=end0===start0;
       const anchor=deletion?Math.max(1,Math.min(output.length,start0<output.length?start0+1:start0)):null;
       const type=variantType(site), selected=site.status==='skipped'?site.alt:site.selectedAlt;
+      const clipped=site.referenceStart0<output.start-1||site.referenceEnd0>output.end;
       return {
         start:deletion?anchor:start0+1,
         end:deletion?anchor:end0,
@@ -116,11 +125,12 @@ export function makeConsensusViewerData(a) {
         sampleGenotypes:`${site.sample}=${site.gt}`,
         sample:site.sample,
         status:site.status,
-        note:site.reason||undefined,
+        note:[site.reason,clipped?'VCF span clipped to the selected reference region.':''].filter(Boolean).join(' ')||undefined,
         details:{
           'Allele path':site.path,
           'Phase set':site.phase_set,
           'VCF ALT field':site.alt,
+          ...(clipped?{'Visible reference span':`${site.chrom}:${Math.max(site.referenceStart0+1,output.start)}-${Math.min(site.referenceEnd0,output.end)}`}:{ }),
           'Consensus coordinates':deletion?`deletion boundary at output offset ${start0}`:`${start0+1}-${end0}`,
           ...(deletion?{'Display marker':'Nearest retained consensus base; the deleted interval has zero output length.'}:{})
         }
@@ -136,7 +146,7 @@ export function renderConsensusMap(...args) {
 
 function renderConsensusMapUnscoped(a) {
   if(a.outputs.length>12||a.audit.length>240) throw new Error('Variant map supports up to 12 sequences and 240 audit rows. Narrow the region or choose a table/FASTA output.');
-  const rowsByOutput=a.outputs.map(o=>a.audit.filter(r=>r.sequence_id===o.title || (r.status==='skipped'&&r.chrom===o.chrom&&r.pos>=o.start&&r.pos<=o.end)));
+  const rowsByOutput=a.outputs.map(o=>a.audit.filter(r=>r.sequence_id===o.title || (r.status==='skipped'&&r.chrom===o.chrom&&r.pos+r.ref.length-1>=o.start&&r.pos<=o.end)));
   const shownStatuses=new Set(rowsByOutput.flat().map(row=>row.status));
   const legend=Object.entries(SITE_STYLES).filter(([status])=>shownStatuses.has(status));
   const legendRows=Math.max(1,Math.ceil(legend.length/3));

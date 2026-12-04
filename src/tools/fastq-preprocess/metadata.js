@@ -1,11 +1,13 @@
-import { fastqPreprocessSummaryColumns } from "../../core/fastq-preprocess.js";
+import { FASTQ_TRIM_Q30_GOOD_PERCENT, fastqPreprocessInterpretation, fastqPreprocessSummaryColumns, defaultFastqPreprocessOptions, fastqPreprocessOptionBounds } from "../../core/fastq-preprocess.js";
+import { FASTQ_SUMMARY_HARD_LIMITS } from "../../core/fastq-summary.js";
 
 export const fastqPreprocessMetadata = {
   id: "fastq-preprocess",
   name: "FASTQ Quality Trimmer",
   category: "High-Throughput Sequencing",
   tags: ["DNA", "FASTQ", "cleaning"],
-  summary: "Trim low-quality FASTQ read tails and filter reads by quality, length, and N content.",
+  summary: "Trim Phred+33 FASTQ read tails and filter A/C/G/T/N DNA reads by quality, length and N count.",
+  whenToUse: "Prepare single-end or matching paired FASTQ reads for downstream analysis with explicit quality and length filters.",
   inputType: "Single-end FASTQ text/file or paired FASTQ files",
   outputType: "Trimmed FASTQ, paired FASTQ, summary table, or trimming report",
   runtime: {
@@ -17,6 +19,7 @@ export const fastqPreprocessMetadata = {
     directFileOption: "fastqInputFile"
   },
   workflow: {
+    requestedOutputStreamsOption: "requestedFastqPreprocessOutputs",
     inputs: [{ id: "input", kind: "text", mediaType: "text/plain" }],
     outputs: [
       { id: "primary", kind: "text", mediaType: "text/plain" },
@@ -24,8 +27,8 @@ export const fastqPreprocessMetadata = {
       { id: "read1Fastq", outputFormat: "read1-fastq", kind: "text", mediaType: "text/x-fastq", label: "Trimmed R1 reads" },
       { id: "read2Fastq", outputFormat: "read2-fastq", kind: "text", mediaType: "text/x-fastq", label: "Trimmed R2 reads" },
       { id: "interleavedFastq", outputFormat: "interleaved-fastq", kind: "text", mediaType: "text/x-fastq", label: "Interleaved trimmed read pairs" },
-      { id: "table", kind: "table", schema: "fastq-preprocess-summary", columns: fastqPreprocessSummaryColumns, label: "Summary table" },
-      { id: "report", kind: "text", mediaType: "text/plain", label: "Summary report" },
+      { id: "table", outputFormat: "table", kind: "table", schema: "fastq-preprocess-summary", columns: fastqPreprocessSummaryColumns, label: "Summary table" },
+      { id: "report", outputFormat: "report", kind: "text", mediaType: "text/plain", label: "Summary report" },
       { id: "warnings", kind: "warnings" }
     ]
   },
@@ -44,12 +47,12 @@ export const fastqPreprocessMetadata = {
           placement: "input",
           presentation: "tabs",
           label: "Read layout",
-          defaultValue: "single",
+          defaultValue: defaultFastqPreprocessOptions.readLayout,
           choices: [
             { value: "single", label: "Single-end" },
             { value: "paired", label: "Paired-end" }
           ],
-          help: "Paired-end mode trims matching R1/R2 FASTQ files together and keeps mate outputs separate."
+          help: "Paired-end mode requires matching names/order and equal record counts. A failing mate discards the whole pair; no orphan reads are exported."
         }
       ]
     },
@@ -107,42 +110,43 @@ IIIIIIIIIIIIIIIIIIIIIIIIIIII!!!!`,
           id: "qualityCutoff",
           type: "number",
           label: "Quality cutoff",
-          defaultValue: 20,
-          min: 2,
-          max: 40,
-          help: "Bases below this Phred quality are treated as low quality. Tail trimming removes low-quality bases from the 3' end."
+          defaultValue: defaultFastqPreprocessOptions.qualityCutoff,
+          min: fastqPreprocessOptionBounds.qualityCutoff[0],
+          max: fastqPreprocessOptionBounds.qualityCutoff[1],
+          help: "Phred+33 bases below this score count as low quality. Tail trimming requires Q2–30; filtering with tail trimming off supports Q2–40."
         },
         {
           id: "maxLowQualityPercent",
           type: "number",
           label: "Maximum low-quality bases %",
-          defaultValue: 40,
-          min: 0,
-          max: 100,
+          defaultValue: defaultFastqPreprocessOptions.maxLowQualityPercent,
+          min: fastqPreprocessOptionBounds.maxLowQualityPercent[0],
+          max: fastqPreprocessOptionBounds.maxLowQualityPercent[1],
           step: 1,
-          help: "Discard reads when more than this percentage of retained bases are below the quality cutoff."
+          help: "Whole percent. Discard reads when more than this percentage of retained bases are below the quality cutoff."
         },
         {
           id: "minimumLength",
           type: "number",
           label: "Minimum retained length",
-          defaultValue: 30,
-          min: 1,
-          max: 10000
+          defaultValue: defaultFastqPreprocessOptions.minimumLength,
+          min: fastqPreprocessOptionBounds.minimumLength[0],
+          max: fastqPreprocessOptionBounds.minimumLength[1]
         },
         {
           id: "maximumNCount",
           type: "number",
           label: "Maximum N bases per read",
-          defaultValue: 5,
-          min: 0,
-          max: 1000
+          defaultValue: defaultFastqPreprocessOptions.maximumNCount,
+          min: fastqPreprocessOptionBounds.maximumNCount[0],
+          max: fastqPreprocessOptionBounds.maximumNCount[1]
         },
         {
           id: "trimTailLowQuality",
           type: "checkbox",
           label: "Trim low-quality read tails",
-          defaultValue: true
+          help: fastqPreprocessInterpretation.tailMethod,
+          defaultValue: defaultFastqPreprocessOptions.trimTailLowQuality
         }
       ]
     },
@@ -155,7 +159,7 @@ IIIIIIIIIIIIIIIIIIIIIIIIIIII!!!!`,
           type: "radio",
           label: "Output format",
           dependsOn: "readLayout",
-          defaultValue: "fastq",
+          defaultValue: defaultFastqPreprocessOptions.outputFormat,
           choices: [
             { showcase: false, value: "fastq", label: "Trimmed FASTQ", dependsOnValue: "single" },
             { showcase: false, value: "interleaved-fastq", label: "Interleaved paired FASTQ", dependsOnValue: "paired" },
@@ -178,33 +182,36 @@ IIIIIIIIIIIIIIIIIIIIIIIIIIII!!!!`,
           id: "maxReads",
           type: "number",
           label: "Maximum reads",
-          defaultValue: 100000,
-          min: 1,
-          max: 10000000
+          help: "Reject inputs exceeding this total number of individual reads across both mates.",
+          defaultValue: defaultFastqPreprocessOptions.maxReads,
+          min: fastqPreprocessOptionBounds.maxReads[0],
+          max: fastqPreprocessOptionBounds.maxReads[1]
         },
         {
           id: "maxInputBases",
           type: "number",
           label: "Maximum input bases",
-          defaultValue: 100000000,
-          min: 100,
-          max: 2000000000
+          help: "Reject inputs exceeding this total number of sequence bases across both mates.",
+          defaultValue: defaultFastqPreprocessOptions.maxInputBases,
+          min: fastqPreprocessOptionBounds.maxInputBases[0],
+          max: fastqPreprocessOptionBounds.maxInputBases[1]
         },
         {
           id: "maxInputBytes",
           type: "number",
-          label: "Maximum uploaded file bytes",
-          defaultValue: 200000000,
-          min: 100,
-          max: 4000000000,
-          help: "Rejects larger local files before starting a worker run. Use command-line tools for larger FASTQ preprocessing jobs."
-        }
+          label: "Maximum source bytes",
+          defaultValue: defaultFastqPreprocessOptions.maxInputBytes,
+          min: fastqPreprocessOptionBounds.maxInputBytes[0],
+          max: fastqPreprocessOptionBounds.maxInputBytes[1],
+          help: "Reject each pasted or uploaded source above this byte limit, including decompressed FASTQ bytes. Use command-line tools for larger jobs."
+        },
+        { id: "fastqRecordBounds", type: "note", text: `Fixed record bounds: each line at most ${FASTQ_SUMMARY_HARD_LIMITS.maxReadLength.toLocaleString()} characters; title/separator at most ${FASTQ_SUMMARY_HARD_LIMITS.maxTitleCharacters.toLocaleString()}. Unwrapped four-line FASTQ is required.` }
       ]
     },
     {
       id: "methodsAndCitations",
       type: "note",
-      text: "Uses local fastp quality trimming and filtering. Adapter trimming is not enabled in this tool."
+      text: `Phred+33, unwrapped A/C/G/T/N DNA FASTQ. Sequence case is normalized. ${fastqPreprocessInterpretation.preprocessingScope} Q30 table flags are heuristic: good at ≥${FASTQ_TRIM_Q30_GOOD_PERCENT}%, review below.`
     }
   ]
 };

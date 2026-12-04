@@ -1,7 +1,9 @@
+import { genomeFigureChoiceTitles, genomeFigureLegendOmission, genomeFigureLegendCollides } from './genome-figure-presentation.js';
 import { isolateSvgElementStyles } from "../core/svg-style-scope.js";
 import { setUiText } from './set-ui-text.js';
 import { preserveRenderHeight } from "./preserve-render-height.js";
 import { createEditorSession } from './editor-session.js';
+import { createControlHelp } from './control-help.js';
 import {
   addTimestampToFilename,
   makeSafeFileStem
@@ -638,7 +640,7 @@ function circularContigArcs(record) {
 
 function circularAngleFor(record, position, { endEdge = false } = {}) {
   const arcs = circularContigArcs(record);
-  if (!arcs.length) return angleFor(position, record.length);
+  if (!arcs.length) return angleFor(endEdge ? position + 1 : position, record.length);
   const arc = arcs.find((item) => position >= item.start && position <= item.end)
     ?? (position < arcs[0].start ? arcs[0] : arcs.at(-1));
   const relative = Math.max(0, Math.min(arc.length, position - arc.start + (endEdge ? 1 : 0)));
@@ -652,13 +654,24 @@ function point(cx, cy, radius, angle) {
   };
 }
 
+// SVG treats an arc with identical endpoints as empty. Split a full turn at
+// its midpoint so a one-window plot or whole-record feature remains visible.
+function arcCommands(cx, cy, radius, startAngle, endAngle, sweep) {
+  const span = Math.abs(endAngle - startAngle);
+  const end = point(cx, cy, radius, endAngle);
+  const command = (p, large) => `A ${radius} ${radius} 0 ${large} ${sweep} ${p.x.toFixed(2)} ${p.y.toFixed(2)}`;
+  if (span >= TAU - 1e-12) {
+    const middle = point(cx, cy, radius, (startAngle + endAngle) / 2);
+    return `${command(middle, 0)} ${command(end, 0)}`;
+  }
+  return command(end, span > Math.PI ? 1 : 0);
+}
+
 function polarPath(cx, cy, radius, startAngle, endAngle) {
   let adjustedEnd = endAngle;
   while (adjustedEnd < startAngle) adjustedEnd += TAU;
   const start = point(cx, cy, radius, startAngle);
-  const end = point(cx, cy, radius, adjustedEnd);
-  const largeArc = adjustedEnd - startAngle > Math.PI ? 1 : 0;
-  return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} A ${radius} ${radius} 0 ${largeArc} 1 ${end.x.toFixed(2)} ${end.y.toFixed(2)}`;
+  return `M ${start.x.toFixed(2)} ${start.y.toFixed(2)} ${arcCommands(cx, cy, radius, startAngle, adjustedEnd, 1)}`;
 }
 
 function shortArcPath(cx, cy, radius, startAngle, endAngle, sweep = 1) {
@@ -670,16 +683,13 @@ function shortArcPath(cx, cy, radius, startAngle, endAngle, sweep = 1) {
 function annularPath(cx, cy, outerRadius, innerRadius, startAngle, endAngle) {
   let adjustedEnd = endAngle;
   while (adjustedEnd < startAngle) adjustedEnd += TAU;
-  const largeArc = adjustedEnd - startAngle > Math.PI ? 1 : 0;
   const p1 = point(cx, cy, outerRadius, startAngle);
-  const p2 = point(cx, cy, outerRadius, adjustedEnd);
   const p3 = point(cx, cy, innerRadius, adjustedEnd);
-  const p4 = point(cx, cy, innerRadius, startAngle);
   return [
     `M ${p1.x.toFixed(2)} ${p1.y.toFixed(2)}`,
-    `A ${outerRadius} ${outerRadius} 0 ${largeArc} 1 ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`,
+    arcCommands(cx, cy, outerRadius, startAngle, adjustedEnd, 1),
     `L ${p3.x.toFixed(2)} ${p3.y.toFixed(2)}`,
-    `A ${innerRadius} ${innerRadius} 0 ${largeArc} 0 ${p4.x.toFixed(2)} ${p4.y.toFixed(2)}`,
+    arcCommands(cx, cy, innerRadius, adjustedEnd, startAngle, 0),
     "Z"
   ].join(" ");
 }
@@ -756,11 +766,14 @@ function positionUnit(recordLength) {
   return { unit: "bp", scale: 1 };
 }
 
-function formatPositionLabel(position, recordLength) {
+function formatPositionLabel(position, recordLength, { preserveFraction = false } = {}) {
   if (position <= 1) return recordLength < 10000 ? "1 bp" : "1";
   const { unit, scale } = positionUnit(recordLength);
   if (scale === 1) return `${position.toLocaleString()} bp`;
   const value = position / scale;
+  // Linear ruler ticks carry integer coordinates: preserve their fractional
+  // unit value instead of rounding distinct ticks to the same caption.
+  if (preserveFraction) return `${value.toLocaleString(undefined, { maximumFractionDigits: Math.log10(scale) })} ${unit}`;
   const decimals = position % scale === 0 ? 0 : value < 10 ? 1 : 0;
   return `${Number(value.toFixed(decimals)).toLocaleString()} ${unit}`;
 }
@@ -1587,7 +1600,8 @@ function drawLabel(svg, label, state) {
       width: visualWidth.toFixed(1),
       height: metrics.boxHeight,
       fill: state.palette.legendPanel || state.palette.paper,
-      stroke: state.selectedLabelId === label.id ? (state.palette.selection || "#60a5fa") : state.palette.grid
+      stroke: state.selectedLabelId === label.id ? (state.palette.selection || "#60a5fa") : state.palette.grid,
+      "data-label-resting-stroke": state.palette.grid
     }));
   }
   group.append(textEl(label.text, {
@@ -2213,11 +2227,12 @@ function renderLegend(svg, types, palette, paletteName, x, y, options = {}) {
   const rowHeight = options.rowHeight ?? 22;
   const colorMode = options.colorMode ?? "type";
   const rows = Math.max(1, Math.ceil(types.length / columns));
+  const omitted = genomeFigureLegendOmission(types.length, options.totalCount ?? types.length);
   svg.append(svgEl("rect", {
     x: x - 14,
     y: y - 24,
     width: Math.min(columns, Math.max(1, types.length)) * columnWidth + 6,
-    height: rows * rowHeight + 42,
+    height: rows * rowHeight + 42 + omitted.length * rowHeight,
     rx: 8,
     fill: palette.legendPanel || palette.paper,
     opacity: 1
@@ -2246,6 +2261,11 @@ function renderLegend(svg, types, palette, paletteName, x, y, options = {}) {
       "data-feature-group-types": legendEntry.types.join(",")
     }));
   }
+  omitted.forEach((text, index) => svg.append(textEl(text, {
+    x, y: y + 23 + (rows + index) * rowHeight,
+    class: "genome-figure-legend-text", "data-feature-legend-omission": "true",
+    "data-legend-shown": types.length, "data-legend-total": options.totalCount
+  })));
 }
 
 function normalizeSlotLegendEntry(entry) {
@@ -2263,11 +2283,12 @@ function renderSlotLegend(svg, entries, palette, paletteName, x, y, options = {}
   const title = options.title || "Feature slots";
   const width = options.width || 220;
   const colorMode = options.colorMode || "type";
+  const omitted = genomeFigureLegendOmission(slots.length, options.totalCount ?? slots.length);
   svg.append(svgEl("rect", {
     x: x - 14,
     y: y - 24,
     width,
-    height: slots.length * 20 + 42,
+    height: slots.length * 20 + 42 + omitted.length * 20,
     rx: 8,
     fill: palette.legendPanel || palette.paper,
     opacity: 1
@@ -2293,6 +2314,11 @@ function renderSlotLegend(svg, entries, palette, paletteName, x, y, options = {}
       "data-slot-legend-types": slot.types.join(",")
     }));
   }
+  omitted.forEach((text, index) => svg.append(textEl(text, {
+    x, y: y + 23 + (slots.length + index) * 20,
+    class: "genome-figure-legend-text", "data-feature-legend-omission": "true",
+    "data-legend-shown": slots.length, "data-legend-total": options.totalCount
+  })));
 }
 
 function renderPlotLegend(svg, plots, x, y, state = {}) {
@@ -2349,6 +2375,63 @@ function renderPlotLegend(svg, plots, x, y, state = {}) {
 
 function rowBoundaryX(row, boundary) {
   return row.x + ((boundary - row.start) / Math.max(1, row.end - row.start + 1)) * row.width;
+}
+
+// Caption fitting uses display units only; tick and feature coordinates stay fixed.
+export function fitGenomeRulerCaptions(captions, start, end, gap = 6) {
+  const placed = [];
+  const result = captions.map(caption => ({ ...caption, center: caption.position, visible: false }));
+  const priority = [...new Set([0, result.length - 1, ...result.map((_, index) => index)])];
+  for (const index of priority) {
+    const caption = result[index];
+    if (!caption) continue;
+    const half = caption.width / 2;
+    const low = start + gap + half, high = end - gap - half;
+    if (low > high) continue;
+    const center = Math.max(low, Math.min(high, caption.position));
+    if (placed.some(other => Math.abs(center - other.center) < half + other.width / 2 + gap)) continue;
+    caption.center = center;
+    caption.visible = true;
+    placed.push(caption);
+  }
+  return result;
+}
+
+function rulerCaptionWidth(text, style) {
+  return measuredTextWidth(text, `${style.smallFontSize}px ${style.fontFamily}`) + 8;
+}
+
+function markRulerCaptionDetail(svg, tick, recordTitle) {
+  const text = `${recordTitle}, ${Number(tick.dataset.rulerLocalPosition).toLocaleString()} bp`;
+  tick.setAttribute("tabindex", "0");
+  tick.setAttribute("role", "img");
+  tick.setAttribute("aria-label", text);
+  tick.setAttribute("data-ruler-caption-detail", "true");
+  const title = svgEl("title");
+  title.textContent = text;
+  tick.append(title);
+  svg.dataset.rulerCaptionFallback = "true";
+}
+
+function appendRulerCaptionNotice(svg, width, height) {
+  if (!svg.dataset.rulerCaptionFallback) return;
+  const detail = "Some short ruler captions do not fit. Full coordinates are in SVG tick details. "
+    + [...svg.querySelectorAll("[data-ruler-caption-detail]")].map(tick => tick.getAttribute("aria-label")).join("; ");
+  svg.setAttribute("aria-description", detail);
+  const description = svgEl("desc");
+  description.textContent = detail;
+  svg.append(description);
+  const lineHeight = makePublicationPlotStyle(width, height).smallFontSize + 6;
+  // Reserve new footer space; existing legends and all plotted geometry keep their positions.
+  const extendedHeight = height + 2 * lineHeight + 24;
+  const widthMm = parseFloat(svg.getAttribute("width"));
+  svg.setAttribute("viewBox", `0 0 ${width} ${extendedHeight}`);
+  svg.setAttribute("height", `${widthMm * extendedHeight / width}mm`);
+  svg.querySelector(".genome-figure-paper").setAttribute("height", extendedHeight);
+  for (const [index, text] of ["Some short ruler captions do not fit.", "Full coordinates are in SVG tick details."].entries()) {
+    svg.append(textEl(text, { x: width / 2, y: height + (index + 1) * lineHeight,
+      "text-anchor": "middle", class: "genome-figure-axis-label", "data-ruler-caption-notice": "true" }));
+  }
 }
 
 function drawLinearRuler(svg, record, row, palette, axisY, state, originalLength) {
@@ -2471,12 +2554,14 @@ function drawLinearRuler(svg, record, row, palette, axisY, state, originalLength
       svg.append(rulerGroup);
     }
 
-    const majorLocalTicks = tickPositions(group.localStart, group.localEnd, majorStep, {
-      includeOrigin: group.localStart <= 1
-    });
+    const offset = group.contig ? 0 : record.coordinateOffset || 0;
+    const rulerTicks = (step, includeOrigin) => tickPositions(
+      group.localStart + offset, group.localEnd + offset, step, { includeOrigin }
+    ).map(position => position - offset);
+    const majorLocalTicks = rulerTicks(majorStep, true);
     const majorTickSet = new Set(majorLocalTicks);
     if (minorStep > 0) {
-      const minorLocalTicks = tickPositions(group.localStart, group.localEnd, minorStep, { includeOrigin: false });
+      const minorLocalTicks = rulerTicks(minorStep, false);
       for (const localPosition of minorLocalTicks) {
         if (majorTickSet.has(localPosition)) continue;
         const globalPosition = group.contig ? group.contig.start + localPosition - 1 : localPosition;
@@ -2499,15 +2584,22 @@ function drawLinearRuler(svg, record, row, palette, axisY, state, originalLength
         }));
       }
     }
-    for (const localPosition of majorLocalTicks) {
+    const style = makePublicationPlotStyle(svg.viewBox.baseVal.width, svg.viewBox.baseVal.height);
+    const captions = segmented ? fitGenomeRulerCaptions(majorLocalTicks.map(localPosition => ({
+      text: formatPositionLabel(localPosition, group.contig.length, { preserveFraction: true }),
+      position: rowX(row, group.contig.start + localPosition - 1),
+      width: rulerCaptionWidth(formatPositionLabel(localPosition, group.contig.length, { preserveFraction: true }), style)
+    })), segmentStartX, segmentEndX) : [];
+    for (const [captionIndex, localPosition] of majorLocalTicks.entries()) {
       const globalPosition = group.contig ? group.contig.start + localPosition - 1 : localPosition;
       const originAtInternalBoundary = Boolean(group.contig) && localPosition === 1 && internalStart;
       const x = Math.max(segmentStartX, Math.min(segmentEndX, rowX(row, globalPosition)));
-      const labelX = originAtInternalBoundary ? x + 4 : x;
+      const caption = captions[captionIndex];
+      const labelX = caption?.center ?? (originAtInternalBoundary ? x + 4 : x);
       const displayPosition = group.contig
         ? localPosition
         : globalPosition + (record.coordinateOffset || 0);
-      svg.append(svgEl("line", {
+      const tick = svgEl("line", {
         x1: x,
         y1: axisY - 8,
         x2: x,
@@ -2520,17 +2612,26 @@ function drawLinearRuler(svg, record, row, palette, axisY, state, originalLength
         "data-ruler-local-position": localPosition,
         "data-ruler-global-position": globalPosition,
         "data-ruler-x": x
-      }));
-      svg.append(textEl(formatPositionLabel(displayPosition, group.contig?.length ?? originalLength), {
-        x: labelX,
-        y: axisY + LINEAR_RULER_LABEL_OFFSET,
-        "text-anchor": originAtInternalBoundary ? "start" : "middle",
-        class: "genome-figure-axis-label",
-        "data-ruler-label": "major",
-        "data-ruler-layout": "linear",
-        "data-ruler-contig": group.contig?.id,
-        "data-ruler-local-position": localPosition
-      }));
+      });
+      svg.append(tick);
+      if (caption && !caption.visible) {
+        markRulerCaptionDetail(svg, tick, group.contig.title);
+      } else {
+        if (caption && Math.abs(labelX - x) > 1) svg.append(svgEl("line", {
+          x1: x, y1: axisY + 8, x2: labelX, y2: axisY + LINEAR_RULER_LABEL_OFFSET - style.smallFontSize,
+          stroke: palette.axis, "stroke-width": 0.7, "data-ruler-label-guide": "true"
+        }));
+        svg.append(textEl(formatPositionLabel(displayPosition, group.contig?.length ?? originalLength, { preserveFraction: true }), {
+          x: labelX,
+          y: axisY + LINEAR_RULER_LABEL_OFFSET,
+          "text-anchor": caption ? "middle" : originAtInternalBoundary ? "start" : "middle",
+          class: "genome-figure-axis-label",
+          "data-ruler-label": "major",
+          "data-ruler-layout": "linear",
+          "data-ruler-contig": group.contig?.id,
+          "data-ruler-local-position": localPosition
+        }));
+      }
       svg.append(svgEl("line", {
         x1: x,
         y1: row.y - 20,
@@ -2585,10 +2686,22 @@ function drawCircularContigBoundaries(svg, record, geometry, palette) {
   }
 }
 
-function drawCircularRulerLabel(svg, text, geometry, angle, radius, id) {
-  const fontSize = makePublicationPlotStyle(svg.viewBox.baseVal.width, svg.viewBox.baseVal.height).smallFontSize;
+function circularRulerLabelHalfSpan(text, radius, fontSize) {
   const textWidth = estimateTextWidth(text, fontSize) + 8;
-  const halfSpan = Math.max(0.035, Math.min(0.18, (textWidth / Math.max(1, radius)) / 2));
+  return Math.max(0.035, Math.min(0.18, (textWidth / Math.max(1, radius)) / 2));
+}
+
+export function circularRulerSeamLabelsCollide({ first, last, length, radius, firstText, lastText, fontSize }) {
+  if (last <= first) return false;
+  const available = TAU * (length - last + first) / Math.max(1, length);
+  const required = circularRulerLabelHalfSpan(firstText, radius, fontSize)
+    + circularRulerLabelHalfSpan(lastText, radius, fontSize) + 4 / Math.max(1, radius);
+  return available < required;
+}
+
+function drawCircularRulerLabel(svg, text, geometry, angle, radius, id, attributes = {}) {
+  const fontSize = makePublicationPlotStyle(svg.viewBox.baseVal.width, svg.viewBox.baseVal.height).smallFontSize;
+  const halfSpan = circularRulerLabelHalfSpan(text, radius, fontSize);
   const reverse = Math.sin(angle) > 0;
   const startAngle = reverse ? angle + halfSpan : angle - halfSpan;
   const endAngle = reverse ? angle - halfSpan : angle + halfSpan;
@@ -2604,7 +2717,8 @@ function drawCircularRulerLabel(svg, text, geometry, angle, radius, id) {
   const textNode = textEl("", {
     class: CIRCULAR_RULER_LABEL_CLASS,
     "data-ruler-label": "true",
-    "dominant-baseline": "middle"
+    "dominant-baseline": "middle",
+    ...attributes
   });
   const textPath = svgEl("textPath", {
     href: `#${pathId}`,
@@ -2614,6 +2728,27 @@ function drawCircularRulerLabel(svg, text, geometry, angle, radius, id) {
   textPath.textContent = text;
   textNode.append(textPath);
   svg.append(textNode);
+}
+
+// Legend contents have explicit coordinates and fonts. Measure their text without
+// attaching a hidden editor or changing plotted geometry; preserve clear placement.
+function figureLegendBounds(group, publicationStyle) {
+  if (!group.childElementCount) return null;
+  const boxes = [...group.querySelectorAll("rect")].map(rect => ({
+    left: Number(rect.getAttribute("x")), top: Number(rect.getAttribute("y")),
+    right: Number(rect.getAttribute("x")) + Number(rect.getAttribute("width")),
+    bottom: Number(rect.getAttribute("y")) + Number(rect.getAttribute("height"))
+  }));
+  for (const text of group.querySelectorAll("text")) {
+    const title = text.classList.contains("genome-figure-legend-title");
+    const size = title ? publicationStyle.axisLabelFontSize : publicationStyle.smallFontSize;
+    const x = Number(text.getAttribute("x")), y = Number(text.getAttribute("y"));
+    boxes.push({ left: x, top: y - size * 1.3,
+      right: x + measuredTextWidth(text.textContent, `${title ? "600 " : ""}${size}px ${publicationStyle.fontFamily}`),
+      bottom: y + size * 0.4 });
+  }
+  return { left: Math.min(...boxes.map(box => box.left)), top: Math.min(...boxes.map(box => box.top)),
+    right: Math.max(...boxes.map(box => box.right)), bottom: Math.max(...boxes.map(box => box.bottom)) };
 }
 
 function renderCircularRecord(record, state) {
@@ -2743,6 +2878,13 @@ function renderCircularRecord(record, state) {
         }];
       })();
   for (const group of tickGroups) {
+    const captionStartAngle = group.contig ? circularAngleFor(record, group.contig.start) : 0;
+    const captionSpan = group.contig ? TAU * group.contig.length / record.length * rulerLabelRadius : 0;
+    const captions = group.contig ? fitGenomeRulerCaptions(group.major.map(localPosition => {
+      const text = formatPositionLabel(localPosition, group.contig.length);
+      return { text, position: TAU * (localPosition - 1) / record.length * rulerLabelRadius,
+        width: rulerCaptionWidth(text, publicationStyle) };
+    }), 0, captionSpan) : [];
     const majorTickSet = new Set(group.major);
     for (const localPosition of group.minor) {
       if (majorTickSet.has(localPosition)) continue;
@@ -2767,12 +2909,13 @@ function renderCircularRecord(record, state) {
         "data-ruler-angle": angle
       }));
     }
-    for (const localPosition of group.major) {
+    for (const [captionIndex, localPosition] of group.major.entries()) {
+      const caption = captions[captionIndex];
       const position = group.contig ? group.contig.start + localPosition - 1 : localPosition;
       const angle = circularAngleFor(record, position);
       const p1 = point(cx, cy, radii.axis - 8, angle);
       const p2 = point(cx, cy, radii.axis + 8, angle);
-      svg.append(svgEl("line", {
+      const tick = svgEl("line", {
         x1: p1.x,
         y1: p1.y,
         x2: p2.x,
@@ -2785,15 +2928,32 @@ function renderCircularRecord(record, state) {
         "data-ruler-local-position": localPosition,
         "data-ruler-global-position": position,
         "data-ruler-angle": angle
-      }));
-      if (!segmented || record.contigs.length <= 12 || group.contig.length / record.length > 0.08) {
+      });
+      svg.append(tick);
+      const seamCollision = !segmented && localPosition === group.major.at(-1)
+        && circularRulerSeamLabelsCollide({
+          first: group.major[0], last: localPosition, length: record.length,
+          radius: rulerLabelRadius, fontSize: publicationStyle.smallFontSize,
+          firstText: formatPositionLabel(group.major[0], record.length),
+          lastText: formatPositionLabel(localPosition, record.length)
+        });
+      if (caption && !caption.visible) markRulerCaptionDetail(svg, tick, group.contig.title);
+      if (!seamCollision && (!caption || caption.visible)) {
+        const labelAngle = caption ? captionStartAngle + caption.center / rulerLabelRadius : angle;
+        if (caption && Math.abs(labelAngle - angle) * rulerLabelRadius > 1) {
+          const labelAnchor = point(cx, cy, rulerLabelRadius + publicationStyle.smallFontSize, labelAngle);
+          svg.append(svgEl("line", { x1: p1.x, y1: p1.y, x2: labelAnchor.x, y2: labelAnchor.y,
+            stroke: palette.axis, "stroke-width": 0.7, "data-ruler-label-guide": "true" }));
+        }
         drawCircularRulerLabel(
           svg,
           formatPositionLabel(localPosition, group.contig?.length ?? record.length),
           { cx, cy },
-          angle,
+          labelAngle,
           rulerLabelRadius,
-          `${state.svgIdPrefix || "genome-figure"}-${safeSvgIdPart(group.contig?.id || "record")}-${localPosition}`
+          `${state.svgIdPrefix || "genome-figure"}-${safeSvgIdPart(group.contig?.id || "record")}-${localPosition}`,
+          { "data-ruler-contig": group.contig?.id, "data-ruler-local-position": localPosition,
+            "data-ruler-layout": "circular" }
         );
       }
     }
@@ -2862,38 +3022,91 @@ function renderCircularRecord(record, state) {
     ];
   }
   for (const label of state.labels.filter((item) => isLabelVisible(item, state) && isLabelInCurrentFeatureSet(item, state))) drawLabel(svg, label, state);
+  let legends, legendBounds;
+  const visibleLabelBoxes = state.showLegend ? state.labels.filter(item => isLabelVisible(item, state) && isLabelInCurrentFeatureSet(item, state))
+    .map(label => labelGeometry(label, label.x, label.y, metrics).visualBox) : [];
   if (state.showLegend) {
+    legends = svgEl("g", { "data-genome-figure-legends": "true" });
+    const featureLegend = svgEl("g"), plotLegend = svgEl("g");
+    legends.append(featureLegend, plotLegend);
+    svg.append(legends);
     const legendY = 122;
     if (state.featureLayout === "type-slots") {
-      renderSlotLegend(svg, legendSlotGroups.slice(0, 14), palette, state.paletteName, 88, legendY, {
+      renderSlotLegend(featureLegend, legendSlotGroups.slice(0, 14), palette, state.paletteName, 88, legendY, {
         title: "Feature slots (inner to outer)",
+        totalCount: legendSlotGroups.length,
         width: 250,
         colorMode: state.featureColorMode
       });
     } else {
-      renderLegend(svg, legendSlotGroups.slice(0, 18), palette, state.paletteName, 88, legendY, {
+      renderLegend(featureLegend, legendSlotGroups.slice(0, 18), palette, state.paletteName, 88, legendY, {
         columns: 1,
         columnWidth: 250,
         colorMode: state.featureColorMode,
-        title: "Feature groups (inner to outer)"
+        title: "Feature groups (inner to outer)",
+        totalCount: legendSlotGroups.length
       });
     }
-    renderPlotLegend(svg, plots, width - 400, legendY, state);
+    renderPlotLegend(plotLegend, plots, width - 400, legendY, state);
     renderGeneModelKey(svg, features, width / 2 - 240, height - 36, state);
+    legendBounds = [featureLegend, plotLegend].map(group => figureLegendBounds(group, publicationStyle)).filter(Boolean);
+  }
+  appendRulerCaptionNotice(svg, width, height);
+  if (legends && legendBounds.some(bounds => genomeFigureLegendCollides(bounds,
+    { x: cx, y: cy, radius: axisRadius }, visibleLabelBoxes))) {
+    const currentHeight = Number(svg.getAttribute("viewBox").trim().split(/\s+/)[3]);
+    const contentBottom = Math.max(currentHeight, ...visibleLabelBoxes.map(box => box.bottom));
+    const top = Math.min(...legendBounds.map(box => box.top));
+    const shift = contentBottom + 24 - top;
+    legends.setAttribute("transform", `translate(0 ${shift})`);
+    legends.setAttribute("data-legend-placement", "footer");
+    const extendedHeight = Math.ceil(Math.max(...legendBounds.map(box => box.bottom)) + shift + 24);
+    const widthMm = parseFloat(svg.getAttribute("width"));
+    svg.setAttribute("viewBox", `0 0 ${width} ${extendedHeight}`);
+    svg.setAttribute("height", `${widthMm * extendedHeight / width}mm`);
+    svg.querySelector(".genome-figure-paper").setAttribute("height", extendedHeight);
   }
   return isolateSvgElementStyles(svg);
 }
 
+// Keep the compact placement when labels fit; allocate real text width before
+// choosing columns. This is linear-only: circular legends retain their layout.
+function linearFeatureLegendLayout(slotGroups, features, plots, state) {
+  const width = state.figure.width || 1400;
+  const slots = state.featureLayout === "type-slots";
+  const entries = slotGroups.slice(0, slots ? 14 : 18).map(normalizeSlotLegendEntry);
+  const style = makePublicationPlotStyle(width, width);
+  const textWidth = Math.max(0, ...entries.map(entry =>
+    measuredTextWidth(entry.label, `${style.smallFontSize}px ${style.fontFamily}`)));
+  const minimum = slots ? 250 : 150;
+  const columnWidth = Math.max(minimum, Math.ceil(textWidth + (slots ? 86 : 34) + 16));
+  let columns = slots ? 1 : 2;
+  let x = width - 720, y = 52;
+  const right = x - 14 + columns * columnWidth + 6;
+  const availableRight = plots.length ? width - 405 - 14 - 12 : width - 24;
+  if (columnWidth > minimum && right > availableRight) {
+    x = 82;
+    y = features.some(feature => feature.geneModel) ? 180 : 144;
+    if (x - 14 + columns * columnWidth + 6 > width - 24) columns = 1;
+    // If an unusually wide category spans the plot column, place it below that
+    // legend as well. Full text is retained; no category is silently shortened.
+    if (plots.length && x + columns * columnWidth > width - 405 - 26) {
+      const plotRowHeight = state.plotScaleMode === "fit" ? 48 : 34;
+      y = Math.max(y, 52 - 24 + plots.length * plotRowHeight + 44 + 48);
+    }
+  }
+  return { x, y, columns, columnWidth };
+}
+
 function linearLegendBottom(slotGroups, features, plots, state) {
   if (!state.showLegend) return 112;
-  const legendY = 52;
-  const featureBottom = state.featureLayout === "type-slots"
-    ? legendY - 24 + Math.min(14, slotGroups.length) * 20 + 42
-    : legendY - 24 + Math.max(1, Math.ceil(Math.min(18, slotGroups.length) / 2)) * 22 + 42;
+  const layout = linearFeatureLegendLayout(slotGroups, features, plots, state);
+  const slots = state.featureLayout === "type-slots";
+  const omissionHeight = slotGroups.length > (slots ? 14 : 18) ? 44 : 0;
+  const rows = Math.max(1, Math.ceil(Math.min(slots ? 14 : 18, slotGroups.length) / layout.columns));
+  const featureBottom = layout.y - 24 + rows * (slots ? 20 : 22) + 42 + omissionHeight;
   const plotRowHeight = state.plotScaleMode === "fit" ? 48 : 34;
-  const plotBottom = plots.length
-    ? legendY - 24 + plots.length * plotRowHeight + 44
-    : 0;
+  const plotBottom = plots.length ? 52 - 24 + plots.length * plotRowHeight + 44 : 0;
   return Math.max(features.some(feature => feature.geneModel) ? 150 : 112, featureBottom, plotBottom);
 }
 
@@ -2915,9 +3128,11 @@ function renderLinearRecord(record, state) {
   const plots = visiblePlots(record, state);
   const plotBandWidth = state.plotBandWidth ?? DEFAULT_PLOT_BAND_WIDTH;
   const stackedLayout = state.featureLayout === "non-overlap" ? getStackedFeatureLayout(record, features, 8, state) : null;
+  // Group-preserving packing can require more lanes than its initial budget.
+  // Reserve the lanes actually drawn so later rows and exports cannot clip them.
   const linearSlotCount = state.featureLayout === "type-slots"
     ? Math.max(1, slotGroups.length)
-    : Math.max(1, Math.min(8, stackedLayout?.slotCount ?? 1));
+    : Math.max(1, stackedLayout?.slotCount ?? 1);
   const slotStep = Math.max(13, Math.min(26, (state.slotWidth ?? DEFAULT_FEATURE_TRACK_WIDTH) + 4));
   const featureTrackBottomOffset = LINEAR_FEATURE_TOP_OFFSET + Math.max(0, linearSlotCount - 1) * slotStep + (state.slotWidth ?? DEFAULT_FEATURE_TRACK_WIDTH) / 2;
   const plotTopOffset = LINEAR_AXIS_Y + featureTrackBottomOffset + 34;
@@ -3038,30 +3253,44 @@ function renderLinearRecord(record, state) {
   }
   for (const label of state.labels.filter((item) => isLabelVisible(item, state) && isLabelInCurrentFeatureSet(item, state))) drawLabel(svg, label, state);
   if (state.showLegend) {
-    const legendY = 52;
+    const layout = linearFeatureLegendLayout(slotGroups, features, plots, state);
     if (state.featureLayout === "type-slots") {
-      renderSlotLegend(svg, slotGroups.slice(0, 14), palette, state.paletteName, width - 720, legendY, {
+      renderSlotLegend(svg, slotGroups.slice(0, 14), palette, state.paletteName, layout.x, layout.y, {
         title: "Feature slots (top to bottom)",
-        width: 250,
+        totalCount: slotGroups.length,
+        width: layout.columnWidth,
         colorMode: state.featureColorMode
       });
     } else {
-      renderLegend(svg, slotGroups.slice(0, 18), palette, state.paletteName, width - 720, legendY, {
-        columns: 2,
-        columnWidth: 150,
+      renderLegend(svg, slotGroups.slice(0, 18), palette, state.paletteName, layout.x, layout.y, {
+        columns: layout.columns,
+        columnWidth: layout.columnWidth,
         rowHeight: 22,
         colorMode: state.featureColorMode,
-        title: "Feature groups (top to bottom)"
+        title: "Feature groups (top to bottom)",
+        totalCount: slotGroups.length
       });
     }
-    renderPlotLegend(svg, plots, width - 405, legendY, state);
+    renderPlotLegend(svg, plots, width - 405, 52, state);
     renderGeneModelKey(svg, features, 82, 125, state);
   }
+  appendRulerCaptionNotice(svg, width, height);
   return isolateSvgElementStyles(svg);
 }
 
 function serializeSvg(svg) {
-  return serializeSvgElement(svg);
+  // Selection is an editor affordance, not part of the saved figure style.
+  // Clone only when needed; never mutate live selection, labels or document state.
+  const selected = svg.querySelectorAll(".genome-figure-label.selected");
+  if (!selected.length) return serializeSvgElement(svg);
+  const figure = svg.cloneNode(true);
+  for (const label of figure.querySelectorAll(".genome-figure-label.selected")) {
+    label.classList.remove("selected");
+    for (const box of label.querySelectorAll("[data-label-resting-stroke]")) {
+      box.setAttribute("stroke", box.getAttribute("data-label-resting-stroke"));
+    }
+  }
+  return serializeSvgElement(figure);
 }
 
 function downloadText(text, filename, mimeType) {
@@ -3247,6 +3476,7 @@ function makeRangeControl(labelText, min, max, value, unit = "") {
 }
 
 function makeRegionControl(recordChoices, state) {
+  const titles = genomeFigureChoiceTitles(recordChoices);
   const wrapper = document.createElement("div");
   wrapper.className = "genome-figure-region-control";
   const heading = document.createElement("div");
@@ -3263,11 +3493,11 @@ function makeRegionControl(recordChoices, state) {
         label: "All visible sequences",
         detail: `${recordChoices.length.toLocaleString()} sequence${recordChoices.length === 1 ? "" : "s"}`
       },
-      ...recordChoices.map((choice) => ({
+      ...recordChoices.map((choice, index) => ({
         key: choice.key,
-        label: choice.title,
+        label: titles[index],
         detail: `${choice.length.toLocaleString()} bp`,
-        searchText: `${choice.title} ${choice.length}`
+        searchText: `${titles[index]} ${choice.length}`
       }))
     ],
     initialKey: state.regionRecordKey,
@@ -3320,6 +3550,8 @@ function makeRegionControl(recordChoices, state) {
 }
 
 function makeContigVisibilityControl(recordChoices, visibleKeys) {
+  const titles = genomeFigureChoiceTitles(recordChoices);
+  const choiceTitles = new Map(recordChoices.map((choice, index) => [choice.key, titles[index]]));
   const wrapper = document.createElement("div");
   wrapper.className = "genome-figure-contig-control";
   const search = document.createElement("input");
@@ -3357,7 +3589,7 @@ function makeContigVisibilityControl(recordChoices, visibleKeys) {
         changeHandler?.();
       });
       const text = document.createElement("span");
-      text.textContent = choice.title;
+      text.textContent = choiceTitles.get(choice.key);
       const detail = document.createElement("small");
       detail.textContent = `${choice.length.toLocaleString()} bp`;
       label.append(input, text, detail);
@@ -3584,10 +3816,29 @@ function installFigureEditor(panel, sourceRecords, figure, editorDocument) {
     { value: "average", label: "Sequence average" },
     { value: "half", label: "0.50" }
   ], state.gcBaselineMode);
+  const plotScaleHelpText = "Fixed biological scale keeps GC fraction and GC skew comparable across figures. Fit observed range expands the plotted values to use the available plot band.";
   const plotScaleControl = makeSelect("Plot scale", [
     { value: "fixed", label: "Fixed biological scale" },
     { value: "fit", label: "Fit observed range" }
-  ], state.plotScaleMode, "Fixed biological scale keeps GC fraction and GC skew comparable across figures. Fit observed range expands the plotted values to use the available plot band.");
+  ], state.plotScaleMode, figure.layout === "linear" ? "" : plotScaleHelpText);
+  const plotScaleHelp = figure.layout === "linear" ? createControlHelp("Plot scale", plotScaleHelpText) : null;
+  if (plotScaleHelp) {
+    const button = plotScaleHelp.element.querySelector("button");
+    button.classList.add("genome-figure-option-help");
+    button.setAttribute("aria-description", plotScaleHelpText);
+    // Keep the disclosure separate from the select's explicit label.
+    const controlGroup = document.createElement("div");
+    controlGroup.className = plotScaleControl.label.className;
+    const heading = plotScaleControl.label.firstElementChild;
+    const caption = document.createElement("label");
+    caption.textContent = "Plot scale";
+    plotScaleControl.select.id = `${button.getAttribute("aria-controls")}-select`;
+    caption.htmlFor = plotScaleControl.select.id;
+    plotScaleControl.select.setAttribute("aria-description", plotScaleHelpText);
+    heading.replaceChildren(caption, " ", plotScaleHelp.element);
+    controlGroup.append(heading, plotScaleControl.select);
+    plotScaleControl.label = controlGroup;
+  }
   const geneModelsToggle = makeCheckboxControl("Connected gene models", state.geneModels);
   geneModelsToggle.input.setAttribute("aria-label", "Connected gene models");
   const geneModelsHelp = makeInlineHelp("Combine linked transcript and CDS annotations on one row or ring. Thin blocks show exons/UTRs, thick blocks show CDS, and lines join annotated parts. Ambiguous relationships stay separate. Turn off to draw the original annotations individually.");
@@ -3685,6 +3936,21 @@ function installFigureEditor(panel, sourceRecords, figure, editorDocument) {
     { id: "features", label: "Features", content: featureControls },
     { id: "labels", label: "Labels", content: labelsPanel }
   ], "appearance");
+  // Both native figure layouts share the same three-tab keyboard contract.
+  {
+    const tabList = tabs.wrapper.querySelector('[role="tablist"]');
+    tabList.addEventListener('keydown', event => {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const buttons = [...tabList.children];
+      const index = buttons.indexOf(event.target);
+      if (index < 0 || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault();
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? buttons.length - 1
+        : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+      buttons[next].click();
+      buttons[next].focus({ preventScroll: true });
+    });
+  }
   toolbar.append(tabs.wrapper);
 
   const figureHost = document.createElement("div");
@@ -4016,11 +4282,32 @@ function installFigureEditor(panel, sourceRecords, figure, editorDocument) {
     setUiText(plotWindowControl.valueLabel, `${formatWindowSize(state.plotWindowSize)}${plotWindowControl.unit}`);
     render();
   });
+  let plotWidthFocusFrame = 0;
   plotWidthControl.input.addEventListener("input", () => {
+    window.cancelAnimationFrame(plotWidthFocusFrame);
+    const control = plotWidthControl.input;
+    const pointerResize = control.matches(":active");
+    const before = control.getBoundingClientRect();
+    const retainVisibleFocus = figure.layout === "linear" && document.activeElement === control
+      && before.top >= 0 && before.bottom <= window.innerHeight;
     state.plotBandWidth = Number.parseInt(plotWidthControl.input.value, 10) || DEFAULT_PLOT_BAND_WIDTH;
     setUiText(plotWidthControl.valueLabel, `${state.plotBandWidth}${plotWidthControl.unit}`);
     clearSuggestedLabels();
     render();
+    if (retainVisibleFocus) {
+      // Height reservation releases first. Only repair visibility lost by this
+      // focused resize; leave controls that were offscreen or remain visible alone.
+      plotWidthFocusFrame = window.requestAnimationFrame(() => {
+        plotWidthFocusFrame = 0;
+        const nativePointerRelease = pointerResize && document.activeElement === document.body;
+        if (!control.isConnected || (document.activeElement !== control && !nativePointerRelease)) return;
+        const after = control.getBoundingClientRect();
+        if (after.top < 0 || after.bottom > window.innerHeight) {
+          const delta = after.top < 0 ? Math.floor(after.top) : Math.ceil(after.bottom - window.innerHeight);
+          window.scrollBy(0, delta);
+        }
+      });
+    }
   });
   tickDensityControl.input.addEventListener("input", () => {
     state.tickDensity = Number.parseInt(tickDensityControl.input.value, 10) || DEFAULT_TICK_DENSITY;
@@ -4263,6 +4550,11 @@ function installFigureEditor(panel, sourceRecords, figure, editorDocument) {
   const setKeys = ['visiblePlots','visibleFeatureTypes','visibleRecordKeys','forceLabelIds'];
   const selects = {paletteName:paletteControl.select,gcBaselineMode:gcBaselineControl.select,plotScaleMode:plotScaleControl.select,featureLayout:featureLayoutControl.select,featureSlotGrouping:featureSlotGroupingControl.select,featureColorMode:featureColorControl.select,featureGlyph:featureGlyphControl.select,labelDensity:densityControl.select,contigOrder:contigOrderControl.select};
   const ranges = {featureOpacity:featureOpacityControl,tickDensity:tickDensityControl,slotWidth:slotWidthControl,plotBandWidth:plotWidthControl,plotWindowSize:plotWindowControl};
+  // The preceding output is also labelable; name each range explicitly from
+  // its existing caption rather than its changing value in either layout.
+  for (const control of Object.values(ranges)) {
+    control.input.setAttribute('aria-label', control.label.firstElementChild.firstChild.textContent);
+  }
   const toggles = {geneModels:geneModelsToggle.input,showLegend:legendToggle.input,showSlotDividers:slotDividerToggle.input,showSuggestedLabels:suggestedLabelsToggle.input,showAddedLabels:addedLabelsToggle.input,labelBoxes:labelBoxToggle.input};
   const session = createEditorSession({host:panel, toolbar:titleBar, tool:figure.layout === 'linear' ? 'linear-genome-figure' : 'circular-genome-figure', source:originalFigure, initial:editorDocument?.state,
     read:() => ({...Object.fromEntries(scalarKeys.map(k=>[k,state[k]])),...Object.fromEntries(setKeys.map(k=>[k,[...state[k]]])),labels:state.labels.filter(l=>!isSuggestedLabel(l))}),
@@ -4282,6 +4574,8 @@ function installFigureEditor(panel, sourceRecords, figure, editorDocument) {
     }
   });
   panel.parentElement._sms3VisualCleanup = () => {
+    window.cancelAnimationFrame(plotWidthFocusFrame);
+    plotScaleHelp?.dispose();
     session.dispose();
     window.removeEventListener("pointerup", finishDrag);
   };

@@ -19,15 +19,17 @@ export function renderPlateLayout(container, source, editorDocument) {
   const button = (name, action, parent) => {
     const el = make("button", name);
     el.type = "button";
+    el.dataset.plateFocus = `action:${name}`;
     el.addEventListener("click", () => Promise.resolve().then(action).catch(error => { message.textContent = error.message; }));
     parent.append(el);
     return el;
   };
-  const field = (name, parent, value = "", choices) => {
+  const field = (name, parent, value = "", choices, { multiline = false } = {}) => {
     const label = make("label");
     label.append(make("span", name));
-    const input = make(choices ? "select" : name === "Notes" ? "textarea" : "input");
+    const input = make(choices ? "select" : multiline ? "textarea" : "input");
     input.setAttribute("aria-label", name);
+    input.dataset.plateFocus = `field:${name}`;
     if (choices) for (const choice of choices) {
       const option = make("option", choice.label ?? choice);
       option.value = choice.value ?? choice;
@@ -77,10 +79,25 @@ export function renderPlateLayout(container, source, editorDocument) {
   root.append(toolbar, navigation, status, review, message, body, footer); container.append(root);
   function change(action, label) {
     try {
+      const active = document.activeElement;
+      const focusKey = root.contains(active) ? active.dataset.plateFocus : undefined;
+      const viewport = action.type === "edit-item"
+        ? { left: window.scrollX, top: window.scrollY, mapLeft: map.scrollLeft, mapTop: map.scrollTop }
+        : null;
       layout = editPlateLayout(layout, action);
       message.textContent = "";
       render();
+      if (focusKey && !active.isConnected) {
+        const replacement = [...root.querySelectorAll("[data-plate-focus]")].find(node => node.dataset.plateFocus === focusKey);
+        (replacement ?? map.querySelector(`[data-well="${selected}"]`))?.focus({ preventScroll: true });
+      }
       session?.changed(label);
+      if (viewport) {
+        // Metadata redraws can disturb scroll anchoring even when focus is
+        // restored. Keep the current page and intentional map viewport.
+        map.scrollTo({ left: viewport.mapLeft, top: viewport.mapTop, behavior: "instant" });
+        window.scrollTo({ left: viewport.left, top: viewport.top, behavior: "instant" });
+      }
       return true;
     } catch (error) { message.textContent = error.message; return false; }
   }
@@ -92,10 +109,10 @@ export function renderPlateLayout(container, source, editorDocument) {
       node?.classList.toggle("plate-well-dim", !!query && !matching.has(well.itemId));
     }
   }
-  function selectWell(name, focus = false) {
+  function selectWell(name, focus = false, preventScroll = false) {
     selected = name;
     renderMap(); renderInspector();
-    if (focus) map.querySelector(`[data-well="${selected}"]`).focus();
+    if (focus) map.querySelector(`[data-well="${selected}"]`).focus({ preventScroll });
   }
   function renderMap() {
     map.innerHTML = renderPlateSvg(layout, currentPlate, { interactive: true, selected });
@@ -110,7 +127,7 @@ export function renderPlateLayout(container, source, editorDocument) {
   }
   map.addEventListener("click", event => {
     const well = event.target.closest("[data-well]");
-    if (well) selectWell(well.dataset.well);
+    if (well) selectWell(well.dataset.well, true, true);
   });
   map.addEventListener("keydown", event => {
     const well = event.target.closest("[data-well]");
@@ -125,11 +142,11 @@ export function renderPlateLayout(container, source, editorDocument) {
     event.preventDefault(); selectWell(wellName(target, layout.size), true);
   });
   function itemFields(parent, item = {}) {
-    const sample = field("Sample", parent, item.sample ?? "");
-    const group = field("Group", parent, item.group ?? "");
+    const sample = field("Sample", parent, item.sample ?? "", undefined, { multiline: true });
+    const group = field("Group", parent, item.group ?? "", undefined, { multiline: true });
     const role = field("Role", parent, item.role ?? "sample", PLATE_ROLES.map(value => ({ value, label: value[0].toUpperCase() + value.slice(1) })));
-    const notes = field("Notes", parent, item.notes ?? "");
-    return () => ({ sample: sample.value.trim(), group: group.value.trim(), role: role.value, notes: notes.value });
+    const notes = field("Notes", parent, item.notes ?? "", undefined, { multiline: true });
+    return () => ({ sample: sample.value, group: group.value, role: role.value, notes: notes.value });
   }
   function renderInspector() {
     inspector.replaceChildren();

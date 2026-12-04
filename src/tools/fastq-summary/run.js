@@ -1,9 +1,13 @@
 import {
+  FASTQ_SUMMARY_HARD_LIMITS,
+  normalizeFastqSummaryOptions,
+  fastqAssessmentDescription,
+  fastqSummaryInterpretation,
   fastqDistributionColumns,
   fastqPerBaseQualityColumns,
   fastqSummaryColumns,
   makeFastqDistributionTsv,
-  makeFastqAmbiguousDistributionPlotSpec,
+  makeFastqNDistributionPlotSpec,
   makeFastqBaseCompositionPlotSpec,
   makeFastqGcPlotSpec,
   makeFastqLengthPlotSpec,
@@ -11,53 +15,23 @@ import {
   makeFastqQualityPlotSpec,
   makeFastqReadQualityDistributionPlotSpec,
   makeFastqSummaryTsv,
-  summarizeFastq,
-  summarizeFastqChunks
+  summarizeFastqChunks,
+  summarizePairedFastqChunks
 } from "../../core/fastq-summary.js";
 import { streamTextFileChunks } from "../../core/compressed-text-reader.js";
 import {
+  makePlaceholderSvg,
   makeObservablePlotConfig,
   renderCategoricalBarPlotSvg,
   renderLinePlotSvg
 } from "../../core/plot-renderer.js";
 import { makeTableStream, makeTextStream, makeToolResult } from "../../core/workflow.js";
 
-const OUTPUT_FORMATS = new Set([
-  "report",
-  "tsv",
-  "per-base-quality-tsv",
-  "length-distribution-tsv",
-  "gc-distribution-tsv",
-  "read-quality-distribution-tsv",
-  "n-distribution-tsv",
-  "quality-svg",
-  "read-quality-svg",
-  "base-composition-svg",
-  "length-svg",
-  "gc-svg",
-  "n-distribution-svg"
-]);
-
-function normalizeOutputFormat(value) {
-  return OUTPUT_FORMATS.has(value) ? value : "report";
-}
-
-async function* joinChunkStreams(...streams) {
-  let streamIndex = 0;
-  for (const stream of streams) {
-    if (streamIndex > 0) {
-      yield "\n";
-    }
-    for await (const chunk of stream) {
-      yield chunk;
-    }
-    streamIndex += 1;
-  }
-}
-
 function fastqFileChunks(file, context, phasePrefix = "fastq") {
+  if (file.size > FASTQ_SUMMARY_HARD_LIMITS.maxDecodedBytes) throw new Error(`FASTQ file exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxDecodedBytes.toLocaleString()} byte source-file limit.`);
   return streamTextFileChunks(file, {
     signal: context.signal,
+    maxDecodedBytes: FASTQ_SUMMARY_HARD_LIMITS.maxDecodedBytes,
     onProgress: (detail) => context.reportProgress?.({
       ...detail,
       phase: detail.phase === "decompressing-text" ? `decompressing-${phasePrefix}` : `reading-${phasePrefix}`
@@ -65,18 +39,24 @@ function fastqFileChunks(file, context, phasePrefix = "fastq") {
   });
 }
 
-function fastqSourceChunks(source, context, phasePrefix = "fastq") {
+function fastqSourceChunks(source, options, context, phasePrefix = "fastq") {
   if (source?.stream) {
     return fastqFileChunks(source, context, phasePrefix);
   }
-  return [String(source?.text ?? "")];
+  const text = String(source?.text ?? "");
+  if (text.length > options.maxInputCharacters) throw new Error(`FASTQ text exceeds the current ${options.maxInputCharacters.toLocaleString()} pasted-character limit.`);
+  return [text];
 }
 
 function hasFastqSource(source) {
-  return Boolean(source?.stream || String(source?.text ?? "").trim());
+  return Boolean(source?.stream || typeof source?.text === "string");
 }
 
 function makePlotForFormat(result, outputFormat) {
+  if (outputFormat.endsWith("-svg") && result.recordCount === 0) return { spec: null, svg: makePlaceholderSvg("FASTQ QC", ["No reads were supplied or retained. Quality, composition and length statistics are unavailable."]) };
+  if (outputFormat === "gc-svg" && result.gcEligibleReadCount === 0) return { spec: null, svg: makePlaceholderSvg("FASTQ read GC distribution", ["No reads have a defined GC percentage. Read GC requires A/C/G/T/U bases."]) };
+  const plotRows = outputFormat === "length-svg" ? result.lengthDistributionRows : outputFormat === "quality-svg" || outputFormat === "base-composition-svg" ? result.perBaseQualityRows : [];
+  if (plotRows.length > FASTQ_SUMMARY_HARD_LIMITS.maxPlotRows) throw new Error(`FASTQ plot exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxPlotRows.toLocaleString()} row limit. Choose a table output or summarize fewer positions/read lengths.`);
   if (outputFormat === "quality-svg") {
     const spec = makeFastqQualityPlotSpec(result);
     return { spec, svg: renderLinePlotSvg(spec) };
@@ -98,75 +78,67 @@ function makePlotForFormat(result, outputFormat) {
     return { spec, svg: renderLinePlotSvg(spec) };
   }
   if (outputFormat === "n-distribution-svg") {
-    const spec = makeFastqAmbiguousDistributionPlotSpec(result);
+    const spec = makeFastqNDistributionPlotSpec(result);
     return { spec, svg: renderCategoricalBarPlotSvg(spec) };
   }
   return { spec: null, svg: "" };
 }
 
-export async function runFastqSummary(input, options = {}, context = {}) {
+export async function runFastqSummary(input, rawOptions = {}, context = {}) {
+  const normalized = normalizeFastqSummaryOptions(rawOptions);
+  const options = { ...rawOptions, ...normalized };
   context.reportProgress?.({ phase: "parsing-input", progress: 0.05 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const layout = options.readLayout === "paired" ? "paired" : "single";
+  const layout = options.readLayout;
   let result;
   if (layout === "paired") {
     if (!hasFastqSource(options.read1FastqFile) || !hasFastqSource(options.read2FastqFile)) {
       throw new Error("FASTQ QC Report paired-end mode requires both Read 1 and Read 2 FASTQ inputs.");
     }
-    result = await summarizeFastqChunks(
-      joinChunkStreams(
-        fastqSourceChunks(options.read1FastqFile, context, "r1-fastq"),
-        fastqSourceChunks(options.read2FastqFile, context, "r2-fastq")
-      ),
-      options,
-      context
-    );
-    result.report = result.report.replace(
-      /^FASTQ summary \/ analysis/u,
-      "FASTQ paired-end summary / analysis"
+    result = await summarizePairedFastqChunks(
+      fastqSourceChunks(options.read1FastqFile, options, context, "r1-fastq"),
+      fastqSourceChunks(options.read2FastqFile, options, context, "r2-fastq"),
+      options, context
     );
   } else {
-    result = options.fastqInputFile?.stream
-      ? await summarizeFastqChunks(fastqFileChunks(options.fastqInputFile, context, "fastq"), options, context)
-      : summarizeFastq(input, options, context);
+    const source = hasFastqSource(options.fastqInputFile) ? options.fastqInputFile : { text: String(input ?? "") };
+    result = await summarizeFastqChunks(fastqSourceChunks(source, options, context), options, context);
   }
 
   context.reportProgress?.({ phase: "building-output", progress: 0.75 });
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const outputFormat = normalizeOutputFormat(options.outputFormat);
-  const tsv = makeFastqSummaryTsv(result.rows);
-  const perBaseQualityTsv = makeFastqPerBaseQualityTsv(result.perBaseQualityRows);
-  const lengthDistributionTsv = makeFastqDistributionTsv(result.lengthDistributionRows);
-  const gcDistributionTsv = makeFastqDistributionTsv(result.gcDistributionRows);
-  const readQualityDistributionTsv = makeFastqDistributionTsv(result.readQualityDistributionRows);
-  const nDistributionTsv = makeFastqDistributionTsv(result.nDistributionRows);
-  const plot = makePlotForFormat(result, outputFormat);
-  const outputs = {
-    report: result.report,
-    tsv,
-    "per-base-quality-tsv": perBaseQualityTsv,
-    "length-distribution-tsv": lengthDistributionTsv,
-    "gc-distribution-tsv": gcDistributionTsv,
-    "read-quality-distribution-tsv": readQualityDistributionTsv,
-    "n-distribution-tsv": nDistributionTsv,
-    "quality-svg": plot.svg,
-    "read-quality-svg": plot.svg,
-    "base-composition-svg": plot.svg,
-    "length-svg": plot.svg,
-    "gc-svg": plot.svg,
-    "n-distribution-svg": plot.svg
+  const outputFormat = options.outputFormat;
+  const tableOutputs = {
+    tsv: ["table", fastqSummaryColumns, result.rows, "fastq-summary", makeFastqSummaryTsv],
+    "per-base-quality-tsv": ["perBaseQuality", fastqPerBaseQualityColumns, result.perBaseQualityRows, "fastq-per-base-quality", makeFastqPerBaseQualityTsv],
+    "length-distribution-tsv": ["lengthDistribution", fastqDistributionColumns, result.lengthDistributionRows, "fastq-length-distribution", makeFastqDistributionTsv],
+    "gc-distribution-tsv": ["gcDistribution", fastqDistributionColumns, result.gcDistributionRows, "fastq-gc-distribution", makeFastqDistributionTsv],
+    "read-quality-distribution-tsv": ["readQualityDistribution", fastqDistributionColumns, result.readQualityDistributionRows, "fastq-read-quality-distribution", makeFastqDistributionTsv],
+    "n-distribution-tsv": ["nDistribution", fastqDistributionColumns, result.nDistributionRows, "fastq-n-distribution", makeFastqDistributionTsv]
   };
+  const selectedTable = tableOutputs[outputFormat];
+  const requested = new Set(rawOptions.requestedFastqOutputs ?? []);
+  const plot = makePlotForFormat(result, outputFormat.endsWith("-svg") ? outputFormat : requested.has("plot") ? "quality-svg" : outputFormat);
+  const streams = {};
+  if (outputFormat === "report" || requested.has("report")) streams.report = makeTextStream(result.report);
+  for (const entry of Object.values(tableOutputs)) {
+    const [id, columns, rows, schema] = entry;
+    if (selectedTable === entry || requested.has(id)) streams[id] = makeTableStream(columns, rows, schema);
+  }
+  if (plot.svg) streams.plot = makeTextStream(plot.svg, "image/svg+xml");
+  const output = selectedTable ? selectedTable[4](selectedTable[2]) : outputFormat === "report" ? result.report : plot.svg;
+  if (output.length > FASTQ_SUMMARY_HARD_LIMITS.maxOutputCharacters) throw new Error(`FASTQ output exceeds the fixed ${FASTQ_SUMMARY_HARD_LIMITS.maxOutputCharacters.toLocaleString()} character limit. Summarize fewer positions/read lengths.`);
   const isSvgOutput = outputFormat.endsWith("-svg");
   const isTsvOutput = outputFormat.endsWith("-tsv") || outputFormat === "tsv";
 
   context.reportProgress?.({ phase: "finished", progress: 1 });
 
   return makeToolResult({
-    output: outputs[outputFormat],
+    output,
     download: {
       filename: outputFormat === "report"
         ? "fastq-summary.txt"
@@ -190,18 +162,20 @@ export async function runFastqSummary(input, options = {}, context = {}) {
           : "text/plain;charset=utf-8"
     },
     warnings: result.warnings,
+    notes: result.gcEligibleReadCount < result.recordCount ? [`Read GC is unavailable for ${result.recordCount - result.gcEligibleReadCount} read(s) without A/C/G/T/U; the read-GC distribution uses ${result.gcEligibleReadCount} eligible read(s).`] : [],
+    optionsUsed: {
+      ...Object.fromEntries(Object.entries(normalized).map(([key, value]) => [key, value === Infinity ? "unlimited" : value])),
+      ...fastqSummaryInterpretation,
+      qualityEncoding: "Phred+33",
+      assessmentRules: fastqAssessmentDescription(),
+      summaryScope: result.warnings.find((warning) => /Only the first/u.test(warning)) ?? "All supplied reads were summarized.",
+      readGcEligibleReads: result.gcEligibleReadCount,
+      readGcUnavailableReads: result.recordCount - result.gcEligibleReadCount,
+      fixedSafetyLimits: FASTQ_SUMMARY_HARD_LIMITS
+    },
     recordsProcessed: result.recordCount ?? result.records.length,
     basesProcessed: result.totalBases ?? result.records.reduce((sum, record) => sum + record.sequence.length, 0),
-    streams: {
-      report: makeTextStream(result.report, "text/plain"),
-      table: makeTableStream(fastqSummaryColumns, result.rows, "fastq-summary"),
-      perBaseQuality: makeTableStream(fastqPerBaseQualityColumns, result.perBaseQualityRows, "fastq-per-base-quality"),
-      lengthDistribution: makeTableStream(fastqDistributionColumns, result.lengthDistributionRows, "fastq-length-distribution"),
-      gcDistribution: makeTableStream(fastqDistributionColumns, result.gcDistributionRows, "fastq-gc-distribution"),
-      readQualityDistribution: makeTableStream(fastqDistributionColumns, result.readQualityDistributionRows, "fastq-read-quality-distribution"),
-      nDistribution: makeTableStream(fastqDistributionColumns, result.nDistributionRows, "fastq-n-distribution"),
-      ...(isSvgOutput ? { plot: makeTextStream(plot.svg, "image/svg+xml") } : {})
-    },
+    streams,
     visual: isSvgOutput
       ? {
           svg: plot.svg,

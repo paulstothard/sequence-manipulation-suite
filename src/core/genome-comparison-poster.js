@@ -19,7 +19,6 @@ const DEFAULT_SEED_SIZE = 14;
 const DEFAULT_MIN_BLOCK_LENGTH = 40;
 const DEFAULT_MAX_BLOCKS = 5000;
 export const MAX_GENOME_COMPARISON_POSTER_COMPARISONS = 10;
-const SPLIT_SEPARATOR = "---";
 const MINIMAP2_PRESETS = new Set(["none", "asm5", "asm10", "asm20"]);
 const MINIMAP2_BLOCK_STYLES = new Set(["standard", "fragmented"]);
 const SORT_ORDERS = new Set(["divergence", "similarity", "input"]);
@@ -30,6 +29,7 @@ const PAF_CIGAR_RE = /(\d+)([MIDNSHP=X])/gu;
 const PAF_CS_RE = /:(\d+)|=([A-Za-z]+)|\*([A-Za-z])([A-Za-z])|\+([A-Za-z]+)|-([A-Za-z]+)|~([A-Za-z]{2})(\d+)([A-Za-z]{2})/gu;
 
 let minimap2CliPromise = null;
+let minimap2RunQueue = Promise.resolve();
 let runCounter = 0;
 
 export const genomeComparisonBlockColumns = [
@@ -117,11 +117,11 @@ function normalizeOptions(options = {}) {
 }
 
 function splitReferenceAndComparisonSections(input) {
-  const text = String(input ?? "").trim();
+  const text = String(input ?? "").replace(/\r\n?/g, "\n").trim();
   if (!text) {
     return { referenceText: "", comparisonSections: [] };
   }
-  const pieces = text.split(new RegExp(`\\n\\s*${SPLIT_SEPARATOR}\\s*\\n`, "u"));
+  const pieces = text.split(/^[ \t]*---[ \t]*$/mu);
   if (pieces.length >= 2) {
     return {
       referenceText: pieces[0].trim(),
@@ -246,7 +246,7 @@ function nextRunId() {
   return `sms3_minimap2_${Date.now()}_${runCounter}`;
 }
 
-async function getBioWasmMinimap2Cli() {
+export async function getBioWasmMinimap2Cli() {
   if (!minimap2CliPromise) {
     minimap2CliPromise = createBioWasmCli({
       tool: "minimap2",
@@ -669,9 +669,16 @@ export function buildGenomeComparisonMinimap2Args(options, referencePath, compar
   return args;
 }
 
-async function runBioWasmMinimap2(reference, comparisons, options, context = {}) {
+function runBioWasmMinimap2(reference, comparisons, options, context) {
+  const job = minimap2RunQueue.then(() => runBioWasmMinimap2Job(reference, comparisons, options, context));
+  minimap2RunQueue = job.catch(() => {});
+  return job;
+}
+
+async function runBioWasmMinimap2Job(reference, comparisons, options, context) {
   requireBioWasmRuntime("Genome Comparison Poster minimap2 alignment");
   const cli = await getBioWasmMinimap2Cli();
+  context.throwIfCancelled?.();
   const safeRecords = makeMinimap2SafeRecords(reference, comparisons);
   const runId = nextRunId();
   const referenceName = `${runId}_reference.fasta`;
@@ -702,6 +709,14 @@ async function runBioWasmMinimap2(reference, comparisons, options, context = {})
       minimap2CliPromise = null;
     }
     throw error;
+  } finally {
+    for (const name of [referenceName, comparisonName]) {
+      const path = `/shared/data/${name}`;
+      if (await cli.ls(path)) await cli.fs.unlink(path);
+    }
+    // Each serialized job owns the cached runtime's mounted inputs.
+    cli.files = [];
+    await cli.mount([]);
   }
   return {
     blocks: parsePafBlocks(String(result?.stdout ?? ""), "minimap2", safeRecords.nameMaps, options),
@@ -2455,20 +2470,27 @@ function renderLinearGenomeComparisonPosterSvg({
     left: labelGutter,
     right: 46,
     top: options.showAxis ? 84 : 48,
-    bottom: options.showLegend ? 118 : 48
+    bottom: options.showLegend ? 132 : 48
   };
   const plotWidth = width - margin.left - margin.right;
-  const height = options.layout === "wrapped" ? 1700 : 1700;
   const segmentGap = options.layout === "wrapped" ? (options.showAxis ? 36 : 22) : 0;
   const segmentHeaderHeight = options.showAxis ? 44 : 0;
+  const rowCount = Math.max(1, comparisons.length);
+  const minimumRowHeight = options.showGenomeLabels
+    ? Math.ceil(makePublicationPlotStyle(width, 1700).axisLabelFontSize + 4)
+    : 4;
+  const minimumRowAreaHeight = rowCount * minimumRowHeight + Math.max(0, rowCount - 1) * 8;
+  const height = Math.max(1700, Math.ceil(
+    margin.top + margin.bottom + segments.length * (segmentHeaderHeight + minimumRowAreaHeight) +
+    Math.max(0, segments.length - 1) * segmentGap
+  ));
   const availableHeight = height - margin.top - margin.bottom - Math.max(0, segments.length - 1) * segmentGap;
   const segmentHeight = Math.max(12, availableHeight / Math.max(1, segments.length));
   const rowAreaHeight = Math.max(1, segmentHeight - segmentHeaderHeight);
-  const rowCount = Math.max(1, comparisons.length);
   const rowGap = rowCount > 1
     ? Math.min(18, Math.max(8, rowAreaHeight * 0.018))
     : 0;
-  const rowHeight = Math.max(4, (rowAreaHeight - rowGap * Math.max(0, rowCount - 1)) / rowCount);
+  const rowHeight = Math.max(minimumRowHeight, (rowAreaHeight - rowGap * Math.max(0, rowCount - 1)) / rowCount);
   const trackHeight = rowHeight;
   const styleScope = genomeComparisonPosterStyleScope(options.layout);
   const publicationStyle = makePublicationPlotStyle(width, height);

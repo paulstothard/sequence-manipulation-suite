@@ -26,8 +26,9 @@ export function installShowcaseZoomHint(preview, hint) {
     setUiText(scrollInstruction, touch
       ? mouse ? 'Scroll normally, or swipe outside the viewer.' : 'Swipe outside the viewer.'
       : 'Use your mouse wheel or two-finger trackpad scroll.');
+    const modifierName = modifier === '⌘' ? 'Command' : modifier;
     setUiText(zoomInstruction, pinchOnly
       ? 'Pinch with two fingers inside the viewer.'
-      : `Pinch, or hold ${modifier} and scroll over the viewer.`);
+      : `Pinch, or hold ${modifierName} and scroll over the viewer.`);
   });
 }

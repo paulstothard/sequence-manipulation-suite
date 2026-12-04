@@ -1,3 +1,4 @@
+import { SEQUENCE_LOGO_DEFAULTS as DEFAULTS, SEQUENCE_LOGO_RANGES as RANGES } from "../../core/sequence-logo-options.js";
 import {
   SEQUENCE_LOGO_LIMITS,
   sequenceLogoTableColumns
@@ -53,7 +54,7 @@ export const sequenceLogoMetadata = {
           presentation: "tabs",
           placement: "input",
           label: "Input data",
-          defaultValue: "alignment",
+          defaultValue: DEFAULTS.inputFormat,
           choices: [
             { value: "alignment", label: "Aligned sequences" },
             { value: "counts", label: "Position counts", example: sequenceLogoCountExample },
@@ -65,7 +66,7 @@ export const sequenceLogoMetadata = {
           id: "alphabet",
           type: "select",
           label: "Alphabet",
-          defaultValue: "auto",
+          defaultValue: DEFAULTS.alphabet,
           choices: [
             { value: "auto", label: "Auto detect" },
             { value: "dna", label: "DNA" },
@@ -77,7 +78,7 @@ export const sequenceLogoMetadata = {
           id: "firstPosition",
           type: "number",
           label: "First alignment position",
-          defaultValue: 1,
+          defaultValue: DEFAULTS.firstPosition,
           step: 1,
           visibleWhen: { option: "inputFormat", value: "alignment" },
           help: "The coordinate assigned to the first aligned column. Position tables use their position column instead."
@@ -94,7 +95,7 @@ export const sequenceLogoMetadata = {
           id: "ambiguousPolicy",
           type: "radio",
           label: "Ambiguous symbols",
-          defaultValue: "exclude",
+          defaultValue: DEFAULTS.ambiguousPolicy,
           choices: [
             { value: "exclude", label: "Exclude from letter frequencies" },
             { value: "fractional", label: "Distribute across possible residues" }
@@ -105,7 +106,7 @@ export const sequenceLogoMetadata = {
           id: "sequenceWeighting",
           type: "radio",
           label: "Sequence weighting",
-          defaultValue: "none",
+          defaultValue: DEFAULTS.sequenceWeighting,
           choices: [
             { value: "none", label: "Equal sequence weights" },
             { value: "henikoff", label: "Henikoff position-based weights" }
@@ -117,7 +118,7 @@ export const sequenceLogoMetadata = {
           id: "correction",
           type: "radio",
           label: "Small-sample correction",
-          defaultValue: "none",
+          defaultValue: DEFAULTS.correction,
           choices: [
             { value: "none", label: "None (direct Shannon information)" },
             { value: "schneider", label: "Schneider–Stormo approximation" }
@@ -128,7 +129,7 @@ export const sequenceLogoMetadata = {
           id: "uncertainty",
           type: "radio",
           label: "Uncertainty",
-          defaultValue: "none",
+          defaultValue: DEFAULTS.uncertainty,
           choices: [
             { value: "none", label: "No confidence intervals" },
             { value: "bootstrap", label: "Whole-sequence bootstrap" }
@@ -140,9 +141,9 @@ export const sequenceLogoMetadata = {
           id: "bootstrapReplicates",
           type: "number",
           label: "Bootstrap replicates",
-          defaultValue: 500,
+          defaultValue: DEFAULTS.bootstrapReplicates,
           min: 50,
-          max: 2000,
+          max: RANGES.bootstrapReplicates[1],
           step: 50,
           visibleWhen: { option: "uncertainty", value: "bootstrap" }
         },
@@ -150,9 +151,9 @@ export const sequenceLogoMetadata = {
           id: "confidenceLevel",
           type: "number",
           label: "Confidence level",
-          defaultValue: 0.95,
-          min: 0.5,
-          max: 0.999,
+          defaultValue: DEFAULTS.confidenceLevel,
+          min: RANGES.confidenceLevel[0],
+          max: RANGES.confidenceLevel[1],
           step: 0.01,
           visibleWhen: { option: "uncertainty", value: "bootstrap" }
         },
@@ -160,7 +161,7 @@ export const sequenceLogoMetadata = {
           id: "randomSeed",
           type: "text",
           label: "Bootstrap seed (optional)",
-          defaultValue: "",
+          defaultValue: DEFAULTS.randomSeed,
           visibleWhen: { option: "uncertainty", value: "bootstrap" },
           help: "Use the same seed for reproducible intervals. When left blank, SMS3 derives a deterministic seed from the alignment and replicate count."
         }
@@ -170,7 +171,7 @@ export const sequenceLogoMetadata = {
       id: "outputFormat",
       type: "radio",
       label: "Output format",
-      defaultValue: "interactive-logo",
+      defaultValue: DEFAULTS.outputFormat,
       choices: [
         { showcase: "sequence-logo", value: "interactive-logo", label: "Interactive sequence logo" },
         { showcase: false, value: "column-table", label: "Column statistics table", resultView: { kind: "table", streamId: "table" } }

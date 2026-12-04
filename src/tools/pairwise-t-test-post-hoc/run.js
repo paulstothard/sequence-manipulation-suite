@@ -17,7 +17,7 @@ export async function runPairwiseTTestPostHocTool(input, options = {}, context =
   context.throwIfCancelled?.();
   await context.yieldIfNeeded?.();
 
-  const report = result.report ?? "Pairwise t-Test Post-Hoc\nNo comparison results were calculated.\n";
+  const report = result.report ?? ["Pairwise t-Test Post-Hoc", "No comparison results were calculated.", ...result.warnings, ""].join("\n");
   const tsv = pairwiseTTestPostHocRowsToTsv(result.rows);
   const output = outputFormat === "report" ? report : tsv;
 

@@ -17,12 +17,20 @@ export function plotCategoryStyle(index) {
   };
 }
 
-export function plotCategoryMarker(index, { x, y, radius = 4.5, attributes = "", title = "" }) {
+export function plotCategoryMarker(index, { x, y, radius = 4.5, attributes = "", title = "", compactCircle = false }) {
   const { color, symbol } = plotCategoryStyle(index);
   const r = radius;
-  const data = `${attributes} data-category-index="${index}" data-category-symbol="${symbol}" data-sms3-point-x="${x}" data-sms3-point-y="${y}"`;
+  const compact = compactCircle && symbol === "circle";
+  // SVG circles already expose their center through cx/cy. Noncircular paths
+  // need explicit coordinates for hit testing and keyboard inspection.
+  const center = compact ? "" : ` data-sms3-point-x="${x}" data-sms3-point-y="${y}"`;
+  const data = `${attributes} data-category-index="${index}" data-category-symbol="${symbol}"${center}`;
   const content = title ? `<title>${escapeXml(title)}</title>` : "";
-  if (symbol === "circle") return `<circle ${data} cx="${x}" cy="${y}" r="${r}" fill="${color}">${content}</circle>`;
+  if (symbol === "circle") {
+    const cx = compact ? Number(x.toFixed(2)) : x;
+    const cy = compact ? Number(y.toFixed(2)) : y;
+    return `<circle ${data} cx="${cx}" cy="${cy}" r="${r}" fill="${color}">${content}</circle>`;
+  }
   const paths = {
     square: `M${x - r * 0.9},${y - r * 0.9}h${r * 1.8}v${r * 1.8}h${-r * 1.8}Z`,
     triangle: `M${x},${y - r * 1.4}L${x + r * 1.25},${y + r}H${x - r * 1.25}Z`,

@@ -1,8 +1,8 @@
 import { createAnnotationStyleControls } from "./annotation-style-controls.js";
 import { isConnector, annotationFillStyle, connectorGeometry, snapSquare, equalDimensionGuide, snapTranslation, moveConnectorHandle } from "../core/annotation-geometry.js";
 import { appendConnectorControls, appendSnapGuide, annotationControl, alignmentTargets } from "./annotation-controls.js";
-import { IMAGE_FONTS, IMAGE_LIMITS, imageToolId, validateImageState, layoutImage, renderImageSvg, imageBackgroundColor, columnFontAppliesToHeader } from '../core/text-table-image.js';
-import { colorOpacity, annotationColor, setAnnotationColor, normalizeAnnotationFill } from '../core/image-colors.js';
+import { IMAGE_FONTS, IMAGE_LIMITS, imageToolId, validateImageState, layoutImage, renderImageSvg, columnFontAppliesToHeader } from '../core/text-table-image.js';
+import { colorOpacity, annotationColor, setAnnotationColor } from '../core/image-colors.js';
 import { createCanvasLabelEditor } from './canvas-label-editor.js';
 import { createImageColorSampler } from './image-color-sampler.js';
 import { createImageEditorNavigation, imageEditorHandleSize } from './image-editor-navigation.js';
@@ -70,7 +70,6 @@ export async function renderTextTableImage(container, source, editorDocument, op
 
 function renderReadyImage(container, source, editorDocument, { preview = false } = {}) {
   let state = structuredClone(validateImageState(editorDocument?.state?.image ?? source.image));
-  state.annotations.forEach(a => normalizeAnnotationFill(a));
   let selected = '', session, layout, exportedSvg, drag, snapGuide;
   const editorId = `tti-${crypto.randomUUID()}`;
   const make = (tag, text, className) => { const el = document.createElement(tag); if (text !== undefined) el.textContent = text; if (className) el.className = className; return el; };
@@ -177,7 +176,7 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
   function styleField(key, name, choices, type = 'text', min, max, step = 1, parent = styleParent) {
     const f = type === 'number' ? numberField(name, parent, state.style[key], min, max, step) : field(name, parent, state.style[key], choices, type);
     fields[key] = f;
-    f.addEventListener(type === 'color' ? 'input' : 'change', event => change(name, s => { s.style[key] = type === 'checkbox' ? f.checked : type === 'number' ? Number(f.value) : f.value; if (key === 'background') delete s.style.transparent; }, event.detail));
+    f.addEventListener(type === 'color' ? 'input' : 'change', event => change(name, s => { s.style[key] = type === 'checkbox' ? f.checked : type === 'number' ? Number(f.value) : f.value; }, event.detail));
     return f;
   }
   const fontChoices = Object.entries(IMAGE_FONTS).map(([key,v]) => [key,v.label]);
@@ -217,19 +216,15 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
     columnFontSize = numberField('Column font size', columns, '', 10, 40);
     columnFontSize.title = 'Leave blank to use the table font size.';
     columnFont.addEventListener('change', () => change('Column font', s => {
-      s.style.columnFonts ??= {};
       if (columnFont.value === 'inherit') delete s.style.columnFonts[column.value];
       else s.style.columnFonts[column.value] = columnFont.value;
     }));
     columnFontSize.addEventListener('change', () => change('Column font size', s => {
-      s.style.columnFontSizes ??= {};
       if (columnFontSize.value === '') delete s.style.columnFontSizes[column.value];
       else s.style.columnFontSizes[column.value] = Number(columnFontSize.value);
     }));
     columnFontHeader = field('Apply column font to header', columns, false, null, 'checkbox');
     columnFontHeader.addEventListener('change', () => change('Apply column font to header', s => {
-      // Preserve the other columns when editing a document saved before this setting.
-      s.style.columnFontHeaders ??= Object.fromEntries(layout.source.rows[0].map((_, i) => [i, true]));
       s.style.columnFontHeaders[column.value] = columnFontHeader.checked;
     }));
     const columnFontHelp = make('p', 'Applies the column font and size to its header too. Leave size blank to use the table size.', 'tti-help');
@@ -289,7 +284,10 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
   const annoColor = field('Annotation color', annotationFields, '#c13b32', null, 'color');
   const annoFill = field('Fill color', annotationFields, '#c13b32', null, 'color');
   const ending = field('Line ending', annotationFields, 'line', [['line','None'],['arrow','Arrow'],['pointer','Dot']]);
-  const appearance = createAnnotationStyleControls(annotationFields, (key, value, options) => editAnnotation('Object appearance', a => { a[key] = value; }, options));
+  const appearance = createAnnotationStyleControls(annotationFields, (key, value, options) => editAnnotation('Object appearance', a => {
+    a[key] = value;
+    if (key === 'fillStyle') a.fillOpacity = 1;
+  }, options));
   const straighten = button('Straighten', () => editAnnotation('Straighten connector', a => { a.bendX = 0; a.bendY = 0; }), annotationFields);
   const cornerRadius = numberField('Corner radius', annotationFields, 8, 0, 100, 1);
   const annoFont = field('Label font', annotationFields, 'inherit', [['inherit','Image default'], ...fontChoices]);
@@ -332,7 +330,6 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
 
   function syncFields() {
     for (const [key,f] of Object.entries(fields)) { if (f.type === 'checkbox') f.checked = state.style[key]; else f.value = state.style[key]; }
-    fields.background.value = imageBackgroundColor(state.style);
     if (sourceHeader) {
       colorControls.get(fields.headerFill).element.hidden = !state.hasHeader;
       colorControls.get(fields.ruleColor).element.hidden = state.style.rules === 'none';
@@ -347,8 +344,8 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
     column.value = previous !== '' && +previous < rows[0].length ? previous : '0';
     columnWidth.value = Math.round(layout.cells[+column.value].w); columnAlign.value = state.style.columnAlignments[column.value] ?? 'auto';
     columnFont.options[0].textContent = `Table default (${IMAGE_FONTS[state.style.font].label})`;
-    columnFont.value = state.style.columnFonts?.[column.value] ?? 'inherit';
-    columnFontSize.value = state.style.columnFontSizes?.[column.value] ?? '';
+    columnFont.value = state.style.columnFonts[column.value] ?? 'inherit';
+    columnFontSize.value = state.style.columnFontSizes[column.value] ?? '';
     columnFontSize.placeholder = `Default: ${state.style.fontSize}`;
     columnFontHeader.checked = columnFontAppliesToHeader(state.style, column.value);
     columnFontHeader.disabled = !state.hasHeader;
@@ -386,7 +383,7 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
   function draw() {
     layout = layoutImage(state, measure); exportedSvg = renderImageSvg(state, layout); picture.innerHTML = exportedSvg;
     const svg = picture.querySelector('svg'); svg.style.width = zoom.value === 'fit' ? '100%' : `${layout.width * Number(zoom.value)}px`; svg.style.maxWidth = zoom.value === 'fit' ? `${layout.width}px` : 'none'; svg.style.height = 'auto';
-    viewport.classList.toggle('is-transparent', colorOpacity(imageBackgroundColor(state.style)) < 1);
+    viewport.classList.toggle('is-transparent', colorOpacity(state.style.background) < 1);
     const namespace = 'http://www.w3.org/2000/svg';
     const rect = (attrs, parent) => { const el = document.createElementNS(namespace, 'rect'); for (const [k,v] of Object.entries(attrs)) el.setAttribute(k,v); parent.append(el); return el; };
     const overlay = document.createElementNS(namespace, 'g'); overlay.setAttribute('data-editor-overlay',''); svg.append(overlay);
@@ -501,7 +498,6 @@ function renderReadyImage(container, source, editorDocument, { preview = false }
   session = createEditorSession({ host:root, toolbar:history, tool:imageToolId(state.mode), source, persist: !preview,
     read:() => ({ image:structuredClone(state) }), apply:value => {
       labelEditor.close(); state = structuredClone(validateImageState(value.image));
-      state.annotations.forEach(a => normalizeAnnotationFill(a));
       sourceInput.value = state.text;
       if (sourceHeader) { sourceHeader.checked = state.hasHeader; sourceDelimiter.value = state.delimiter; }
       selected = ''; render();
