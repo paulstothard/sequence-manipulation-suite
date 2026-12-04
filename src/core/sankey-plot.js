@@ -391,8 +391,7 @@ function renderSankeySvgUnscoped(rows, warnings = [], options = {}) {
     const anchor = node.level === 0 ? "end" : "start";
     const x = node.level === 0 ? node.x - 10 : node.x + nodeWidth + 10;
     const y = node.center - (node.labelLines.length - 1) * lineHeight / 2;
-    const rectX = anchor === "end" ? x - labelWidth : x;
-    return `<g class="sankey-label"><rect x="${rectX}" y="${y - lineHeight * 0.85}" width="${labelWidth}" height="${node.labelLines.length * lineHeight}" fill="${SMS3_PLOT_THEME.surface}" fill-opacity="0.94"/><text x="${x}" y="${y}" text-anchor="${anchor}" class="node-label" aria-label="${escapeAttribute(node.label)}">${node.labelLines.map((line, index) => `<tspan x="${x}" dy="${index ? lineHeight : 0}">${escapeXml(line)}</tspan>`).join("")}</text></g>`;
+    return `<g class="sankey-label"><text x="${x}" y="${y}" text-anchor="${anchor}" class="node-label" aria-label="${escapeAttribute(node.label)}">${node.labelLines.map((line, index) => `<tspan x="${x}" dy="${index ? lineHeight : 0}">${escapeXml(line)}</tspan>`).join("")}</text></g>`;
   }).join("");
 
   const linkOrder = rows
@@ -427,7 +426,7 @@ function renderSankeySvgUnscoped(rows, warnings = [], options = {}) {
 
   return `<svg xmlns="http://www.w3.org/2000/svg" ${publicationSvgAttributes(style)} viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeAttribute(title)}" data-plot-foundation="sms3-sankey-svg" data-plot-backend="d3" data-plot-renderer="sms3-d3" data-sms3-publication-theme="default">
   <style>
-    ${publicationPlotCss(style)}.subtitle{font-size:${style.bodyFontSize}px}.node-label{font-size:${style.bodyFontSize}px;font-weight:400}.sankey-link{mix-blend-mode:multiply;stroke:none}.sankey-node{shape-rendering:geometricPrecision}
+    ${publicationPlotCss(style)}.subtitle{font-size:${style.bodyFontSize}px}.sankey-label .node-label{font-size:${style.bodyFontSize}px;font-weight:400;paint-order:stroke;stroke:${SMS3_PLOT_THEME.surface};stroke-width:2.75px;stroke-linejoin:round}.sankey-link{mix-blend-mode:multiply;stroke:none}.sankey-node{shape-rendering:geometricPrecision}
   </style>
   <rect width="${width}" height="${height}" fill="${SMS3_PLOT_THEME.surface}"/>
   <desc>${escapeXml(rows.map(row => `${row.source} → ${row.target}: ${row.value}`).join("; "))}</desc>
