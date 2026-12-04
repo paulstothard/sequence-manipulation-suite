@@ -1,4 +1,4 @@
-import { plotValueColor } from "./plot-color-scale.js";
+import { plotLegendColor, plotValueColor } from "./plot-color-scale.js";
 import { isolateSvgStyles } from "./svg-style-scope.js";
 import "../vendor/d3/d3.min.js";
 import { convertTableDataFormat } from "./table-data-format-converter.js";
@@ -8,7 +8,7 @@ import {
   parseStatisticsNumber,
   normalizeStatisticsCell
 } from "./statistics-utils.js";
-import { escapeXml, makePlaceholderSvg } from "./plot-renderer.js";
+import { escapeXml, makePlaceholderSvg, renderHeatmapLegendRamp } from "./plot-renderer.js";
 import { effectiveToolLimit } from "./tool-limit-policy.js";
 import {
   annotatePointCrowding,
@@ -741,9 +741,12 @@ function renderCategoryCategoryPlot(result, columnA, columnB, options = {}) {
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
     "</g>",
     `<text class="legend" x="${width - 92}" y="${margin.top}">Count</text>`,
-    ...Array.from({ length: 120 }, (_, index) => {
-      const count = maxCount - (maxCount * index) / 119;
-      return `<rect x="${width - 88}" y="${margin.top + 18 + index}" width="16" height="1" fill="${colorForCount(count)}"/>`;
+    renderHeatmapLegendRamp({
+      x: width - 88,
+      y: margin.top + 18,
+      width: 16,
+      height: 120,
+      colorAt: (fraction) => plotLegendColor(fraction, [0, maxCount])
     }),
     `<text class="tick" x="${width - 66}" y="${margin.top + 22}">${escapeXml(maxCount)}</text>`,
     `<text class="tick" x="${width - 66}" y="${margin.top + 138}">0</text>`
@@ -797,9 +800,12 @@ function renderCompactMatrixSvg({ title, subtitle, xLabel, yLabel, xLabels, yLab
     `<line class="axis" x1="0" x2="0" y1="0" y2="${plotHeight}"/>`,
     "</g>",
     `<text class="legend" x="${width - 78}" y="${margin.top}">Count</text>`,
-    ...Array.from({ length: 116 }, (_, index) => {
-      const count = maxCount - (maxCount * index) / 115;
-      return `<rect x="${width - 76}" y="${margin.top + 18 + index}" width="16" height="1" fill="${compactColor(count, maxCount)}"/>`;
+    renderHeatmapLegendRamp({
+      x: width - 76,
+      y: margin.top + 18,
+      width: 16,
+      height: 116,
+      colorAt: (fraction) => plotLegendColor(fraction, [0, maxCount])
     }),
     `<text class="tick" x="${width - 54}" y="${margin.top + 23}">${escapeXml(maxCount)}</text>`,
     `<text class="tick" x="${width - 54}" y="${margin.top + 134}">0</text>`
